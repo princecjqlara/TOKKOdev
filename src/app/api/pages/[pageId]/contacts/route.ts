@@ -1,13 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getServerSession } from 'next-auth';
 import { canReadPageTag, assertReadableTagIds } from '@/lib/tag-access';
 import { AccessError } from '@/lib/account-security';
-import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { PaginatedResponse, Contact } from '@/types';
 import { normalizeContactName } from '../../../../../lib/contact-names';
 import { chunkArray } from '@/lib/chunking';
 import { fetchAllSupabaseRows, SUPABASE_IN_FILTER_BATCH_SIZE } from '@/lib/supabase-pagination';
+import { databaseRequest, databaseErrorDetails } from '@/lib/database-request';
+import { getSessionFromRequest } from '@/lib/get-session';
 
 type DateFilterMode = 'include' | 'exclude';
 type HumanAgentSort = 'expiring' | 'latest' | 'name_asc' | 'name_desc';
@@ -56,7 +56,7 @@ export async function GET(
     };
 
     try {
-        const session = await getServerSession(authOptions);
+        const session = await getSessionFromRequest(request);
 
         if (!session?.user?.id) {
             logWarn('Unauthorized contacts request');
@@ -106,12 +106,17 @@ export async function GET(
         const supabase = getSupabaseAdmin();
 
         // Verify user has access to page
-        const { data: userPage } = await supabase
+        const { data: userPage, error: accessError } = await databaseRequest(supabase
             .from('user_pages')
             .select('page_id')
             .eq('user_id', session.user.id)
             .eq('page_id', pageId)
-            .single();
+            .single());
+
+        if (accessError && accessError.code !== 'PGRST116') {
+            logError('Page assignment lookup failed', databaseErrorDetails(accessError));
+            throw new AccessError(503, 'Page access could not be checked. Please retry.');
+        }
 
         if (!userPage) {
             logWarn('User attempted contacts request for page without access', {
@@ -128,7 +133,7 @@ export async function GET(
         // causing failures on large pages (e.g., "Zeus Media") because the
         // joined response could exceed Supabase row/size limits. Tags are
         // fetched separately below for the page of contacts being returned.
-        await assertReadableTagIds(supabase, session.user.id, pageId, [...tagIds, ...excludeTagIds]);
+        await databaseRequest(assertReadableTagIds(supabase, session.user.id, pageId, [...tagIds, ...excludeTagIds]));
         const tagFilterSelect = [
             tagIds.length > 0 ? 'included_tag_filter:contact_tags!inner()' : '',
             excludeTagIds.length > 0 ? 'excluded_tag_filter:contact_tags!left()' : ''
@@ -220,16 +225,10 @@ export async function GET(
         const to = from + pageSize - 1;
         query = query.range(from, to);
 
-        const { data: rawContacts, error, count } = await query;
+        const { data: rawContacts, error, count } = await databaseRequest(query);
 
         if (error) {
-            logError('Supabase error fetching contacts', {
-                pageId,
-                code: (error as { code?: string }).code,
-                message: error.message,
-                details: (error as { details?: string }).details,
-                hint: (error as { hint?: string }).hint
-            });
+            logError('Supabase error fetching contacts', databaseErrorDetails(error));
             throw error;
         }
 
@@ -241,9 +240,9 @@ export async function GET(
             // A contact can have several tags. Read every relation page rather
             // than losing tags after PostgREST's row limit or oversized URL.
             for (const batch of chunkArray(pageContactIds, SUPABASE_IN_FILTER_BATCH_SIZE)) {
-                const tagRows = await fetchAllSupabaseRows(supabase.from('contact_tags')
+                const tagRows = await databaseRequest(fetchAllSupabaseRows(supabase.from('contact_tags')
                     .select('contact_id, tag_id, created_by, tags(*,tag_shares(shared_with_user_id))')
-                    .in('contact_id', batch).order('contact_id').order('tag_id'));
+                    .in('contact_id', batch).order('contact_id').order('tag_id')));
                 for (const row of tagRows) {
                     const list = tagsByContact.get(row.contact_id) || [];
                     const tagsField = (row as { tags?: unknown }).tags;
@@ -280,10 +279,10 @@ export async function GET(
 
         const taggedByUsers = new Map<string, { name: string | null; email: string | null }>();
         if (taggedByIds.length > 0) {
-            const { data: users, error: usersError } = await supabase
+            const { data: users, error: usersError } = await databaseRequest(supabase
                 .from('users')
                 .select('id,name,email')
-                .in('id', taggedByIds);
+                .in('id', taggedByIds));
 
             if (usersError) throw usersError;
 
@@ -331,12 +330,10 @@ export async function GET(
         } as PaginatedResponse<Contact>, { headers: { 'Cache-Control': 'private, no-store' } });
     } catch (error) {
         if (error instanceof AccessError) return NextResponse.json({ message: error.message }, { status: error.status });
-        logError('Error fetching contacts', {
-            error: (error as Error).message
-        });
+        logError('Error fetching contacts', databaseErrorDetails(error));
         return NextResponse.json(
-            { error: 'Failed to fetch contacts', message: (error as Error).message },
-            { status: 500 }
+            { error: 'Failed to fetch contacts', message: 'Contacts are temporarily unavailable. Please retry.' },
+            { status: 503 }
         );
     }
 }

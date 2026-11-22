@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NextRequest } from 'next/server';
 
 const mocks = vi.hoisted(() => ({
@@ -37,8 +37,9 @@ function createSupabaseMock(options?: {
     tagRows?: any[];
     tagError?: any;
     hasAccess?: boolean;
+    accessError?: any;
 }) {
-    const userPageSingle = vi.fn().mockResolvedValue({ data: options?.hasAccess === false ? null : { page_id: 'page_1' }, error: null });
+    const userPageSingle = vi.fn().mockResolvedValue({ data: options?.hasAccess === false ? null : { page_id: 'page_1' }, error: options?.accessError || null });
     const userPageEqPage = vi.fn().mockReturnValue({ single: userPageSingle });
     const userPageEqUser = vi.fn().mockReturnValue({ eq: userPageEqPage });
     const userPageSelect = vi.fn().mockReturnValue({ eq: userPageEqUser });
@@ -179,6 +180,8 @@ function createSupabaseMock(options?: {
 
     return {
         from,
+        userPageSingle,
+        contactsRange,
         contactsSelect,
         contactsEq: contactsBuilder.eq,
         contactsIn: contactsBuilder.in,
@@ -194,9 +197,39 @@ function createSupabaseMock(options?: {
 }
 
 describe('GET /api/pages/[pageId]/contacts', () => {
+    afterEach(() => { vi.useRealTimers(); });
     beforeEach(() => {
         vi.clearAllMocks();
         mocks.autoTag.mockResolvedValue({ pages: 0, conversations: 0, tagged: 0 });
+    });
+
+    it('reports an account-service outage without asking an authenticated user to sign in again', async () => {
+        mocks.getServerSession.mockResolvedValue({ user: {}, authenticationError: 'service_unavailable' });
+        const response = await GET(createRequest('http://localhost/api/pages/page_1/contacts'), { params: Promise.resolve({ pageId: 'page_1' }) });
+        expect(response.status).toBe(503);
+        expect(mocks.getSupabaseAdmin).not.toHaveBeenCalled();
+    });
+
+    it('does not report revoked Page access when the membership database fails', async () => {
+        mocks.getServerSession.mockResolvedValue({ user: { id: 'user_1' } });
+        const db = createSupabaseMock({ hasAccess: false, accessError: { code: '08000' } });
+        mocks.getSupabaseAdmin.mockReturnValue(db);
+        const response = await GET(createRequest('http://localhost/api/pages/page_1/contacts'), { params: Promise.resolve({ pageId: 'page_1' }) });
+        expect(response.status).toBe(503);
+        expect(db.contactsSelect).not.toHaveBeenCalled();
+    });
+
+    it.each(['membership', 'contacts'])('bounds a stalled %s query without claiming access was revoked', async stage => {
+        vi.useFakeTimers();
+        mocks.getServerSession.mockResolvedValue({ user: { id: 'user_1' } });
+        const db = createSupabaseMock();
+        (stage === 'membership' ? db.userPageSingle : db.contactsRange).mockImplementation(() => new Promise(() => {}));
+        mocks.getSupabaseAdmin.mockReturnValue(db);
+        const pending = GET(createRequest('http://localhost/api/pages/page_1/contacts'), { params: Promise.resolve({ pageId: 'page_1' }) });
+        await vi.advanceTimersByTimeAsync(8000);
+        const response = await pending;
+        expect(response.status).toBe(503);
+        expect((await response.json()).message).not.toContain('do not have access');
     });
 
     it('includes who added each tag in contact results', async () => {
@@ -252,7 +285,7 @@ describe('GET /api/pages/[pageId]/contacts', () => {
         mocks.getSupabaseAdmin.mockReturnValue(createSupabaseMock({ tagError: { message: 'Tag lookup failed' } }));
         const response = await GET(createRequest('http://localhost:3000/api/pages/page_1/contacts'),
             { params: Promise.resolve({ pageId: 'page_1' }) });
-        expect(response.status).toBe(500);
+        expect(response.status).toBe(503);
         expect(await response.json()).not.toHaveProperty('items');
     });
 

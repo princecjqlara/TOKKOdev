@@ -37,6 +37,7 @@ import type { TemplateMediaType } from '@/lib/facebook-templates';
 import { runContactSyncToCompletion } from '@/lib/contact-sync-client';
 import { ensureSendableImageHeaderUrl, uploadImageHeader } from '@/lib/media-upload-client';
 import { compareTemplates, getTemplateOptionLabel, isRetiredTemplate } from '@/lib/facebook-template-order';
+import { readJson } from '@/lib/read-json';
 
 // Map envelope wrapper values to template names
 const ENVELOPE_TEMPLATE_MAP: Record<string, string> = {
@@ -307,7 +308,10 @@ export default function ContactsPage() {
     const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
     const [contacts, setContacts] = useState<Contact[]>([]);
     const [tags, setTags] = useState<TagType[]>([]);
-    const [loading, setLoading] = useState(true);
+    const [loading, setLoading] = useState(false);
+    const [pagesLoading, setPagesLoading] = useState(true);
+    const [pagesError, setPagesError] = useState<string | null>(null);
+    const [tagsFetchError, setTagsFetchError] = useState<string | null>(null);
     const [syncing, setSyncing] = useState(false);
     const [syncProgress, setSyncProgress] = useState('');
     const [autoTagDuringSync, setAutoTagDuringSync] = useState(true);
@@ -402,6 +406,7 @@ export default function ContactsPage() {
         (bulkMediaEnabled && !bulkMediaUrl.trim()) ||
         (bulkDeliveryMode === 'best_time_next_day' ? !scheduledMessagesComplete : !messagePart1.trim());
     const contactsRequestGateRef = useRef(createRequestGate());
+    const tagsRequestGateRef = useRef(createRequestGate());
     const syncingRef = useRef(false);
     const activeDatePreset =
         DATE_PRESETS.find((preset) => {
@@ -514,16 +519,20 @@ export default function ContactsPage() {
     }, [selectedPageId]);
 
     const fetchPages = async () => {
+        setPagesLoading(true);
         try {
-            const res = await fetch('/api/pages');
-            const data = await res.json();
-            setPages(data.pages || []);
-            if (data.pages?.length > 0) {
-                const requestedPageId = new URLSearchParams(window.location.search).get('pageId');
-                setSelectedPageId(data.pages.find((page: Page) => page.id === requestedPageId)?.id || data.pages[0].id);
-            }
+            const data = await readJson<{ pages: Page[] }>('/api/pages', 'Your assigned Pages could not be loaded. Please retry.');
+            if (!Array.isArray(data.pages)) throw new Error('Invalid Page response');
+            setPages(data.pages);
+            setPagesError(null);
+            const requestedPageId = new URLSearchParams(window.location.search).get('pageId');
+            setSelectedPageId(current => data.pages.find(page => page.id === current)?.id
+                || data.pages.find(page => page.id === requestedPageId)?.id || data.pages[0]?.id || null);
         } catch (error) {
             console.error('Error fetching pages:', error);
+            setPagesError('Your assigned Pages could not be loaded. Please retry.');
+        } finally {
+            setPagesLoading(false);
         }
     };
 
@@ -549,12 +558,9 @@ export default function ContactsPage() {
                 ...((dateFrom || dateTo) && { dateFilterMode })
             });
 
-            const res = await fetch(`/api/pages/${selectedPageId}/contacts?${params}`);
-            const data = await res.json() as Omit<PaginatedResponse<Contact>, 'total'> & { total?: number | null };
-
-            if (!res.ok) {
-                throw new Error((data as { message?: string }).message || `Failed to fetch contacts (${res.status})`);
-            }
+            const data = await readJson<Omit<PaginatedResponse<Contact>, 'total'> & { total?: number | null }>(
+                `/api/pages/${selectedPageId}/contacts?${params}`, 'Contacts could not be loaded. Please retry.');
+            if (!Array.isArray(data.items)) throw new Error('Invalid contacts response');
 
             if (!contactsRequestGateRef.current.isLatest(requestToken)) {
                 return;
@@ -570,16 +576,23 @@ export default function ContactsPage() {
                 return;
             }
             console.error('Error fetching contacts:', error);
-            setContactFetchError('Contacts and tags could not be refreshed. Please retry.');
+            setContactFetchError('Contacts could not be loaded. Please retry.');
         } finally {
-            if (!silent) {
+            if (contactsRequestGateRef.current.isLatest(requestToken)) {
                 setLoading(false);
             }
         }
     }, [selectedPageId, page, pageSize, search, selectedTagFilters, excludedTagFilters, dateFrom, dateTo, dateFilterMode]);
 
     useEffect(() => {
+        const contactsGate = contactsRequestGateRef.current;
+        const tagsGate = tagsRequestGateRef.current;
         setContactFetchError(null);
+        setTagsFetchError(null);
+        setContacts([]);
+        setTags([]);
+        setTotal(0);
+        return () => { contactsGate.next();tagsGate.next(); };
     }, [selectedPageId]);
 
     useEffect(() => {
@@ -598,13 +611,18 @@ export default function ContactsPage() {
 
     const fetchTags = async () => {
         if (!selectedPageId) return;
+        const requestToken = tagsRequestGateRef.current.next();
 
         try {
-            const res = await fetch(`/api/tags?scope=all&pageId=${selectedPageId}&pageSize=100`);
-            const data = await res.json();
+            const data = await readJson<{ items: TagType[] }>(`/api/tags?scope=all&pageId=${selectedPageId}&pageSize=100`, 'Tags could not be loaded. Please retry.');
+            if (!Array.isArray(data.items)) throw new Error('Invalid tags response');
+            if (!tagsRequestGateRef.current.isLatest(requestToken)) return;
             setTags(data.items || []);
+            setTagsFetchError(null);
         } catch (error) {
+            if (!tagsRequestGateRef.current.isLatest(requestToken)) return;
             console.error('Error fetching tags:', error);
+            setTagsFetchError('Tags could not be loaded. Please retry.');
         }
     };
 
@@ -2035,7 +2053,7 @@ export default function ContactsPage() {
                     </div>
 
                     <div className="flex flex-col gap-1">
-                        <button onClick={handleSync} disabled={syncing} className="btn-wireframe">
+                        <button onClick={handleSync} disabled={syncing || !selectedPageId || Boolean(pagesError)} className="btn-wireframe">
                             <RefreshCw className={`w-4 h-4 mr-2 ${syncing ? 'animate-spin' : ''}`} />
                             Sync
                         </button>
@@ -2063,13 +2081,19 @@ export default function ContactsPage() {
             </div>
 
             <p className="text-xs text-gray-500 mb-3">Contacts are shared with everyone assigned to this Page. One sync updates the whole team. Auto-tag follows this Page&apos;s setting in Settings.</p>
+            {pagesError && <div role="alert" className="border border-amber-500 bg-amber-50 p-3 text-sm mb-3">
+                <p>{pagesError}</p><button disabled={pagesLoading} className="font-bold underline mt-1" onClick={() => void fetchPages()}>Retry loading Pages</button>
+            </div>}
+            {tagsFetchError && <div role="alert" className="border border-amber-500 bg-amber-50 p-3 text-sm mb-3">
+                <p>{tagsFetchError}</p><button className="font-bold underline mt-1" onClick={() => void fetchTags()}>Retry loading tags</button>
+            </div>}
             {lastBulkCampaignId && <p className="border border-blue-300 bg-blue-50 p-3 text-sm mb-3">
                 <a className="font-bold underline" href={getCampaignRecoveryUrl(lastBulkCampaignId, selectedPageId)}>View bulk send status</a>
                 <span className="font-mono text-xs ml-2">Campaign {lastBulkCampaignId}</span>
             </p>}
             {contactFetchError && <div role="alert" className="border border-amber-500 bg-amber-50 p-3 text-sm mb-3">
                 <p>{contactFetchError}</p>
-                <button className="font-bold underline mt-1" onClick={() => void fetchContacts()}>Retry</button>
+                <button className="font-bold underline mt-1" onClick={() => void fetchContacts()}>Retry loading contacts</button>
             </div>}
             {/* Filters & Actions Bar */}
             <div className="wireframe-card mb-6 p-4">
@@ -2339,12 +2363,17 @@ export default function ContactsPage() {
                         </tr>
                     </thead>
                     <tbody className="bg-white">
-                        {loading ? (
+                        {loading || pagesLoading ? (
                             <tr>
                                 <td colSpan={6} className="text-center py-12">
                                     <div className="animate-spin w-8 h-8 border-2 border-black border-t-transparent rounded-full mx-auto" />
                                 </td>
                             </tr>
+                        ) : pagesError || (!contacts.length && contactFetchError) ? (
+                            <tr><td colSpan={6} className="text-center py-12">Contacts could not be loaded. Use the retry button above.</td></tr>
+                        ) : !selectedPageId ? (
+                            <tr><td colSpan={6} className="text-center py-12"><p className="font-bold">No Pages assigned</p>
+                                <a className="underline" href="/dashboard/connect">Connect a Page</a> or ask your administrator to assign one.</td></tr>
                         ) : contacts.length === 0 ? (
                             <tr>
                                 <td colSpan={6} className="text-center py-20">

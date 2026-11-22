@@ -1,0 +1,109 @@
+import React from 'react';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('next-auth/react', () => ({ useSession: () => ({ data: { user: { id: 'member' } } }) }));
+vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }));
+vi.mock('@/components/Modal', () => ({ default: () => null }));
+vi.mock('@/components/Pagination', () => ({ default: () => null }));
+import ContactsPage from '../../app/dashboard/contacts/page';
+import SevenDayContactsPage from '../../app/dashboard/7-day-contacts/page';
+
+let screen: ReactTestRenderer | undefined;
+let pageFailure: string, contactFailure: string, tagFailure: boolean;
+const pageSignals: AbortSignal[] = [], contactSignals: AbortSignal[] = [];
+const text = () => JSON.stringify(screen!.toJSON());
+const button = (label: string) => screen!.root.findAllByType('button').find(b => b.children.includes(label));
+const render = async (component: typeof ContactsPage) => { await act(async () => { screen = create(React.createElement(component)); }); };
+async function retry(label: string) { const target = button(label);expect(target).toBeDefined();await act(async () => { await target!.props.onClick(); }); }
+
+beforeEach(() => {
+    vi.useFakeTimers();
+    pageFailure = '';contactFailure = '';tagFailure = false;pageSignals.length = 0;contactSignals.length = 0;
+    vi.stubGlobal('React', React);
+    vi.stubGlobal('document', { hidden: false });
+    vi.stubGlobal('window', { location: { search: '' }, localStorage: { getItem: () => null }, addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    vi.stubGlobal('fetch', vi.fn(async (url: string, options?: RequestInit) => {
+        const pages = url.startsWith('/api/pages') && !url.includes('/contacts');
+        const contacts = url.includes('/contacts?');
+        const failure = pages ? pageFailure : contacts ? contactFailure : '';
+        if (pages && options?.signal) pageSignals.push(options.signal);
+        if (contacts && options?.signal) contactSignals.push(options.signal);
+        if (failure === 'request') return new Promise<Response>(() => {});
+        if (failure === 'body') return { ok: true, json: () => new Promise(() => {}) } as Response;
+        if (failure === 'http') return Response.json({ message: 'Service temporarily unavailable' }, { status: 503 });
+        if (failure === 'malformed') return Response.json({});
+        if (pages) return Response.json({ pages: pageFailure === 'empty' ? [] : [{ id: 'page', name: 'Assigned Page' }] });
+        if (contacts) return Response.json({ items: [{ id: 'contact', psid: 'test-psid', name: 'Ada Contact', tags: [], last_inbound_at: new Date().toISOString() }], total: 1 });
+        if (url.startsWith('/api/tags')) return tagFailure ? Response.json({}, { status: 503 }) : Response.json({ items: [] });
+        return Response.json({ templates: [], items: [] });
+    }));
+});
+afterEach(() => { act(() => screen?.unmount());screen = undefined;vi.useRealTimers();vi.unstubAllGlobals(); });
+
+describe.each([['Contacts', ContactsPage], ['7-day contacts', SevenDayContactsPage]] as const)('%s recovery', (_name, component) => {
+    it.each(['http', 'request', 'body', 'malformed'])('recovers a failed Page lookup: %s', async failure => {
+        pageFailure = failure;
+        await render(component);
+        if (failure === 'request' || failure === 'body') {
+            await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+            expect(pageSignals.every(signal => signal.aborted)).toBe(true);
+        }
+        expect(button('Retry loading Pages')).toBeDefined();
+        expect(text()).not.toContain('No contacts found');
+        expect(text()).not.toContain('No contacts currently match');
+        pageFailure = '';
+        await retry('Retry loading Pages');
+        expect(text()).toContain('Ada Contact');
+    });
+
+    it('finishes loading with a truthful empty assignment state', async () => {
+        pageFailure = 'empty';
+        await render(component);
+        expect(text()).toContain('No Pages assigned');
+        expect(text()).not.toContain('No contacts found');
+        expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/contacts?'))).toBe(false);
+    });
+
+    it.each(['http', 'request', 'body', 'malformed'])('recovers a failed contact read: %s', async failure => {
+        contactFailure = failure;
+        await render(component);
+        if (failure === 'request' || failure === 'body') {
+            await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+            expect(contactSignals.every(signal => signal.aborted)).toBe(true);
+        }
+        expect(button('Retry loading contacts')).toBeDefined();
+        expect(text()).not.toContain('No contacts found');
+        expect(text()).not.toContain('No contacts currently match');
+        contactFailure = '';
+        await retry('Retry loading contacts');
+        expect(text()).toContain('Ada Contact');
+    });
+
+    it('keeps a tag-service failure visible while contacts load and allows retry', async () => {
+        tagFailure = true;
+        await render(component);
+        expect(text()).toContain('Ada Contact');
+        expect(button('Retry loading tags')).toBeDefined();
+        tagFailure = false;
+        await retry('Retry loading tags');
+        expect(button('Retry loading tags')).toBeUndefined();
+    });
+
+    it.each(['contacts', 'tags'])('ignores stale %s from the previously selected Page', async resource => {
+        const normalFetch = vi.mocked(fetch).getMockImplementation()!;
+        let complete!: (response: Response) => void;
+        vi.mocked(fetch).mockImplementation(async (url, options) => {
+            const path = String(url);
+            if (path === '/api/pages') return Response.json({ pages: [{ id: 'page', name: 'First' }, { id: 'other', name: 'Other' }] });
+            const oldResource = resource === 'contacts' ? path.startsWith('/api/pages/page/contacts?') : path.startsWith('/api/tags?') && path.includes('pageId=page&');
+            if (oldResource) return new Promise<Response>(resolve => { complete = resolve; });
+            return normalFetch(url, options);
+        });
+        await render(component);
+        await act(async () => { screen!.root.findAllByType('select')[0].props.onChange({ target: { value: 'other' } }); });
+        await act(async () => { complete(Response.json({ items: [{ id: 'old', psid: 'old', name: 'Stale Page data', tags: [] }], total: 1 })); });
+        expect(text()).toContain('Ada Contact');
+        expect(text()).not.toContain('Stale Page data');
+    });
+});

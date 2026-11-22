@@ -12,6 +12,7 @@ import {
     type ManualReplyRetryState
 } from '@/lib/manual-reply-retry';
 import type { Contact, Page, PaginatedResponse, Tag } from '@/types';
+import { readJson } from '@/lib/read-json';
 
 type PreparedUpload = { path: string; token: string; type: 'image' | 'video' | 'audio' | 'file'; bucket: string };
 type ContactSort = 'expiring' | 'latest' | 'name_asc' | 'name_desc';
@@ -105,20 +106,32 @@ export default function SevenDayContactsPage() {
     const [selectingAll, setSelectingAll] = useState(false);
     const [allMatchingSelected, setAllMatchingSelected] = useState(false);
     const [error, setError] = useState('');
+    const [pagesError, setPagesError] = useState('');
+    const [contactsError, setContactsError] = useState('');
+    const [tagsError, setTagsError] = useState('');
+    const [pagesLoading, setPagesLoading] = useState(true);
+    const [pagesVersion, setPagesVersion] = useState(0);
+    const [tagsVersion, setTagsVersion] = useState(0);
     const [notice, setNotice] = useState('');
     const [refreshKey, setRefreshKey] = useState(0);
     const selectAllRequestRef = useRef(0);
 
     useEffect(() => {
-        fetch('/api/pages')
-            .then((response) => response.json())
+        const controller = new AbortController();
+        setPagesLoading(true);
+        readJson<{ pages: Page[] }>('/api/pages', 'Your assigned Pages could not be loaded. Please retry.', controller.signal)
             .then((data) => {
-                const availablePages: Page[] = data.pages || [];
+                if (controller.signal.aborted) return;
+                if (!Array.isArray(data.pages)) throw new Error('Invalid Page response');
+                const availablePages = data.pages;
                 setPages(availablePages);
-                if (availablePages.length > 0) setPageId(availablePages[0].id);
+                setPagesError('');
+                setPageId(current => availablePages.find(page => page.id === current)?.id || availablePages[0]?.id || '');
             })
-            .catch(() => setError('Could not load connected Pages.'));
-    }, []);
+            .catch(() => { if (!controller.signal.aborted) setPagesError('Your assigned Pages could not be loaded. Please retry.'); })
+            .finally(() => { if (!controller.signal.aborted) setPagesLoading(false); });
+        return () => controller.abort();
+    }, [pagesVersion]);
 
     useEffect(() => {
         const timer = setTimeout(() => setDebouncedSearch(search), 300);
@@ -145,14 +158,20 @@ export default function SevenDayContactsPage() {
     useEffect(() => {
         if (!pageId) return;
         const controller = new AbortController();
-        fetch(`/api/tags?scope=all&pageId=${encodeURIComponent(pageId)}&page=1&pageSize=1000`, { signal: controller.signal })
-            .then((response) => response.json())
-            .then((data) => setTags(data.items || []))
-            .catch((fetchError) => { if (fetchError.name !== 'AbortError') setTags([]); });
+        readJson<{ items: Tag[] }>(`/api/tags?scope=all&pageId=${encodeURIComponent(pageId)}&page=1&pageSize=1000`, 'Tags could not be loaded. Please retry.', controller.signal)
+            .then((data) => {
+                if (controller.signal.aborted) return;
+                if (!Array.isArray(data.items)) throw new Error('Invalid tags response');
+                setTags(data.items);setTagsError('');
+            })
+            .catch(() => { if (!controller.signal.aborted) setTagsError('Tags could not be loaded. Please retry.'); });
         return () => controller.abort();
-    }, [pageId]);
+    }, [pageId, tagsVersion]);
 
-    const refreshContacts = useCallback(() => setRefreshKey((value) => value + 1), []);
+    const refreshContacts = useCallback(() => {
+        if (!pageId || pagesError) setPagesVersion(value => value + 1);
+        setRefreshKey(value => value + 1);
+    }, [pageId, pagesError]);
 
     const selectedContactList = Object.values(selectedContacts);
     const allVisibleSelected = contacts.length > 0 && contacts.every((contact) => selectedContacts[contact.id]);
@@ -220,9 +239,7 @@ export default function SevenDayContactsPage() {
                     ...(includeTagIds.length ? { tagIds: includeTagIds.join(',') } : {}),
                     ...(excludeTagIds.length ? { excludeTagIds: excludeTagIds.join(',') } : {})
                 });
-                const response = await fetch(`/api/pages/${encodeURIComponent(pageId)}/contacts?${params}`);
-                const data = await response.json();
-                if (!response.ok) throw new Error(data.message || 'Could not select all matching contacts.');
+                const data = await readJson<PaginatedResponse<Contact>>(`/api/pages/${encodeURIComponent(pageId)}/contacts?${params}`, 'Could not select all matching contacts. Please retry.');
                 if (selectAllRequestRef.current !== requestId) return;
 
                 const items: Contact[] = data.items || [];
@@ -254,13 +271,10 @@ export default function SevenDayContactsPage() {
             ...(excludeTagIds.length ? { excludeTagIds: excludeTagIds.join(',') } : {})
         });
         setLoading(true);
-        fetch(`/api/pages/${encodeURIComponent(pageId)}/contacts?${params}`, { signal: controller.signal })
-            .then(async (response) => {
-                const data = await response.json();
-                if (!response.ok) throw new Error(data.message || 'Could not load contacts.');
-                return data as PaginatedResponse<Contact>;
-            })
+        readJson<PaginatedResponse<Contact>>(`/api/pages/${encodeURIComponent(pageId)}/contacts?${params}`, 'Contacts could not be loaded. Please retry.', controller.signal)
             .then((data) => {
+                if (controller.signal.aborted) return;
+                if (!Array.isArray(data.items)) throw new Error('Invalid contacts response');
                 const refreshedContacts = data.items || [];
                 setContacts((current) => areContactListsEquivalent(current, refreshedContacts) ? current : refreshedContacts);
                 setTotal(data.total || 0);
@@ -275,9 +289,9 @@ export default function SevenDayContactsPage() {
                     }
                     return changed ? next : current;
                 });
-                setError('');
+                setContactsError('');
             })
-            .catch((fetchError) => { if (fetchError.name !== 'AbortError') setError(fetchError.message); })
+            .catch(() => { if (!controller.signal.aborted) setContactsError('Contacts could not be loaded. Please retry.'); })
             .finally(() => { if (!controller.signal.aborted) setLoading(false); });
         return () => controller.abort();
     }, [pageId, listPage, debouncedSearch, includeTagIds, excludeTagIds, sort, refreshKey]);
@@ -452,6 +466,7 @@ export default function SevenDayContactsPage() {
                 <label className="text-xs font-semibold">Facebook Page
                     <select value={pageId} onChange={(event) => {
                         setPageId(event.target.value); setListPage(1); clearSelection();
+                        setContacts([]);setTags([]);setTotal(0);setContactsError('');setTagsError('');
                         setIncludeTagIds([]); setExcludeTagIds([]); setText(''); setFiles([]);
                     }} className="block mt-1 w-full border border-black bg-white p-2 text-sm">
                         {pages.length === 0 && <option value="">No connected Pages</option>}
@@ -476,6 +491,18 @@ export default function SevenDayContactsPage() {
                 <TagFilter label="Exclude any of these tags" tags={tags} selected={excludeTagIds} onChange={(ids) => { setExcludeTagIds(ids); setListPage(1); }} />
             </div>
 
+            {pagesError && <div role="alert" className="border border-red-600 bg-red-50 p-3 text-sm">
+                <p>{pagesError}</p><button disabled={pagesLoading} className="font-bold underline" onClick={() => setPagesVersion(value => value + 1)}>Retry loading Pages</button>
+            </div>}
+            {contactsError && <div role="alert" className="border border-red-600 bg-red-50 p-3 text-sm">
+                <p>{contactsError}</p><button className="font-bold underline" onClick={refreshContacts}>Retry loading contacts</button>
+            </div>}
+            {tagsError && <div role="alert" className="border border-red-600 bg-red-50 p-3 text-sm">
+                <p>{tagsError}</p><button className="font-bold underline" onClick={() => setTagsVersion(value => value + 1)}>Retry loading tags</button>
+            </div>}
+            {!pagesLoading && !pagesError && !pages.length && <div role="status" className="border border-black p-4">
+                <p className="font-bold">No Pages assigned</p><a className="underline" href="/dashboard/connect">Connect a Page</a> or ask your administrator to assign one.
+            </div>}
             {error && <p role="alert" className="border border-red-600 bg-red-50 text-red-800 p-3 text-sm">{error}</p>}
             {notice && <p role="status" className="border border-green-700 bg-green-50 text-green-800 p-3 text-sm">{notice}</p>}
 
@@ -495,7 +522,7 @@ export default function SevenDayContactsPage() {
                         </span>
                     </div>
                     {loading && contacts.length === 0 && <p className="p-4 text-sm text-gray-600">Loading contacts…</p>}
-                    {!loading && contacts.length === 0 && <p className="p-4 text-sm text-gray-600">No contacts currently match this 7-day window and filter. Sync contacts if older conversations have not been imported yet.</p>}
+                    {!loading && !pagesLoading && pageId && !pagesError && !contactsError && contacts.length === 0 && <p className="p-4 text-sm text-gray-600">No contacts currently match this 7-day window and filter. Sync contacts if older conversations have not been imported yet.</p>}
                     {contacts.map((contact) => (
                         <label key={contact.id} className={`flex border-b border-black last:border-b-0 cursor-pointer hover:bg-gray-50 ${selectedContacts[contact.id] ? 'bg-gray-100 border-l-4 border-l-black' : ''}`}>
                             <span className="flex items-start p-4 pr-1">

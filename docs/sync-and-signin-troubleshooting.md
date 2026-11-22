@@ -238,6 +238,15 @@ on the next minute tick or window focus. Leaving the dashboard cancels that chec
 Regression tests exercise stalled requests, stalled bodies, retry recovery, and
 continued membership checking; Vercel runs them before compiling each deployment.
 
+Contacts and 7-Day Contacts also bound Page, contact and tag reads to twelve
+seconds, including response bodies. Failed reads have separate retry controls and
+do not appear as empty contact lists. Accounts with no assignments finish loading
+and show the Page connection/assignment instructions. Switching Pages discards
+late contact/tag responses from the previous selection. Contact API database reads
+have eight-second deadlines; account or assignment service failures return `503`
+instead of being mistaken for sign-out or revoked access. Missing assignments
+still return `403`, and no read retry restarts a sync or sends a message.
+
 Run `node --env-file=.env.local scripts/verify-page-access.mjs` for a read-only
 audit of Page assignments and the queries used by members. This does not exercise
 live OAuth, submitted passwords, scheduler execution, or message delivery.
