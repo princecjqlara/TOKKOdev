@@ -1,3 +1,4 @@
+import { traceFunction, traceProgress } from '@/lib/operation-telemetry';
 import { databaseRequest } from './database-request';
 import { classifyMessengerSystemMessage } from './messaging-auto-tag';
 
@@ -33,7 +34,7 @@ export function inquiryEventFromWebhook(pageFacebookId: string, event: any): { e
     };
 }
 
-export async function captureWebhookInquiry(db: any, pageId: string, pageFacebookId: string, event: any,
+async function captureWebhookInquiryImplementation(db: any, pageId: string, pageFacebookId: string, event: any,
     contactId?: string, newContact = false): Promise<void> {
     const parsed = inquiryEventFromWebhook(pageFacebookId, event);
     if (!parsed) return;
@@ -47,11 +48,12 @@ export async function captureWebhookInquiry(db: any, pageId: string, pageFaceboo
         p_page: pageId, p_contact: contactId, p_events: [parsed.event], p_new_contact: newContact
     }));
     if (result.error) throw result.error;
+    traceProgress({ completedUnits: 1 });
 }
 
 /** Reuse already-authorized history responses; this performs no Meta reads.
  * Only provider IDs/times after the SQL activation watermark are accepted. */
-export async function captureSavedInquiryMessages(db: any, page: { id: string; fb_page_id: string }, psid: string,
+async function captureSavedInquiryMessagesImplementation(db: any, page: { id: string; fb_page_id: string }, psid: string,
     messages: { id?: string; message?: string; from?: { id?: string }; created_time?: string }[],
     resolveContact?: () => Promise<{ id: string } | null>): Promise<void> {
     const events = messages.flatMap(message => {
@@ -75,6 +77,7 @@ export async function captureSavedInquiryMessages(db: any, page: { id: string; f
             p_page: page.id, p_contact: contact.id, p_events: events.slice(offset, offset + 100), p_new_contact: false
         }));
         if (result.error) throw result.error;
+        traceProgress({ completedUnits: 1 });
     }
 }
 
@@ -93,3 +96,7 @@ export type InquiryReport = {
     items: { episode_id: number; contact_id: string; name: string | null; psid: string; kind: string; started_at: string;
         last_inbound_at: string; inbound_messages: number; mature: boolean; first_reply_at: string | null; stage: string }[];
 };
+
+export const captureWebhookInquiry = traceFunction('inquiry_capture', captureWebhookInquiryImplementation);
+
+export const captureSavedInquiryMessages = traceFunction('inquiry_capture', captureSavedInquiryMessagesImplementation);

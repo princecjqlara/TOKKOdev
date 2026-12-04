@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { verifyResumableMessagingScan } from './verify-resumable-messaging-scan.mjs';
 const require = createRequire(resolve('outputs/campaign-scale-tools/package.json'));
 const { PGlite } = require('@electric-sql/pglite');
 const db = await PGlite.create();
@@ -157,6 +158,7 @@ try {
     await db.exec('SET enable_seqscan=off');
     const plan = await db.query('EXPLAIN (FORMAT JSON) SELECT source_type FROM outbound_message_events WHERE page_id=$1 AND message_id=$2', [page, 'synthetic-500']);
     eq(JSON.stringify(plan.rows).includes('outbound_message_events_message_id_key'), true);
+    checks += await verifyResumableMessagingScan(db, page, owner, contact);
     console.log(JSON.stringify({ passed: true, checks, baseline_duplicate_writes: baseline, optimized_duplicate_writes: optimized,
         production_writes: 0, real_http_requests: 0, customer_messages_sent: 0 }));
 } catch (error) {

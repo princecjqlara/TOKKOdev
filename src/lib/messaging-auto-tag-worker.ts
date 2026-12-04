@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { MESSAGING_AUTO_TAG_WINDOW_MS } from './messaging-auto-tag';
 import { databaseRequest } from './database-request';
 import { requestWithTimeout } from './request-timeout';
+import { processResumableMessagingScan } from './messaging-auto-tag-resumable';
 
 type Page = {
     id: string;
@@ -21,6 +22,7 @@ async function getMessagesSince(conversationId: string, token: string, since: st
     let next: string | null = `https://graph.facebook.com/v21.0/${encodeURIComponent(conversationId)}/messages?fields=id,message,from,created_time&limit=100`;
     const messages: Message[] = [];
     const seen = new Set<string>();
+    const sinceMs = Date.parse(since);
 
     for (let page = 0; next && page < 10; page++) {
         const url: URL = new URL(next);
@@ -37,12 +39,16 @@ async function getMessagesSince(conversationId: string, token: string, since: st
         }, 5_000, 'Messenger history request timed out', signal);
         if (!response.ok || body.error) throw new Error(body.error?.message || `Messenger history HTTP ${response.status}`);
         if (!Array.isArray(body.data)) throw new Error('Messenger history returned incomplete data');
-        const rows = body.data;
-        if (rows.some(message => !message.id || !Number.isFinite(Date.parse(message.created_time)))) {
-            throw new Error('Messenger history returned missing message identifiers or timestamps');
+        let crossedWindow = false;
+        for (const message of body.data) {
+            const timestamp = Date.parse(message.created_time);
+            if (!message.id || !Number.isFinite(timestamp)) {
+                throw new Error('Messenger history returned missing message identifiers or timestamps');
+            }
+            if (timestamp >= sinceMs) messages.push(message);
+            else crossedWindow = true;
         }
-        messages.push(...rows.filter(message => new Date(message.created_time).getTime() >= new Date(since).getTime()));
-        if (rows.some(message => new Date(message.created_time).getTime() < new Date(since).getTime())) return messages;
+        if (crossedWindow) return messages;
         next = body.paging?.next || null;
     }
     if (next) throw new Error('Messenger history exceeded the safe per-conversation limit');
@@ -66,6 +72,11 @@ export async function processOneMessagingAutoTagPage(options: {
     const timeout = setTimeout(() => controller.abort(), Math.max(1000, Math.min(20000, options.maxProcessingTimeMs || 18000)));
 
     try {
+        // Enable only after migration 20261204_007 and replay/rollback verification.
+        if (process.env.MESSAGING_RESUMABLE_SCAN_ENABLED === 'true') {
+            return await processResumableMessagingScan(db, current, owner, controller.signal,
+                Date.now() + Math.max(1000, Math.min(20000, options.maxProcessingTimeMs || 18000)), options.conversationLimit);
+        }
         const ids = await loadMessagingAutoTagIds(db, current.id);
         const applyMessengerTags = createContactMessagingAutoTagger(db, current, ids);
         const windowStart = new Date(Date.parse(runStartedAt) - MESSAGING_AUTO_TAG_WINDOW_MS).toISOString();

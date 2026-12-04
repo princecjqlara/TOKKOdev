@@ -1,3 +1,4 @@
+import { traceFunction, traceProgress, traceOutcome } from '@/lib/operation-telemetry';
 import { randomUUID } from 'crypto';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import {
@@ -420,7 +421,7 @@ async function claimExportJobWithoutRpc(jobId?: string): Promise<ExportJob | nul
     return claimed as ExportJob | null;
 }
 
-export async function processOneConversationExportBatch(
+async function processOneConversationExportBatchImplementation(
     jobId?: string,
     context?: ExportProcessingContext
 ) {
@@ -433,6 +434,7 @@ export async function processOneConversationExportBatch(
         ? await claimExportJobWithoutRpc(jobId)
         : (Array.isArray(data) ? data[0] : data) as ExportJob | undefined;
     if (!job) return null;
+    traceProgress({ retries: job.attempt_count > 0 ? 1 : 0 });
 
     try {
         await ensureExportBucket();
@@ -528,6 +530,7 @@ export async function processOneConversationExportBatch(
 
         return { jobId: job.id, complete, processedItems, conversations, messages: rows.length };
     } catch (batchError) {
+        traceOutcome('failure');
         await markJobError(job, batchError);
         return {
             jobId: job.id,
@@ -567,3 +570,5 @@ export async function processConversationExportQueue(options?: {
     }
     return results;
 }
+
+export const processOneConversationExportBatch = traceFunction('export', processOneConversationExportBatchImplementation, r => r && "complete" in r && r.complete ? 1 : 0);

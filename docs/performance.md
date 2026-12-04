@@ -155,3 +155,98 @@ detected HTTP 402, skipped HTTP calls during cooldown, and made later bounded
 probes without changing customer queues. Database size fell from approximately
 1.19 GB to 1.03 GB. Vercel's environment preflight returned HTTP 403, so the
 application changes could not be published from this session.
+
+## Dashboard, contact selection and AI history measurements
+
+The dashboard totals route checks the signed-in user's Page membership once and
+issues three parallel exact count requests with empty bodies. Previously the
+browser called three listing routes, each checked access and returned one record.
+The latest-campaign poll also skips the unused exact total. Page-specific campaign
+reads look up that membership directly. Membership-only and credentials-based
+Page reads omit access tokens from the database projection.
+
+Seven-day chronological bulk selection now seeks from the last inbound timestamp
+and contact ID. The database timestamp retains microsecond precision. Each
+continuation reapplies authorization, the current messaging window, and all
+filters. Selection retrieves ID, display name, inbound time and update time.
+The UI still checks expiry before delivery. A traversal reads live data across
+requests, so edits during selection can change membership or ordering. Name
+sorting and numbered navigation still use offsets.
+
+The local PostgreSQL 17 benchmark seeded 280,000 synthetic contacts across two
+Pages and compared the 1,000 records after offset 100,000. It used the existing
+Page/time index shape. Complete ordered walks matched a single ordered read for
+both chronological sorts, repeated timestamps, wildcard, numeric, Unicode and
+empty-result searches. In the final run with 12 concurrent clients and 144
+samples per variant:
+
+| Sort | Offset p50 / p95 | Cursor p50 / p95 | Offset / cursor pages per second |
+| --- | --- | --- | --- |
+| Expiring first | 80.8 / 100.3 ms | 18.1 / 71.6 ms | 120 / 325 |
+| Latest first | 85.5 / 106.0 ms | 17.7 / 29.6 ms | 113 / 391 |
+
+JSON serialization of the synthetic selected columns used 154,981 bytes per
+page compared with 391,981 bytes for the wider rows. These timings cover local
+SQL and driver decoding. The hosted API also pays for authorization, filters,
+HTTP transport and serialization. The benchmark prints each concurrency level's
+sample count, latency percentiles, throughput and bytes.
+
+AI campaigns reuse Meta's embedded first history page and follow continuation
+URLs. Successful retrieval of a complete embedded conversation costs one Graph
+request instead of two. The loop and standard sender keep their original history
+budgets and model prompts. The generation helper reports fallback status and
+timeouts without recording generated text. Worker history filtering parses the
+cutoff once and each message timestamp once.
+
+The existing lossless export codec recovered the exact source bytes on a synthetic
+3,825,000-byte repetitive CSV (24,190 bytes stored, 10 ms encode) and a 4 MiB
+random input (4 MiB stored, 207 ms encode). This single-host check illustrates
+the cost of trying compression on incompressible bytes. The retention changes
+elsewhere in the working tree require independent review and release.
+
+### Reproducing the measurements
+
+```powershell
+node scripts/inventory-api-work.mjs
+$pgTools = Join-Path $env:TEMP 'tokko-perf-pg-tools'
+npm install --prefix $pgTools embedded-postgres@17.12.0-beta.19
+node scripts/benchmark-contact-traversal.mjs $pgTools
+node --env-file=.env.local scripts/sample-database-workload.mjs ucirfbweulbvjxmvtiox 60
+```
+
+The inventory follows static imports for 66 route modules. It includes shared
+module dependencies that may execute on other branches. Dynamic imports,
+internal SQL and indirect provider requests require tracing. The sampler reports
+statement-ID deltas without query text and requires a trusted Supabase certificate
+chain. Set NODE_EXTRA_CA_CERTS to the Supabase root certificate if needed.
+
+A 60-second production sample showed zero executions of the four previously
+identified high-cost statements. In a separate trailing-hour read, 241 cron
+executions succeeded and the HTTP response store contained four 402 responses.
+This prevents attributing healthy-path cost or throughput gains to ingestion
+changes. Re-sample during normal traffic and correlate with completed imports,
+received events, and worker queue age before modifying ingestion transactions,
+concurrency, or indexes.
+
+These application changes need no SQL migration. Release them independently
+of the export-retention changes. Verify deployment access, then compare
+hosted request duration, membership failures, result counts, provider calls,
+queue age and cost per completed operation with the previous revision under
+comparable traffic. Restore the previous application revision if these regress.
+
+### Release and measurement procedure
+
+`node scripts/prepare-performance-release.mjs` expands the current Git revision under `.worktrees/` and overlays the application allowlist. The generated `release-manifest.json` records the base revision and SHA-256 of each overlay. Run `npm run test:release` and `npm run build` inside that candidate. Release the verified candidate after `npm run env:check:vercel` passes in the maintained checkout. Verify the active revision and function region before comparing intervals.
+
+The subsequent worker release uses `database/migration_resumable_messaging_scan.sql`. `npm run test:performance:sql` exercises the service-only RPC, rollback on failed tag assignment, historical and invalid counters under replay, and lease rejection. After the first application release, run the following from the maintained checkout with the trusted Supabase certificate chain configured.
+
+```powershell
+node --env-file=.env.local scripts/configure-resumable-messaging-scan.mjs --preflight --expected-project ucirfbweulbvjxmvtiox
+node --env-file=.env.local scripts/configure-resumable-messaging-scan.mjs --apply --expected-project ucirfbweulbvjxmvtiox
+```
+
+The installer checks the ledger, saves private schema definitions and rehearses a transactional rollback. Enable `MESSAGING_RESUMABLE_SCAN_ENABLED=true` with the worker release and observe ordinary scheduled runs. Each run resumes the saved conversation batch and commits each provider page under its lease. Reverting the application and unsetting the flag leaves the additive checkpoint data available for recovery.
+
+Set `OPERATION_TRACE_SAMPLE_RATE` between 0 and 1 for sampled numeric operation logs. The default is 0. Use 1 during a bounded acceptance interval. Save `[OPERATION_TRACE]` lines under ignored `outputs/` and collect `sample-database-workload.mjs` over the same UTC interval. Run `node scripts/report-operation-cost.mjs traces.jsonl workload.json billing.json` with matching `started_at`, `ended_at` and a map of actual allocated USD amounts under `operation_cost_usd`. Omit the billing file when costs are unavailable. Database and provider waits can overlap. The dashboard measurement covers its totals endpoint. A cold start denotes the first instrumented operation in a loaded module. Memory is sampled process RSS and byte counts cover responses with declared lengths.
+
+Collect comparable busy and quiet periods after hosting recovers. Use the observed operation mix for an isolated baseline/candidate concurrency ramp and recovery run. Compare p50/p95/p99, completed work, oldest queued work, provider calls and cost including failed attempts. Test private/shared tag visibility and membership revocation before adopting a projection or cache. Measure compression CPU, stored bytes and decoded byte equality for each object type. Index, ingestion, cache and storage decisions remain pending those measurements.
