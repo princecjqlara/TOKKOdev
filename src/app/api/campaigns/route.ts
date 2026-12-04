@@ -57,6 +57,7 @@ export async function GET(request: NextRequest) {
         }
 
         const searchParams = request.nextUrl.searchParams;
+        const includeCount = searchParams.get('includeCount') !== 'false';
         const campaignId = searchParams.get('campaignId')?.trim() || '';
         const page = campaignId ? 1 : Math.max(1, parseInt(searchParams.get('page') || '1') || 1);
         const pageSize = Math.max(1, Math.min(100, parseInt(searchParams.get('pageSize') || '25') || 25));
@@ -67,10 +68,13 @@ export async function GET(request: NextRequest) {
         const supabase = getSupabaseAdmin();
 
         // Get user's accessible pages
-        const { data: userPages, error: accessError } = await databaseRequest(supabase
+        const memberships = supabase
             .from('user_pages')
             .select('page_id')
-            .eq('user_id', session.user.id));
+            .eq('user_id', session.user.id);
+        const { data: userPages, error: accessError } = await databaseRequest(
+            pageId && !campaignId ? memberships.eq('page_id', pageId) : memberships
+        );
 
         if (accessError) throw accessError;
         const accessiblePageIds = userPages?.map(up => up.page_id) || [];
@@ -87,13 +91,13 @@ export async function GET(request: NextRequest) {
                 items: [],
                 page,
                 pageSize,
-                total: 0
+                total: includeCount ? 0 : null
             } as PaginatedResponse<Campaign>);
         }
 
         let query = supabase
             .from('campaigns')
-            .select('*, pages(name)', { count: 'exact' })
+            .select('*, pages(name)', includeCount ? { count: 'exact' } : {})
             .in('page_id', accessiblePageIds)
             .order(searchParams.get('latestBulk') === 'true' ? 'started_at' : 'created_at', { ascending: false, nullsFirst: false })
             .order('created_at', { ascending: false });
@@ -134,7 +138,7 @@ export async function GET(request: NextRequest) {
             items: campaigns || [],
             page,
             pageSize,
-            total: count || 0
+            total: includeCount ? count || 0 : null
         } as PaginatedResponse<Campaign>);
     } catch (error) {
         console.error('Error fetching campaigns:', error);

@@ -128,6 +128,7 @@ describe('GET /api/pages', () => {
             mocks.getSupabaseAdmin.mockReturnValue(db); mocks.getSessionFromRequest.mockResolvedValue({ user: { id: 'user_1', provider } });
             const body = await (await GET(createRequest(search))).json();
             expect(body.pages).toEqual([]);
+            expect(db.select.mock.calls[0][0]).not.toContain('access_token');
             expect(mocks.restoreFacebookPages).not.toHaveBeenCalled(); expect(fetch).not.toHaveBeenCalled();
         }
     );

@@ -66,7 +66,16 @@ describe('GET /api/campaigns Page isolation', () => {
             range: vi.fn(async (start: number, end: number) => ({ data: records.slice(start, end + 1), count: records.length, error: null }))
         };
         const from = vi.fn((table: string) => {
-            if (table === 'user_pages') return { select: () => ({ eq: async () => ({ data: pageIds.map(page_id => ({ page_id })), error: accessError }) }) };
+            if (table === 'user_pages') {
+                const rows = pageIds.map(page_id => ({ page_id }));
+                const membershipQuery = {
+                    eq: (_column: string, id: string) => Promise.resolve({
+                        data: rows.filter(row => row.page_id === id), error: accessError
+                    }),
+                    then: (resolve: (result: unknown) => void) => resolve({ data: rows, error: accessError })
+                };
+                return { select: () => ({ eq: () => membershipQuery }) };
+            }
             if (table === 'campaigns') return query;
             throw Error(`Unexpected table: ${table}`);
         });
@@ -84,9 +93,10 @@ describe('GET /api/campaigns Page isolation', () => {
 
     it('scopes the latest bulk report to assigned Pages and excludes untouched drafts', async () => {
         const { query } = listingDatabase();
-        const response = await GET(new NextRequest('http://localhost/api/campaigns?pageId=page_2&pageSize=1&latestBulk=true'));
+        const response = await GET(new NextRequest('http://localhost/api/campaigns?pageId=page_2&pageSize=1&latestBulk=true&includeCount=false'));
         expect(response.status).toBe(200);
         expect(await response.json()).toMatchObject({ items: [{ id: 'campaign_2', page_id: 'page_2' }] });
+        expect(query.select).toHaveBeenCalledWith('*, pages(name)', {});
         expect(query.or).toHaveBeenCalledWith('sent_count.gt.0,failed_count.gt.0,started_at.not.is.null,status.in.(sending,completed,cancelled)');
         expect(query.order).toHaveBeenCalledWith('started_at', { ascending: false, nullsFirst: false });
     });

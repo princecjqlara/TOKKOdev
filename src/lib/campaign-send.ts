@@ -1,6 +1,7 @@
+import { traceFunction, traceProgress } from './operation-telemetry';
 import { generatePersonalizedMessage } from './ai';
 import { parseCampaignMessageParts } from './campaign-message-sequence';
-import { getConversationIdForPsid, getConversationMessages, sendMessage, getPageTemplates, takeThreadControl } from './facebook';
+import { getPersonalizationHistory, sendMessage, getPageTemplates, takeThreadControl } from './facebook';
 import { getBaseTemplateName, ALL_UTILITY_TEMPLATES as TEMPLATE_DEFS } from './facebook-templates';
 import { normalizeContactName } from './contact-names';
 import { replaceTemplateVariables } from './placeholders';
@@ -129,7 +130,7 @@ function getTemplateLanguage(template: Record<string, unknown>): string | null {
     return null;
 }
 
-export async function sendCampaignById({
+async function sendCampaignByIdImplementation({
     campaignId,
     supabase = getSupabaseAdmin(),
     userId,
@@ -627,20 +628,9 @@ export async function sendCampaignById({
 
                     if (useAiMessages && campaign.ai_prompt) {
                         try {
-                            const conversationId = await getConversationIdForPsid(
-                                page.fb_page_id,
-                                recipient.contact_psid,
-                                page.access_token
+                            const messages = await getPersonalizationHistory(
+                                page.fb_page_id, recipient.contact_psid, page.access_token
                             );
-
-                            let messages: { id: string; message: string; from: { id: string; name?: string }; created_time: string }[] = [];
-                            if (conversationId) {
-                                messages = await getConversationMessages(
-                                    conversationId,
-                                    page.access_token
-                                );
-                            }
-
                             const messageToSend = await generatePersonalizedMessage(
                                 campaign.ai_prompt,
                                 normalizedContactName || 'Friend',
@@ -648,10 +638,8 @@ export async function sendCampaignById({
                                 page.fb_page_id
                             );
                             messagesToSend = [{ text: messageToSend }];
-
-                            console.log(`AI generated message for ${recipient.contact_name || recipient.contact_psid}`);
-                        } catch (aiError) {
-                            console.warn(`AI generation failed for ${recipient.contact_psid}, using fallback:`, (aiError as Error).message);
+                        } catch {
+                            console.warn('[AI] Using the campaign template fallback');
                             messagesToSend = [{ text: replaceTemplateVariables(campaign.ai_prompt, placeholderContact) }];
                         }
                     } else {
@@ -952,6 +940,7 @@ export async function sendCampaignById({
                 if (result.status === 'fulfilled') {
                     if (result.value.success) {
                         sentThisRun++;
+                        traceProgress({ completedUnits: 1 });
                     } else if (!result.value.pauseCampaign) {
                         failedThisRun++;
                     }
@@ -1165,3 +1154,5 @@ export async function sendCampaignById({
         }
     }
 }
+
+export const sendCampaignById = traceFunction('scheduled_delivery', sendCampaignByIdImplementation);

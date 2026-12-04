@@ -423,6 +423,42 @@ describe('GET /api/pages/[pageId]/contacts', () => {
         }
     });
 
+    it.each(['expiring', 'latest'])('continues a %s selection after the exact timestamp and ID', async sort => {
+        mocks.getServerSession.mockResolvedValue({ user: { id: 'user_1' } });
+        const id = '00000000-0000-4000-8000-000000000001';
+        const inbound = '2026-12-03T14:25:18.123456+00:00';
+        const db = createSupabaseMock({ contactsData: [{ id, last_inbound_at: inbound }] });
+        mocks.getSupabaseAdmin.mockReturnValue(db);
+        const url = 'http://localhost/api/pages/page_1/contacts?humanAgentWindow=true&view=bulk-selection&pageSize=1&sort=' + sort;
+        const params = Promise.resolve({ pageId: 'page_1' });
+        const first = await (await GET(createRequest(url), { params })).json();
+        expect(first.nextCursor).toEqual(expect.any(String));
+        expect(first.total).toBeNull();
+        const next = await GET(createRequest(url + '&page=2&cursor=' + first.nextCursor), { params });
+        expect(next.status).toBe(200);
+        expect(db.contactsRange).toHaveBeenLastCalledWith(0, 0);
+        expect(db.contactsSelect).toHaveBeenCalledWith('id,name,last_inbound_at,updated_at');
+        expect(db.contactsOr).toHaveBeenCalledWith(`last_inbound_at.${sort === 'expiring' ? 'gt' : 'lt'}.${inbound},and(last_inbound_at.eq.${inbound},id.gt.${id})`);
+        expect(db.contactsOrder).toHaveBeenLastCalledWith('id', { ascending: true });
+        const denied = await GET(createRequest(url + '&cursor=' + first.nextCursor), { params: Promise.resolve({ pageId: 'other' }) });
+        expect(denied.status).toBe(400);
+    });
+
+    it('continues a short nonempty selection page and rechecks revoked membership', async () => {
+        mocks.getServerSession.mockResolvedValue({ user: { id: 'user_1' } });
+        const id = '00000000-0000-4000-8000-000000000001';
+        mocks.getSupabaseAdmin.mockReturnValue(createSupabaseMock({ contactsData: [{ id, last_inbound_at: '2026-12-03T14:25:18.123456+00:00' }] }));
+        const url = 'http://localhost/api/pages/page_1/contacts?humanAgentWindow=true&view=bulk-selection&pageSize=1000&sort=latest';
+        const params = Promise.resolve({ pageId: 'page_1' });
+        const first = await (await GET(createRequest(url), { params })).json();
+        expect(first.nextCursor).toEqual(expect.any(String));
+        mocks.getSupabaseAdmin.mockReturnValue(createSupabaseMock({ hasAccess: false }));
+        expect((await GET(createRequest(url + '&cursor=' + first.nextCursor), { params })).status).toBe(403);
+        mocks.getSupabaseAdmin.mockReturnValue(createSupabaseMock({ contactsData: [] }));
+        const last = await (await GET(createRequest(url + '&cursor=' + first.nextCursor), { params })).json();
+        expect(last.nextCursor).toBeNull();
+    });
+
     it('can skip tag hydration for cross-page contact selection', async () => {
         mocks.getServerSession.mockResolvedValue({ user: { id: 'user_1' } });
         const supabase = createSupabaseMock();

@@ -14,7 +14,6 @@ interface Stats {
     totalContacts: number;
     totalTags: number;
     totalCampaigns: number;
-    recentContacts: number;
 }
 
 export default function DashboardPage() {
@@ -24,8 +23,7 @@ export default function DashboardPage() {
     const [stats, setStats] = useState<Stats>({
         totalContacts: 0,
         totalTags: 0,
-        totalCampaigns: 0,
-        recentContacts: 0
+        totalCampaigns: 0
     });
     const [loading, setLoading] = useState(true);
     const [syncing, setSyncing] = useState(false);
@@ -57,7 +55,7 @@ export default function DashboardPage() {
             refreshing = true;
             try {
                 const data = await requestWithTimeout(async signal => {
-                    const response = await fetch(`/api/campaigns?pageId=${selectedPageId}&pageSize=1&latestBulk=true`, { signal });
+                    const response = await fetch(`/api/campaigns?pageId=${selectedPageId}&pageSize=1&latestBulk=true&includeCount=false`, { signal });
                     if (!response.ok) throw new Error('Latest bulk results could not be refreshed.');
                     return response.json();
                 }, 12_000, 'Latest bulk results timed out.', controller.signal);
@@ -95,23 +93,12 @@ export default function DashboardPage() {
         const request = ++statsRequest.current;
         setStatsError(null);
         try {
-            const [contactsData, tagsData, campaignsData] = await requestWithTimeout(async signal => {
-                const results = await Promise.all([
-                    fetch(`/api/pages/${pageId}/contacts?pageSize=1&includeTags=false`, { signal }),
-                    fetch(`/api/tags?scope=page&pageId=${pageId}&pageSize=1`, { signal }),
-                    fetch(`/api/campaigns?pageId=${pageId}&pageSize=1`, { signal })
-                ]);
-                if (results.some(response => !response.ok)) throw new Error('Dashboard totals could not be loaded.');
-                return Promise.all(results.map(response => response.json()));
+            const totals = await requestWithTimeout(async signal => {
+                const response = await fetch(`/api/pages/${pageId}/stats`, { signal });
+                if (!response.ok) throw new Error('Dashboard totals could not be loaded.');
+                return response.json() as Promise<Stats>;
             }, 12_000, 'Loading dashboard totals timed out.');
-            if (request !== statsRequest.current) return;
-
-            setStats({
-                totalContacts: contactsData.total || 0,
-                totalTags: tagsData.total || 0,
-                totalCampaigns: campaignsData.total || 0,
-                recentContacts: 0
-            });
+            if (request === statsRequest.current) setStats(totals);
         } catch (error) {
             console.error('Error fetching stats:', error);
             if (request === statsRequest.current) setStatsError('Dashboard totals could not be loaded. Please retry.');

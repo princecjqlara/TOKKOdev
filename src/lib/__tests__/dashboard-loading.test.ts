@@ -43,17 +43,18 @@ describe('dashboard loading recovery', () => {
         expect(JSON.stringify(screen!.toJSON())).not.toContain('Retry loading Pages');
     });
 
-    it.each(['request', 'response body'])('offers a working totals retry when the contacts %s stalls', async stage => {
+    it.each(['request', 'response body'])('offers a working totals retry when the stats %s stalls', async stage => {
         let stalled = true;
         let signal: AbortSignal | undefined;
         vi.stubGlobal('fetch', vi.fn(async (url: string, options?: RequestInit) => {
             if (url === '/api/pages') return Response.json({ pages: [{ id: 'page', name: 'Assigned Page' }] });
-            if (url.startsWith('/api/pages/page/contacts') && stalled) {
+            if (url === '/api/pages/page/stats' && stalled) {
                 signal = options?.signal as AbortSignal;
                 if (stage === 'request') return new Promise<Response>(() => {});
                 return { ok: true, json: () => new Promise(() => {}) } as Response;
             }
-            return Response.json({ items: [], total: 5 });
+            if (url === '/api/pages/page/stats') return Response.json({ totalContacts: 5, totalTags: 2, totalCampaigns: 3 });
+            return Response.json({ items: [] });
         }));
         await act(async () => { screen = create(React.createElement(DashboardPage)); });
         await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });

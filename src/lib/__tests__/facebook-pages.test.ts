@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FACEBOOK_REAUTH_MESSAGE } from '../facebook-permissions';
 import {
     getConversationForPsid,
+    getPersonalizationHistory,
     getConversationIdForPsid,
     getConversationMessages,
     getFacebookPages,
@@ -222,6 +223,24 @@ describe('strict conversation reads', () => {
         const requestUrl = new URL(fetchMock.mock.calls[0][0]);
         expect(requestUrl.searchParams.get('fields')).toContain('messages.limit(100)');
         expect(requestUrl.searchParams.get('limit')).toBe('50');
+    });
+
+    it('uses one Graph request for complete embedded AI history', async () => {
+        const messages = [{ id: 'm1', message: 'Full message' }];
+        const fetchMock = vi.fn().mockResolvedValue(createJsonResponse(true, { data: [{ id: 'thread', messages: { data: messages } }] }));
+        vi.stubGlobal('fetch', fetchMock);
+        expect(await getPersonalizationHistory('page', 'person', 'token')).toEqual(messages);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('follows a short embedded page through its continuation for personalization', async () => {
+        const next = 'https://graph.facebook.com/thread/messages?after=cursor';
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(createJsonResponse(true, { data: [{ id: 'thread', messages: { data: [{ id: 'm1' }], paging: { next } } }] }))
+            .mockResolvedValueOnce(createJsonResponse(true, { data: [{ id: 'm2' }] }));
+        vi.stubGlobal('fetch', fetchMock);
+        expect(await getPersonalizationHistory('page', 'person', 'token')).toEqual([{ id: 'm1' }, { id: 'm2' }]);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
     });
 
     it('loads a selected contact conversation and its first message page together', async () => {

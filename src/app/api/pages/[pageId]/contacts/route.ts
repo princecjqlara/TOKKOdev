@@ -1,3 +1,5 @@
+import { traceFunction } from '@/lib/operation-telemetry';
+import { decodeContactCursor, encodeContactCursor } from '@/lib/contact-selection-cursor';
 import { NextRequest, NextResponse } from 'next/server';
 import { canReadPageTag, assertReadableTagIds } from '@/lib/tag-access';
 import { AccessError } from '@/lib/account-security';
@@ -25,7 +27,7 @@ function getDateToEndString(dateTo: string): string {
 }
 
 // GET /api/pages/[pageId]/contacts - Get contacts with pagination
-export async function GET(
+async function GETImplementation(
     request: NextRequest,
     { params }: { params: Promise<{ pageId: string }> }
 ) {
@@ -79,8 +81,15 @@ export async function GET(
         const sendableOnly = searchParams.get('sendable') === 'true'; // Only return contacts with valid PSIDs
         const humanAgentWindowOnly = searchParams.get('humanAgentWindow') === 'true';
         const humanAgentSort = getHumanAgentSort(searchParams.get('sort'));
-        const includeCount = searchParams.get('includeCount') !== 'false';
-        const includeTags = searchParams.get('includeTags') !== 'false';
+        const selection = searchParams.get('view') === 'bulk-selection' && humanAgentWindowOnly;
+        const chronological = selection && (humanAgentSort === 'expiring' || humanAgentSort === 'latest');
+        const token = searchParams.get('cursor');
+        const cursor = chronological && token ? decodeContactCursor(token, pageId, humanAgentSort) : null;
+        if (token !== null && !cursor) {
+            return NextResponse.json({ message: 'Invalid contact selection cursor.' }, { status: 400 });
+        }
+        const includeCount = !selection && searchParams.get('includeCount') !== 'false';
+        const includeTags = !selection && searchParams.get('includeTags') !== 'false';
         const dateFrom = searchParams.get('dateFrom') || '';
         const dateTo = searchParams.get('dateTo') || '';
         const dateFilterMode: DateFilterMode = searchParams.get('dateFilterMode') === 'exclude'
@@ -138,7 +147,8 @@ export async function GET(
             tagIds.length > 0 ? 'included_tag_filter:contact_tags!inner()' : '',
             excludeTagIds.length > 0 ? 'excluded_tag_filter:contact_tags!left()' : ''
         ].filter(Boolean).join(',');
-        const contactSelect = (tagFilterSelect ? `*,${tagFilterSelect}` : '*') as '*';
+        const columns = selection ? 'id,name,last_inbound_at,updated_at' : '*';
+        const contactSelect = [columns, tagFilterSelect].filter(Boolean).join(',') as '*';
         const contactsTable = supabase.from('contacts');
         let query = includeCount
             ? contactsTable.select(contactSelect, { count: 'exact' })
@@ -221,9 +231,14 @@ export async function GET(
         }
 
         // Apply pagination
-        const from = (page - 1) * pageSize;
+        if (cursor) {
+            const ascending = humanAgentSort === 'expiring';
+            query = ascending ? query.gte('last_inbound_at', cursor.inbound) : query.lte('last_inbound_at', cursor.inbound);
+            query = query.or(`last_inbound_at.${ascending ? 'gt' : 'lt'}.${cursor.inbound},and(last_inbound_at.eq.${cursor.inbound},id.gt.${cursor.id})`);
+        }
+        const from = cursor ? 0 : (page - 1) * pageSize;
         const to = from + pageSize - 1;
-        query = query.range(from, to);
+        query = query.order('id', { ascending: true }).range(from, to);
 
         const { data: rawContacts, error, count } = await databaseRequest(query);
 
@@ -317,12 +332,14 @@ export async function GET(
             returnedItems: transformedContacts.length,
             totalMatched: count || 0,
             page,
-            pageSize,
-            firstReturnedContactId: transformedContacts[0]?.id ?? null,
-            firstReturnedPsid: transformedContacts[0]?.psid ?? null
+            pageSize
         });
 
         return NextResponse.json({
+            ...(chronological ? { nextCursor: rawContacts?.length
+                ? encodeContactCursor(pageId, humanAgentSort, rawContacts[rawContacts.length - 1].id,
+                    rawContacts[rawContacts.length - 1].last_inbound_at)
+                : null } : {}),
             items: transformedContacts,
             page,
             pageSize,
@@ -337,3 +354,5 @@ export async function GET(
         );
     }
 }
+
+export const GET = traceFunction('contact_selection', GETImplementation, r => r.ok ? 1 : 0);
