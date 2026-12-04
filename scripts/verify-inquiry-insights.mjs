@@ -27,6 +27,10 @@ try{
  UPDATE users SET facebook_id='fb-actor' WHERE id='${actor}';INSERT INTO tokko_auth_identities VALUES('${actor}','facebook','fb-actor');
  INSERT INTO contacts(id,page_id,name,psid) VALUES('${contact}','${page}','New contact','psid-new'),('${existing}','${page}','Existing contact','psid-existing'),('${foreign}','${other}','Other Page','foreign');`);
  const migration=fs.readFileSync('database/migration_inquiry_insights.sql','utf8');await db.exec(migration);
+ const efficient=fs.readFileSync('database/migration_efficient_ingestion.sql','utf8');
+ const eventFunctions=efficient.slice(efficient.indexOf('CREATE OR REPLACE FUNCTION public.record_tokko_inquiry_events('),efficient.lastIndexOf('\nREVOKE ALL ON FUNCTION'));
+ await db.exec(eventFunctions);
+ await db.exec(fs.readFileSync('database/migration_outbound_insight_completion.sql','utf8'));
  await db.exec("UPDATE app_private.tokko_insight_config SET started_at='2026-01-01';UPDATE tokko_insight_settings SET started_at='2026-01-01'");
  let r=await report();eq(r.episodes.total,0);eq(r.funnel.converted_rate,null);eq(r.response.sla_rate,null);eq(r.contact_coverage.first_interaction_fraction,0);eq(r.can_manage,true);eq((await report('all',member)).can_manage,false);
  eq((await record(contact,'old','2025-12-31T00:00:00Z')).historical_ignored,1);eq((await report()).episodes.total,0);
@@ -72,7 +76,7 @@ try{
   eq((await db.query("SELECT has_function_privilege($1,'public.record_tokko_inquiry_events(uuid,uuid,jsonb,boolean)','EXECUTE') allowed",[role])).rows[0].allowed,false);
   eq((await db.query("SELECT has_function_privilege($1,'public.tokko_inquiry_insights(uuid,uuid,date,date,text,integer,timestamp with time zone)','EXECUTE') allowed",[role])).rows[0].allowed,false);
  }
- await db.exec(migration);eq((await report()).episodes.total,4); // idempotent reinstall preserves captured data
+ await db.exec(migration);await db.exec(eventFunctions);await db.exec(fs.readFileSync('database/migration_outbound_insight_completion.sql','utf8'));eq((await report()).episodes.total,4); // idempotent reinstall preserves captured data
  // History scans may establish a contact as newly added to this CRM, while
  // actual message time (never import time) defines its episode date.
  const imported='20000000-0000-4000-8000-000000000004';
@@ -80,5 +84,16 @@ try{
  await record(imported,'recent-history','2026-03-15T00:01:00Z','inbound',{collector:'saved_history'});
  eq((await report('new_contact')).episodes.total,2);
  eq(Date.parse((await report('new_contact')).items.find(i=>i.contact_id===imported).started_at),Date.parse('2026-03-15T00:01:00Z'));
+ // Retried events must preserve attribution and counters without physical rewrites.
+ await db.exec(`CREATE TABLE update_counts(kind text PRIMARY KEY,total integer DEFAULT 0);
+ INSERT INTO update_counts(kind) VALUES('event'),('settings');
+ CREATE FUNCTION count_event_update() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN UPDATE update_counts SET total=total+1 WHERE kind=TG_ARGV[0];RETURN NEW;END;$$;
+ CREATE TRIGGER count_event_update AFTER UPDATE ON tokko_inquiry_events FOR EACH ROW EXECUTE FUNCTION count_event_update('event');
+ CREATE TRIGGER count_settings_update AFTER UPDATE ON tokko_insight_settings FOR EACH ROW EXECUTE FUNCTION count_event_update('settings');`);
+ for(let i=0;i<100;i++)eq((await record(imported,'recent-history','2026-03-15T00:01:00Z','inbound',{collector:'saved_history'})).accepted,1);
+ eq((await db.query('SELECT kind,total FROM update_counts ORDER BY kind')).rows,[{kind:'event',total:0},{kind:'settings',total:0}]);
+ await db.query("UPDATE tokko_insight_settings SET last_received_at=now()-interval '2 minutes' WHERE page_id=$1",[page]);
+ await record(imported,'recent-history','2026-03-15T00:01:00Z');
+ eq((await db.query("SELECT last_received_at>now()-interval '1 minute' fresh FROM tokko_insight_settings WHERE page_id=$1",[page])).rows[0].fresh,true);
  console.log(JSON.stringify({passed:true,checks,production_writes:0,customer_messages_sent:0}));
 }finally{await db.close();}

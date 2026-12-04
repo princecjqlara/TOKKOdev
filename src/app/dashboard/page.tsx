@@ -8,6 +8,7 @@ import CampaignResults from '@/components/CampaignResults';
 import { getCampaignRecoveryUrl } from '@/lib/campaign-recovery';
 import { runContactSyncToCompletion } from '@/lib/contact-sync-client';
 import { requestWithTimeout } from '@/lib/request-timeout';
+import { loadAssignedPages } from '@/lib/assigned-pages-client';
 
 interface Stats {
     totalContacts: number;
@@ -73,11 +74,8 @@ export default function DashboardPage() {
     const fetchPages = async () => {
         setLoading(true);
         try {
-            const data = await requestWithTimeout(async signal => {
-                const res = await fetch('/api/pages', { signal });
-                if (!res.ok) throw new Error('Your Pages could not be loaded. Please retry.');
-                return res.json();
-            }, 12_000, 'Loading assigned Pages timed out.');
+            const data = await requestWithTimeout(signal => loadAssignedPages(session?.user?.id, signal),
+                12_000, 'Loading assigned Pages timed out.');
             const pageList: Page[] = data.pages || [];
             setPages(pageList);
             setPagesError(null);

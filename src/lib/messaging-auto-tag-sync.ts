@@ -8,6 +8,7 @@ type Database = ReturnType<typeof getSupabaseAdmin>;
 export type MessengerTagMessage = { id?: string; created_time?: string; message?: string; from?: { id?: string } };
 export type MessagingAutoTagIds = Record<MessengerLeadStage, string>;
 type PageTag = { id: string; name: string; is_default: boolean };
+type PageContact = { id: string; psid?: string; last_inbound_at: string | null };
 
 function findTagIds(tags: PageTag[]) {
     const defaults = new Map(tags.filter(tag => tag.is_default).map(tag => [tag.name, tag.id]));
@@ -38,9 +39,25 @@ export function createContactMessagingAutoTagger(db: Database, page: {
     id: string; fb_page_id: string; messaging_auto_tag_enabled?: boolean;
 }, initialIds?: MessagingAutoTagIds) {
     let idsPromise: Promise<MessagingAutoTagIds> | undefined = initialIds ? Promise.resolve(initialIds) : undefined;
+    // This cache belongs to one Page and one worker invocation. Never retain
+    // contacts or authorization decisions across requests.
+    const contacts = new Map<string, Promise<PageContact | null>>();
+    const resolveContact = (psid: string): Promise<PageContact | null> => {
+        let pending = contacts.get(psid);
+        if (!pending) {
+            pending = (async () => {
+                const { data, error } = await databaseRequest(db.from('contacts').select('id,last_inbound_at')
+                    .eq('page_id', page.id).eq('psid', psid).maybeSingle());
+                if (error) throw error;
+                return data as PageContact | null;
+            })().catch(error => { contacts.delete(psid); throw error; });
+            contacts.set(psid, pending);
+        }
+        return pending;
+    };
 
-    return async (psid: string, messages: MessengerTagMessage[]): Promise<boolean> => {
-        await captureSavedInquiryMessages(db, page, psid, messages);
+    const applyTags = async (psid: string, messages: MessengerTagMessage[]): Promise<boolean> => {
+        await captureSavedInquiryMessages(db, page, psid, messages, () => resolveContact(psid));
         if (page.messaging_auto_tag_enabled === false || !psid || psid === page.fb_page_id) return false;
         const signals = new Set<MessengerSystemSignal>();
         for (const message of messages) {
@@ -51,9 +68,7 @@ export function createContactMessagingAutoTagger(db: Database, page: {
         if (!signals.size) return false;
         // Contacts are shared by Page. Only a real recent inbound message makes
         // a contact eligible; a stage echo must never open or extend that window.
-        const { data: contact, error } = await databaseRequest(db.from('contacts').select('id,last_inbound_at')
-            .eq('page_id', page.id).eq('psid', psid).maybeSingle());
-        if (error) throw error;
+        const contact = await resolveContact(psid);
         if (!contact || !isWithinMessagingAutoTagWindow(contact.last_inbound_at)) return false;
         if (!idsPromise) {
             idsPromise = loadMessagingAutoTagIds(db, page.id).catch(error => {
@@ -72,4 +87,17 @@ export function createContactMessagingAutoTagger(db: Database, page: {
         if (assigned.error) throw assigned.error;
         return true;
     };
+    return Object.assign(applyTags, {
+        async primeContacts(psids: string[]) {
+            const unique = [...new Set(psids)].filter(psid => psid && psid !== page.fb_page_id && !contacts.has(psid));
+            for (let offset = 0; offset < unique.length; offset += 100) {
+                const batch = unique.slice(offset, offset + 100);
+                const { data, error } = await databaseRequest(db.from('contacts').select('id,psid,last_inbound_at')
+                    .eq('page_id', page.id).in('psid', batch));
+                if (error) throw error;
+                const found = new Map((data as PageContact[] || []).map(contact => [contact.psid, contact]));
+                for (const psid of batch) contacts.set(psid, Promise.resolve(found.get(psid) || null));
+            }
+        }
+    });
 }

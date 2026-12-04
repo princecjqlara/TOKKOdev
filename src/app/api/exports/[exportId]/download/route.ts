@@ -3,6 +3,7 @@ import { getSessionFromRequest } from '@/lib/get-session';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { CONVERSATION_EXPORT_BUCKET } from '@/lib/conversation-export-jobs';
 import { userHasPageAccess } from '@/lib/page-access';
+import { exportChunkStream } from '@/lib/export-chunk-codec';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
@@ -41,23 +42,36 @@ export async function GET(
     if (chunkCount === 0) return NextResponse.json({ message: 'The export file is empty.' }, { status: 500 });
 
     let nextChunk = 0;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let cancelled = false;
     const stream = new ReadableStream<Uint8Array>({
         async pull(controller) {
-            if (nextChunk >= chunkCount) {
-                controller.close();
-                return;
-            }
             try {
-                const chunkIndex = nextChunk++;
-                const path = `${job.storage_prefix}/chunk-${String(chunkIndex).padStart(6, '0')}.csv`;
-                const { data, error: downloadError } = await supabase.storage
-                    .from(CONVERSATION_EXPORT_BUCKET)
-                    .download(path);
-                if (downloadError || !data) throw downloadError || new Error(`Missing export chunk ${chunkIndex + 1}.`);
-                controller.enqueue(new Uint8Array(await data.arrayBuffer()));
+                while (!cancelled) {
+                    request.signal.throwIfAborted();
+                    if (!reader) {
+                        if (nextChunk >= chunkCount) { controller.close(); return; }
+                        const chunkIndex = nextChunk++;
+                        const path = `${job.storage_prefix}/chunk-${String(chunkIndex).padStart(6, '0')}.csv`;
+                        const { data, error: downloadError } = await supabase.storage.from(CONVERSATION_EXPORT_BUCKET).download(path);
+                        if (downloadError || !data) throw downloadError || new Error(`Missing export chunk ${chunkIndex + 1}.`);
+                        reader = (await exportChunkStream(data)).getReader();
+                        if (cancelled) { await reader.cancel(); return; }
+                    }
+                    const result = await reader.read();
+                    if (cancelled) return;
+                    if (result.done) { reader.releaseLock(); reader = null; continue; }
+                    controller.enqueue(result.value);
+                    return;
+                }
             } catch (streamError) {
-                controller.error(streamError);
+                await reader?.cancel().catch(() => {});
+                if (!cancelled) controller.error(streamError);
             }
+        },
+        async cancel() {
+            cancelled = true;
+            await reader?.cancel();
         }
     });
 

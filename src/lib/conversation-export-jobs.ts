@@ -10,13 +10,14 @@ import type { ConversationMessage } from '@/lib/facebook';
 import type { FacebookConversation } from '@/types';
 import { chunkArray } from '@/lib/chunking';
 import { SUPABASE_IN_FILTER_BATCH_SIZE } from '@/lib/supabase-pagination';
+import { encodeExportChunk, MAX_EXPORT_CHUNK_BYTES } from '@/lib/export-chunk-codec';
 
 export const CONVERSATION_EXPORT_BUCKET = 'conversation-exports';
 export const CONVERSATION_EXPORT_BATCH_SIZE = 25;
 const FACEBOOK_EXPORT_CONCURRENCY = 16;
 const ATTRIBUTION_LOOKUP_CONCURRENCY = 6;
 const EXPORT_BUCKET_FILE_SIZE_LIMIT_BYTES = 50 * 1024 * 1024;
-const MAX_EXPORT_OBJECT_BYTES = 45 * 1024 * 1024;
+const MAX_EXPORT_OBJECT_BYTES = MAX_EXPORT_CHUNK_BYTES;
 const MAX_ATTEMPTS = 3;
 
 type ExportProcessingContext = {
@@ -482,11 +483,12 @@ export async function processOneConversationExportBatch(
         );
 
         for (const [index, body] of chunkBodies.entries()) {
+            const encoded = await encodeExportChunk(body);
             const storagePath = `${job.storage_prefix}/chunk-${String(job.chunk_count + index).padStart(6, '0')}.csv`;
             const { error: uploadError } = await supabase.storage
                 .from(CONVERSATION_EXPORT_BUCKET)
-                .upload(storagePath, body, {
-                    contentType: 'text/csv',
+                .upload(storagePath, encoded.body, {
+                    contentType: encoded.contentType,
                     cacheControl: '3600',
                     // Replacing the same deterministic chunks makes a retry safe
                     // if storage succeeded but the database checkpoint did not.

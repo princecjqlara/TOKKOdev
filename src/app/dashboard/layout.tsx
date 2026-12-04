@@ -27,6 +27,7 @@ import {
 import { Page } from '@/types';
 import { facebookSignInCallback } from '@/lib/facebook-signin';
 import { requestWithTimeout } from '@/lib/request-timeout';
+import { loadAssignedPages } from '@/lib/assigned-pages-client';
 
 export default function DashboardLayout({
     children,
@@ -60,7 +61,7 @@ export default function DashboardLayout({
         if (status === 'authenticated' && session?.user?.id) {
             fetchPages();
         }
-    }, [status, session]);
+    }, [status, session?.user?.id]);
 
     useEffect(() => {
         if (!session?.user?.id) return;
@@ -97,11 +98,8 @@ export default function DashboardLayout({
 
     const fetchPages = async () => {
         try {
-            const data = await requestWithTimeout(async signal => {
-                const res = await fetch('/api/pages', { signal });
-                if (!res.ok) throw new Error('Could not load assigned Pages.');
-                return res.json();
-            }, 12_000, 'Loading assigned Pages timed out.');
+            const data = await requestWithTimeout(signal => loadAssignedPages(session?.user?.id, signal),
+                12_000, 'Loading assigned Pages timed out.');
             setPages(data.pages || []);
             setReconnectRequiredPages(data.reconnectRequiredPages || []);
             setFacebookDiscoveryMessage(data.facebookDiscovery?.message || null);

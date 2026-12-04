@@ -1,8 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import { middleware } from './middleware';
+import { getMiddlewareMatchers } from 'next/dist/build/analysis/get-page-static-info';
+import { config, middleware } from './middleware';
 afterEach(() => { vi.unstubAllEnvs(); });
 describe('API origins and public workers', () => {
+    it('routes cron workers directly and keeps neighboring API paths behind middleware', () => {
+        const [matcher] = getMiddlewareMatchers(config.matcher, {});
+        const pattern = new RegExp(matcher.regexp);
+        expect(pattern.test('/api/cron/sync')).toBe(false);
+        expect(pattern.test('/api/cron-settings')).toBe(true);
+        expect(pattern.test('/api/tags')).toBe(true);
+    });
     it.each([undefined, 'legacy-worker-secret'])('allows scheduled workers without headers when CRON_SECRET is %s', secret => {
         vi.stubEnv('CRON_SECRET', secret ?? '');
         if (secret === undefined) delete process.env.CRON_SECRET;

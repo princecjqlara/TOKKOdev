@@ -53,3 +53,15 @@ The diagnostics migration `20261117_001` is installed, including `campaigns.fail
 The operational repair receipts are in `Downloads/sunobot/outputs/tokk-odev-campaign-repair-2026-11-20`. They contain status/counts, not credentials. Meta rate limits remain provider cooldowns; do not clear them or manually replay recipients as a configuration repair.
 
 New and returning inquiry reports use additive migration `20261120_001`. The environment checker includes its event/settings tables and episode view. See [Inquiry Insights](inquiry-insights.md) for the forward-only collection contract, Page scopes and installation checks. No additional credential or chatbot setting is required.
+
+Performance migrations `20261204_001` through `20261204_004` were installed on
+4 December 2026 after schema backup and transactional rollback preflight. They
+avoid unchanged ingestion writes, back off failed database-originated worker
+requests, and remove one redundant message lookup index. All message rows,
+campaign states and Page leases were preserved. See [performance architecture](performance.md)
+for validation, recovery behavior and the application changes awaiting deployment.
+
+Independent scheduler migration `20261204_006` was installed on 4 December
+after rollback verification. All three affected schedules completed their
+first subsequent minute tick. The shared hosting recovery rules and the
+pending Vercel region change are documented in [performance architecture](performance.md).

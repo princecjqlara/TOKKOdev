@@ -12,4 +12,5 @@ export function middleware(request: NextRequest) {
     }
     return NextResponse.next();
 }
-export const config = { matcher: ['/api/:path*'] };
+// Cron routes always pass through. Skip the Vercel middleware invocation entirely.
+export const config = { matcher: ['/api/((?!cron/).*)'] };

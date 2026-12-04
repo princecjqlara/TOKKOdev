@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NextRequest } from 'next/server';
+import { encodeExportChunk } from '@/lib/export-chunk-codec';
 
 const mocks = vi.hoisted(() => ({
     getSessionFromRequest: vi.fn(),
@@ -95,6 +96,38 @@ describe('GET /api/exports/[exportId]/download', () => {
 
         expect(response.status).toBe(409);
         expect(download).not.toHaveBeenCalled();
+    });
+
+    it('streams a resumed export containing both legacy CSV and compressed chunks without changing its bytes', async () => {
+        const { supabase, download } = createSupabaseMock({
+            page_id: 'page_1', status: 'completed', filename: 'file.csv', storage_prefix: 'user_1/job_1',
+            chunk_count: 2, expires_at: new Date(Date.now() + 60_000).toISOString()
+        });
+        const first = 'name,message\n';
+        const rest = '"Customer","Salamat 😀 ₱699"\n'.repeat(1000);
+        const compressed = await encodeExportChunk(rest);
+        expect(compressed.contentType).toBe('application/gzip');
+        download.mockImplementation(async path => ({
+            data: path.includes('000000') ? new Blob([first]) : new Blob([Uint8Array.from(compressed.body).buffer]), error: null
+        }));
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        const response = await GET(request(), context());
+        expect(Buffer.from(await response.arrayBuffer())).toEqual(Buffer.from(first + rest));
+        expect(response.headers.get('content-disposition')).toBe('attachment; filename="file.csv"');
+        expect(download).toHaveBeenCalledTimes(2);
+    });
+
+    it('stops fetching stored chunks when the consumer cancels the download', async () => {
+        const { supabase, download } = createSupabaseMock({
+            page_id: 'page_1', status: 'completed', filename: 'file.csv', storage_prefix: 'user_1/job_1',
+            chunk_count: 2, expires_at: new Date(Date.now() + 60_000).toISOString()
+        });
+        download.mockImplementation(async () => ({ data: new Blob(['x'.repeat(200_000)]), error: null }));
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        const response = await GET(request(), context());
+        const reader = response.body!.getReader();
+        await reader.read();await reader.cancel();
+        expect(download).toHaveBeenCalledTimes(1);
     });
 
     it('does not expose an export from a Page the user cannot access', async () => {

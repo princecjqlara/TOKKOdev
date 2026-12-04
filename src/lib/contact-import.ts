@@ -109,6 +109,10 @@ export async function processContactImport(options: {
             const tagger = createContactMessagingAutoTagger(db, { id: job.page_id, fb_page_id: job.fb_page_id });
             const pending = [...histories.entries()];
             const tagStartedAt = Date.now();
+            // Resolve the persisted contacts once for this slice, after its
+            // atomic checkpoint. A failed optional lookup cannot undo the import.
+            try { await tagger.primeContacts(pending.filter(([, messages]) => messages.length > 0).map(([psid]) => psid)); }
+            catch { return progress(checkpoint, { synced: contacts.size, tagged: 0, tagFailures: pending.length }); }
             for (let i = 0; i < pending.length; i += 10) {
                 if (Date.now() - tagStartedAt > 5000) { tagFailures += pending.length - i; break; }
                 const results = await Promise.allSettled(pending.slice(i,i + 10).map(async ([psid,messages]) => tagger(psid, messages)));

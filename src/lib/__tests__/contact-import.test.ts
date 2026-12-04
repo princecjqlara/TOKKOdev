@@ -2,7 +2,7 @@ import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest';
 const mocks=vi.hoisted(()=>({getBatch:vi.fn(),tagger:vi.fn(),db:vi.fn()}));
 vi.mock('../facebook',()=>({getPageConversationsBatch:mocks.getBatch,isFacebookReauthRequired:(error:any)=>error.code===190}));
 vi.mock('../supabase',()=>({getSupabaseAdmin:mocks.db}));
-vi.mock('../messaging-auto-tag-sync',()=>({createContactMessagingAutoTagger:()=>mocks.tagger}));
+vi.mock('../messaging-auto-tag-sync',()=>({createContactMessagingAutoTagger:()=>Object.assign(mocks.tagger,{primeContacts:vi.fn().mockResolvedValue(undefined)})}));
 import { processContactImport } from '../contact-import';
 const run='00000000-0000-4000-8000-000000000001';
 function fixture(options:{folder?:string;cursor?:string|null;autoTag?:boolean;busy?:boolean;status?:string;saveError?:any;total?:number}={}){
