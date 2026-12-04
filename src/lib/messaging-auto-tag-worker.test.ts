@@ -4,8 +4,11 @@ vi.mock('@/lib/supabase', () => ({ getSupabaseAdmin: mocks.getSupabaseAdmin }));
 vi.mock('@/lib/facebook', () => ({ getPageConversationsBatch: mocks.getPageConversationsBatch, isFacebookReauthRequired: () => false }));
 import { processOneMessagingAutoTagPage } from './messaging-auto-tag-worker';
 
-beforeEach(() => { vi.clearAllMocks(); vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-10-13T00:00:00Z')); });
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+beforeEach(() => {
+    vi.stubEnv('MESSAGING_RESUMABLE_SCAN_ENABLED', 'false');
+    vi.clearAllMocks(); vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-10-13T00:00:00Z'));
+});
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 const defaultTags = [
     { id: 'qualified', name: 'Qualified', is_default: true },
