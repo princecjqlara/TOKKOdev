@@ -48,7 +48,7 @@ try {
         CREATE TABLE campaign_delivery_failures(campaign_id UUID,contact_id UUID,error_message TEXT,failed_at TIMESTAMPTZ,
             attempt_count INTEGER,PRIMARY KEY(campaign_id,contact_id));`);
     for (const [file, name] of [
-        ['migration_million_contact_campaigns.sql', 'create_filtered_tracked_bulk_campaign'],
+        ['migration_reduce_bulk_and_inquiry_reads.sql', 'create_filtered_tracked_bulk_campaign'],
         ['migration_campaign_delivery_timeout_fix.sql', 'claim_campaign_recipients'],
         ['migration_compact_campaign_delivery_prepare.sql', 'finish_campaign_recipient_batch'],
         ['migration_campaign_delivery_timeout_fix.sql', 'get_campaign_delivery_progress']
@@ -70,6 +70,13 @@ try {
     report.materializationMs = Math.round(performance.now() - materializeAt);
     check(campaign.recipient_count, recipients);
     check(campaign.total_matched, recipients);
+    const slice = (await db.query("SELECT * FROM create_filtered_tracked_bulk_campaign($1,$2,'Slice','Fixture',p_slice_offset=>2,p_slice_limit=>3)", [page, actor])).rows[0];
+    check(slice.total_matched, recipients);
+    check(slice.recipient_count, 3);
+    check((await db.query("SELECT psid FROM contacts c JOIN campaign_recipients r ON r.contact_id=c.id WHERE r.campaign_id=$1 ORDER BY c.last_interaction_at DESC", [slice.campaign_id])).rows.map(row => row.psid),
+        ['synthetic-3','synthetic-4','synthetic-5']);
+    await assert.rejects(db.query("SELECT * FROM create_filtered_tracked_bulk_campaign($1,$2,'Empty','Fixture',p_search=>'absent')", [page, actor]), { code: '22023' });
+    check((await db.query("SELECT count(*)::int AS n FROM campaigns WHERE name='Empty'")).rows[0].n, 0);
     const id = campaign.campaign_id;
     await db.exec('ANALYZE campaign_recipients');
     const seen = new Uint8Array(recipients + 1);

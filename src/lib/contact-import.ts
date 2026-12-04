@@ -1,3 +1,4 @@
+import { traceFunction, traceProgress } from '@/lib/operation-telemetry';
 import { randomUUID } from 'node:crypto';
 import { getSupabaseAdmin } from './supabase';
 import { databaseRequest } from './database-request';
@@ -5,6 +6,7 @@ import { getPageConversationsBatch, isFacebookReauthRequired } from './facebook'
 import { normalizeContactName, pickPreferredContactName } from './contact-names';
 import { getPhilippinesHour } from './philippines-time';
 import { createContactMessagingAutoTagger } from './messaging-auto-tag-sync';
+import { createImportInquiryWriter } from './import-inquiry-batch';
 import { AccessError } from './account-security';
 
 export const CONTACT_IMPORT_FOLDERS = ['inbox', 'other', 'page_done', 'spam'] as const;
@@ -38,7 +40,7 @@ function migrationError(error: { code?: string; message?: string }) {
 }
 
 /** A single fast, durable slice. Saving contacts and moving the cursor share one SQL transaction. */
-export async function processContactImport(options: {
+async function processContactImportImplementation(options: {
     pageId?: string; syncRunId?: string; autoTag?: boolean; supabase?: Database;
 } = {}): Promise<ContactImportResult> {
     const db = options.supabase || getSupabaseAdmin();
@@ -52,7 +54,7 @@ export async function processContactImport(options: {
         if (result.error) migrationError(result.error);
         requested = one<ImportJob>(result.data);
         if (!requested) throw new Error('Contact import did not return its checkpoint.');
-        if (requested.status === 'completed') return progress(requested);
+        if (requested.status === 'completed') return progress(requested); // read-only poll, not a newly completed import
         if (requested.status === 'blocked') throw new AccessError(403, requested.last_error || 'Reconnect this Facebook Page before syncing.');
     }
     const owner = randomUUID();
@@ -65,6 +67,7 @@ export async function processContactImport(options: {
             : { success: true, durable: true, partial: false, synced: 0, failed: 0, idle: true };
     }
 
+    traceProgress({ queueAgeMs: Date.now() - Date.parse(job.started_at) });
     try {
         const autoTag = job.auto_tag && job.messaging_auto_tag_enabled !== false;
         const batch = await getPageConversationsBatch(job.fb_page_id, job.access_token, {
@@ -101,12 +104,14 @@ export async function processContactImport(options: {
         if (saved.error) throw saved.error;
         const checkpoint = one<ImportJob>(saved.data);
         if (!checkpoint) throw new Error('The contact import checkpoint was not confirmed.');
+        if (checkpoint.status === 'completed') traceProgress({ completedUnits: 1 });
 
         // Optional tag work follows the saved import. It never delays the next
         // Facebook page behind per-contact profile or message-history requests.
         let tagged = 0, tagFailures = 0;
         if (autoTag) {
-            const tagger = createContactMessagingAutoTagger(db, { id: job.page_id, fb_page_id: job.fb_page_id });
+            const tagger = createContactMessagingAutoTagger(db, { id: job.page_id, fb_page_id: job.fb_page_id },
+                undefined, createImportInquiryWriter(db, job.page_id));
             const pending = [...histories.entries()];
             const tagStartedAt = Date.now();
             // Resolve the persisted contacts once for this slice, after its
@@ -137,3 +142,5 @@ export async function processContactImport(options: {
         throw new AccessError(reconnect ? 403 : 503, message);
     }
 }
+
+export const processContactImport = traceFunction('import', processContactImportImplementation);

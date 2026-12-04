@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { verifyResumableMessagingScan } from './verify-resumable-messaging-scan.mjs';
 const require = createRequire(resolve('outputs/campaign-scale-tools/package.json'));
 const { PGlite } = require('@electric-sql/pglite');
 const db = await PGlite.create();
@@ -70,11 +71,21 @@ try {
     await db.exec(sql('migration_efficient_ingestion.sql'));
     await db.exec(sql('migration_efficient_ingestion.sql'));
     await db.exec(sql('migration_outbound_insight_completion.sql'));
+    const candidate = sql('migration_reduce_bulk_and_inquiry_reads.sql');
+    const inquiryStart = candidate.indexOf('CREATE OR REPLACE FUNCTION public.record_tokko_inquiry_events(');
+    assert.ok(inquiryStart >= 0);
+    await db.exec(candidate.slice(inquiryStart, candidate.indexOf('$$;', inquiryStart) + 3));
     await db.exec('UPDATE writes SET total=0');
     eq((await finish('third')).processed_count, 300);
     for (let i = 0; i < 100; i++) await record();
     const optimized = (await db.query('SELECT kind,total FROM writes ORDER BY kind')).rows;
     eq(optimized, [{ kind: 'contact', total: 0 }, { kind: 'event', total: 0 }, { kind: 'settings', total: 0 }]);
+    await db.exec(sql('migration_batch_saved_inquiries.sql'));
+    const groups = [{ contact, events: JSON.parse(event) }, { contact: owner, events: JSON.parse(event) }];
+    eq(await scalar('SELECT record_saved_inquiry_batch($1,$2) value', [page, JSON.stringify(groups)]), [true, false]);
+    for (const role of ['anon', 'authenticated']) {
+        eq(await scalar("SELECT has_function_privilege($1,'record_saved_inquiry_batch(uuid,jsonb)','EXECUTE') value", [role]), false);
+    }
     eq(await scalar('SELECT count(*)::int value FROM contacts'), 100);
     eq(await scalar('SELECT count(*)::int value FROM tokko_inquiry_events'), 1);
     const savedContact = (await db.query('SELECT name,last_inbound_at::text,best_contact_hour FROM contacts WHERE id=$1', [contact])).rows[0];
@@ -157,6 +168,7 @@ try {
     await db.exec('SET enable_seqscan=off');
     const plan = await db.query('EXPLAIN (FORMAT JSON) SELECT source_type FROM outbound_message_events WHERE page_id=$1 AND message_id=$2', [page, 'synthetic-500']);
     eq(JSON.stringify(plan.rows).includes('outbound_message_events_message_id_key'), true);
+    checks += await verifyResumableMessagingScan(db, page, owner, contact);
     console.log(JSON.stringify({ passed: true, checks, baseline_duplicate_writes: baseline, optimized_duplicate_writes: optimized,
         production_writes: 0, real_http_requests: 0, customer_messages_sent: 0 }));
 } catch (error) {

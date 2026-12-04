@@ -1,6 +1,6 @@
 import type { getSupabaseAdmin } from './supabase';
 import { databaseRequest } from './database-request';
-import { captureSavedInquiryMessages } from './inquiry-insights';
+import { captureSavedInquiryMessages, type InquiryEvent } from './inquiry-insights';
 import { classifyMessengerSystemMessage, isWithinMessagingAutoTagWindow, MESSENGER_STAGE_TAG_NAMES,
     type MessengerLeadStage, type MessengerSystemSignal } from './messaging-auto-tag';
 
@@ -37,7 +37,7 @@ export async function loadMessagingAutoTagIds(db: Database, pageId: string): Pro
 /** Reuse the same observed Messenger events for imports, echoes, and the background scan. */
 export function createContactMessagingAutoTagger(db: Database, page: {
     id: string; fb_page_id: string; messaging_auto_tag_enabled?: boolean;
-}, initialIds?: MessagingAutoTagIds) {
+}, initialIds?: MessagingAutoTagIds, saveGroup?: (contact: string, events: InquiryEvent[]) => Promise<void>) {
     let idsPromise: Promise<MessagingAutoTagIds> | undefined = initialIds ? Promise.resolve(initialIds) : undefined;
     // This cache belongs to one Page and one worker invocation. Never retain
     // contacts or authorization decisions across requests.
@@ -57,7 +57,7 @@ export function createContactMessagingAutoTagger(db: Database, page: {
     };
 
     const applyTags = async (psid: string, messages: MessengerTagMessage[]): Promise<boolean> => {
-        await captureSavedInquiryMessages(db, page, psid, messages, () => resolveContact(psid));
+        await captureSavedInquiryMessages(db, page, psid, messages, () => resolveContact(psid), saveGroup);
         if (page.messaging_auto_tag_enabled === false || !psid || psid === page.fb_page_id) return false;
         const signals = new Set<MessengerSystemSignal>();
         for (const message of messages) {

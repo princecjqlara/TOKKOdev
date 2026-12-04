@@ -1,6 +1,6 @@
 # Current TOKKO environment
 
-Verified 4 December 2026 PHT. This is the current configuration reference. Older rollout reports describe historical states.
+Verified 5 December 2026 PHT. This is the current configuration reference. Older rollout reports describe historical states.
 
 | Setting | Current value |
 | --- | --- |
@@ -16,7 +16,7 @@ Non-secret identifiers live in `config/deployment.json`. The ignored `.vercel/pr
 
 ## Environment files
 
-The maintained ignored `.env.local` is aligned with the 18 production settings in Vercel. Database variables also match Production, Preview and Development scopes. Local-only `NODE_ENV=development` is intentional. The new project uses the maintained production credentials. Debug logging is disabled.
+The maintained ignored `.env.local` is aligned with the 19 production settings in Vercel. Database variables also match Production, Preview and Development scopes. Local-only `NODE_ENV=development` is intentional. The new project uses the maintained production credentials. Debug logging is disabled.
 
 Administrator email/hash overrides are unset locally and in production. Both use the enabled protected database configuration through the service-only `tokko_system_admin_credentials` RPC. Missing administrator environment variables do not mean administrator setup is missing.
 
@@ -67,3 +67,7 @@ first subsequent minute tick. The shared hosting recovery rules and the
 pending Vercel region change are documented in [performance architecture](performance.md).
 
 The live domain moved to the Vercel project above on 4 December. The app-wide Facebook Page and permissions callbacks belong at `https://tokkosystem.vercel.app/api/facebook/webhook`. Facebook Login uses `https://tokkosystem.vercel.app/api/auth/callback/facebook`. Use the configured verification token when updating subscriptions. The domain switch installer changes the installed worker commands and dispatch allowlist in place and preserves schedule, eligibility and backoff state. Its private rollback snapshot lives under .vercel/backups.
+
+## Database and worker release, 5 December 2026
+
+Production migrations `20261205_001` and `20261205_002` reduce full-audience scans and batch saved inquiry writes across up to ten contacts per request. Sliced selections retain their full match count and ordering. Migration `20261204_007` installs leased Messenger history checkpoints. Production sets `MESSAGING_RESUMABLE_SCAN_ENABLED=true`. Check normal scheduled runs after a release. The preceding app works with the additive schema if the worker release is rolled back.
