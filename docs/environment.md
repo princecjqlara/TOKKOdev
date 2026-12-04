@@ -1,6 +1,6 @@
 # Current TOKKO environment
 
-Verified 20 November 2026 PHT. This is the current configuration reference. Older rollout reports describe historical states.
+Verified 4 December 2026 PHT. This is the current configuration reference. Older rollout reports describe historical states.
 
 | Setting | Current value |
 | --- | --- |
@@ -16,7 +16,7 @@ Non-secret identifiers live in `config/deployment.json`. The ignored `.vercel/pr
 
 ## Environment files
 
-The maintained ignored `.env.local` is aligned with the 18 production settings in Vercel. Database variables also match Production, Preview and Development scopes. Local-only `NODE_ENV=development` is intentional. Session/cron values were copied from the existing production configuration rather than rotated. Debug logging is disabled.
+The maintained ignored `.env.local` is aligned with the 18 production settings in Vercel. Database variables also match Production, Preview and Development scopes. Local-only `NODE_ENV=development` is intentional. The new project uses the maintained production credentials. Debug logging is disabled.
 
 Administrator email/hash overrides are unset locally and in production. Both use the enabled protected database configuration through the service-only `tokko_system_admin_credentials` RPC. Missing administrator environment variables do not mean administrator setup is missing.
 
@@ -65,3 +65,5 @@ Independent scheduler migration `20261204_006` was installed on 4 December
 after rollback verification. All three affected schedules completed their
 first subsequent minute tick. The shared hosting recovery rules and the
 pending Vercel region change are documented in [performance architecture](performance.md).
+
+The live domain moved to the Vercel project above on 4 December. The app-wide Facebook Page and permissions callbacks belong at `https://tokkosystem.vercel.app/api/facebook/webhook`. Facebook Login uses `https://tokkosystem.vercel.app/api/auth/callback/facebook`. Use the configured verification token when updating subscriptions. The domain switch installer changes the installed worker commands and dispatch allowlist in place and preserves schedule, eligibility and backoff state. Its private rollback snapshot lives under .vercel/backups.
