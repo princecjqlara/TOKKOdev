@@ -39,7 +39,7 @@ GRANT EXECUTE ON FUNCTION public.claim_contact_import(UUID,UUID) TO postgres,ser
 SELECT cron.schedule('tokko-saved-data-workers','* * * * *',$worker$
     SELECT net.http_get(url := worker.url, timeout_milliseconds := 90000) AS request_id
     FROM (
-        SELECT 'https://tokkobeta.vercel.app/api/cron/sync' AS url
+        SELECT 'https://tokkosystem.vercel.app/api/cron/sync' AS url
         WHERE EXISTS (
             SELECT 1 FROM public.page_contact_imports j JOIN public.pages p ON p.id=j.page_id
             WHERE j.status IN ('queued','running')
@@ -53,7 +53,7 @@ SELECT cron.schedule('tokko-saved-data-workers','* * * * *',$worker$
                   WHERE q.retry_at>NOW())
         )
         UNION ALL
-        SELECT 'https://tokkobeta.vercel.app/api/cron/exports'
+        SELECT 'https://tokkosystem.vercel.app/api/cron/exports'
         WHERE EXISTS (
             SELECT 1 FROM public.conversation_export_jobs j
             WHERE j.expires_at>NOW() AND j.updated_at<=NOW()-INTERVAL '5 minutes'

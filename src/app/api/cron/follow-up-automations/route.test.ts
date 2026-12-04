@@ -43,7 +43,7 @@ describe('GET /api/cron/follow-up-automations', () => {
         }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
 
         const response = await GET(new Request(
-            'https://tokkobeta.vercel.app/api/cron/follow-up-automations'
+            'https://tokkosystem.vercel.app/api/cron/follow-up-automations'
         ) as NextRequest);
         const body = await response.json();
 
@@ -64,7 +64,7 @@ describe('GET /api/cron/follow-up-automations', () => {
         let finishFollowUps!: (result: { processed: number }) => void;
         mocks.processDueFollowUpAutomationSteps.mockReturnValue(new Promise(resolve => { finishFollowUps = resolve; }));
         const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ success: true }));
-        const responseTask = GET(new Request('https://tokkobeta.vercel.app/api/cron/follow-up-automations') as NextRequest);
+        const responseTask = GET(new Request('https://tokkosystem.vercel.app/api/cron/follow-up-automations') as NextRequest);
         expect(mocks.processOneMessagingAutoTagPage).toHaveBeenCalledTimes(3);
         expect(fetchMock).not.toHaveBeenCalled();
         const startedBeforeFollowUpsFinished = mocks.processCampaignQueue.mock.calls.length;
@@ -79,7 +79,7 @@ describe('GET /api/cron/follow-up-automations', () => {
         mocks.processDueFollowUpAutomationSteps.mockRejectedValueOnce(new Error('Follow-up database unavailable'));
         const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ success: true }));
         mocks.processOneMessagingAutoTagPage.mockResolvedValue({ pages: 1, conversations: 2, tagged: 1 });
-        const response = await GET(new Request('https://tokkobeta.vercel.app/api/cron/follow-up-automations') as NextRequest);
+        const response = await GET(new Request('https://tokkosystem.vercel.app/api/cron/follow-up-automations') as NextRequest);
         expect(response.status).toBe(500);
         const body = await response.json();
         expect(body.messagingAutoTag).toEqual({ pages: 3, conversations: 6, tagged: 3, errors: [] });
@@ -92,7 +92,7 @@ describe('GET /api/cron/follow-up-automations', () => {
     it('isolates a failed Page scan without failing follow-ups or the other Page scans', async () => {
         mocks.processOneMessagingAutoTagPage.mockRejectedValueOnce(new Error('Facebook permissions expired'));
         vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ success: true }));
-        const response = await GET(new Request('https://tokkobeta.vercel.app/api/cron/follow-up-automations') as NextRequest);
+        const response = await GET(new Request('https://tokkosystem.vercel.app/api/cron/follow-up-automations') as NextRequest);
         const body = await response.json();
         expect(response.status).toBe(200);
         expect(body.messagingAutoTag).toEqual({ pages: 2, conversations: 0, tagged: 0, errors: ['Facebook permissions expired'] });
@@ -111,7 +111,7 @@ describe('GET /api/cron/follow-up-automations', () => {
         });
 
         await GET(new Request(
-            'https://tokkobeta.vercel.app/api/cron/follow-up-automations'
+            'https://tokkosystem.vercel.app/api/cron/follow-up-automations'
         ) as NextRequest);
 
         expect(callOrder).toEqual(['follow-ups', 'campaigns']);
@@ -121,7 +121,7 @@ describe('GET /api/cron/follow-up-automations', () => {
         mocks.processCampaignQueue.mockRejectedValue(new Error('temporary timeout'));
 
         const response = await GET(new Request(
-            'https://tokkobeta.vercel.app/api/cron/follow-up-automations'
+            'https://tokkosystem.vercel.app/api/cron/follow-up-automations'
         ) as NextRequest);
         const body = await response.json();
 

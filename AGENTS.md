@@ -1,6 +1,6 @@
 # TOKKOdev environment and deployment
 
-This maintained repository deploys to Vercel **tokk-odev** at **https://tokkobeta.vercel.app**. Read [docs/environment.md](docs/environment.md) and `config/deployment.json` before changing environment settings or deploying.
+This maintained repository deploys to Vercel **tokkosystem** at **https://tokkosystem.vercel.app**. Read [docs/environment.md](docs/environment.md) and `config/deployment.json` before changing environment settings or deploying.
 
 - The maintained local checkout is `C:/Users/Cj Lara/Downloads/tokkodev`. The similarly named checkout inside `Downloads/sunobot` is historical and is not an environment source.
 - TOKKO uses Supabase **ucirfbweulbvjxmvtiox**. Never substitute the former shared database or Suno/Veo database settings.

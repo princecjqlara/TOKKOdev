@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 const require = createRequire(resolve('outputs/campaign-scale-tools/package.json'));
 const { PGlite } = require('@electric-sql/pglite');
 const db = await PGlite.create();
-const origin = 'https://tokkobeta.vercel.app/api/cron/';
+const origin = 'https://tokkosystem.vercel.app/api/cron/';
 const migration = file => readFileSync('database/' + file, 'utf8');
 const rows = async (sql, args = []) => (await db.query(sql, args)).rows;
 try {

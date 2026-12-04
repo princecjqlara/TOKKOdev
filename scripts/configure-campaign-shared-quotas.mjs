@@ -86,7 +86,7 @@ async function fixtures(){
         VALUES($1,$2,'Handoff fixture','sending',1,TRUE)`,[campaign,pages[0]]);
     await db.query(`INSERT INTO ${schema}.campaign_recipients(campaign_id,contact_id,status) VALUES($1,$2,'pending')`,[campaign,randomUUID()]);
     await db.query(`INSERT INTO ${schema}.campaign_worker_configuration(singleton,worker_url)
-        VALUES(TRUE,'https://tokkobeta.vercel.app/api/cron/campaign-scheduled')`);
+        VALUES(TRUE,'https://tokkosystem.vercel.app/api/cron/campaign-scheduled')`);
     check((await db.query(`SELECT ${schema}.request_campaign_delivery_continuation($1) request`,[pages[0]])).rows[0].request!==null,
         true,'A productive queue can dispatch a successor through a stub');
     check((await db.query(`SELECT ${schema}.request_campaign_delivery_continuation($1) request`,[pages[0]])).rows[0].request,
