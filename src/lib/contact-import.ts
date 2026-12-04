@@ -6,6 +6,7 @@ import { getPageConversationsBatch, isFacebookReauthRequired } from './facebook'
 import { normalizeContactName, pickPreferredContactName } from './contact-names';
 import { getPhilippinesHour } from './philippines-time';
 import { createContactMessagingAutoTagger } from './messaging-auto-tag-sync';
+import { createImportInquiryWriter } from './import-inquiry-batch';
 import { AccessError } from './account-security';
 
 export const CONTACT_IMPORT_FOLDERS = ['inbox', 'other', 'page_done', 'spam'] as const;
@@ -109,7 +110,8 @@ async function processContactImportImplementation(options: {
         // Facebook page behind per-contact profile or message-history requests.
         let tagged = 0, tagFailures = 0;
         if (autoTag) {
-            const tagger = createContactMessagingAutoTagger(db, { id: job.page_id, fb_page_id: job.fb_page_id });
+            const tagger = createContactMessagingAutoTagger(db, { id: job.page_id, fb_page_id: job.fb_page_id },
+                undefined, createImportInquiryWriter(db, job.page_id));
             const pending = [...histories.entries()];
             const tagStartedAt = Date.now();
             // Resolve the persisted contacts once for this slice, after its

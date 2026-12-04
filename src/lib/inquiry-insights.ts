@@ -55,7 +55,8 @@ async function captureWebhookInquiryImplementation(db: any, pageId: string, page
  * Only provider IDs/times after the SQL activation watermark are accepted. */
 async function captureSavedInquiryMessagesImplementation(db: any, page: { id: string; fb_page_id: string }, psid: string,
     messages: { id?: string; message?: string; from?: { id?: string }; created_time?: string }[],
-    resolveContact?: () => Promise<{ id: string } | null>): Promise<void> {
+    resolveContact?: () => Promise<{ id: string } | null>,
+    saveGroup?: (contact: string, events: InquiryEvent[]) => Promise<void>): Promise<void> {
     const events = messages.flatMap(message => {
         if (!message.id || !message.created_time || ![psid, page.fb_page_id].includes(message.from?.id || '')) return [];
         const at = Date.parse(message.created_time);if (!Number.isFinite(at)) return [];
@@ -73,10 +74,14 @@ async function captureSavedInquiryMessagesImplementation(db: any, page: { id: st
     })();
     if (!contact?.id) return;
     for (let offset = 0; offset < events.length; offset += 100) {
-        const result = await databaseRequest<any>(db.rpc('record_tokko_inquiry_events', {
-            p_page: page.id, p_contact: contact.id, p_events: events.slice(offset, offset + 100), p_new_contact: false
-        }));
-        if (result.error) throw result.error;
+        const group = events.slice(offset, offset + 100);
+        if (saveGroup) await saveGroup(contact.id, group);
+        else {
+            const result = await databaseRequest<any>(db.rpc('record_tokko_inquiry_events', {
+                p_page: page.id, p_contact: contact.id, p_events: group, p_new_contact: false
+            }));
+            if (result.error) throw result.error;
+        }
         traceProgress({ completedUnits: 1 });
     }
 }

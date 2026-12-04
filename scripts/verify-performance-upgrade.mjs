@@ -71,11 +71,21 @@ try {
     await db.exec(sql('migration_efficient_ingestion.sql'));
     await db.exec(sql('migration_efficient_ingestion.sql'));
     await db.exec(sql('migration_outbound_insight_completion.sql'));
+    const candidate = sql('migration_reduce_bulk_and_inquiry_reads.sql');
+    const inquiryStart = candidate.indexOf('CREATE OR REPLACE FUNCTION public.record_tokko_inquiry_events(');
+    assert.ok(inquiryStart >= 0);
+    await db.exec(candidate.slice(inquiryStart, candidate.indexOf('$$;', inquiryStart) + 3));
     await db.exec('UPDATE writes SET total=0');
     eq((await finish('third')).processed_count, 300);
     for (let i = 0; i < 100; i++) await record();
     const optimized = (await db.query('SELECT kind,total FROM writes ORDER BY kind')).rows;
     eq(optimized, [{ kind: 'contact', total: 0 }, { kind: 'event', total: 0 }, { kind: 'settings', total: 0 }]);
+    await db.exec(sql('migration_batch_saved_inquiries.sql'));
+    const groups = [{ contact, events: JSON.parse(event) }, { contact: owner, events: JSON.parse(event) }];
+    eq(await scalar('SELECT record_saved_inquiry_batch($1,$2) value', [page, JSON.stringify(groups)]), [true, false]);
+    for (const role of ['anon', 'authenticated']) {
+        eq(await scalar("SELECT has_function_privilege($1,'record_saved_inquiry_batch(uuid,jsonb)','EXECUTE') value", [role]), false);
+    }
     eq(await scalar('SELECT count(*)::int value FROM contacts'), 100);
     eq(await scalar('SELECT count(*)::int value FROM tokko_inquiry_events'), 1);
     const savedContact = (await db.query('SELECT name,last_inbound_at::text,best_contact_hour FROM contacts WHERE id=$1', [contact])).rows[0];
