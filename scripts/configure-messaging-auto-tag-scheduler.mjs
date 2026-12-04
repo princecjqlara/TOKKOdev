@@ -14,7 +14,7 @@ assert.ok(connectionString, 'Load the existing database environment first');
 const db = new Client({ connectionString, ssl: { rejectUnauthorized: false },
     connectionTimeoutMillis: 10000, query_timeout: 30000 });
 const jobName = 'tokko-messaging-auto-tag';
-const workerUrl = 'https://tokkobeta.vercel.app/api/cron/messaging-auto-tag';
+const workerUrl = 'https://tokkosystem.vercel.app/api/cron/messaging-auto-tag';
 const report = { checkedAt: new Date().toISOString(), mode: apply ? 'apply' : 'preflight',
     checks: 0, committed: false, fixturesRolledBack: false, customerMessagesSent: 0, httpRequestsSent: 0 };
 const check = (actual, expected, message) => { assert.deepEqual(actual, expected, message); report.checks++; };

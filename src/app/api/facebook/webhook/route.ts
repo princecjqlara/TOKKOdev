@@ -43,7 +43,6 @@ export async function GET(request: NextRequest) {
     const mode = searchParams.get('hub.mode');
     const token = searchParams.get('hub.verify_token');
     const challenge = searchParams.get('hub.challenge');
-    const showToken = searchParams.get('show_token') === 'true';
 
     const appSecret = process.env.FACEBOOK_APP_SECRET;
     const appId = process.env.FACEBOOK_CLIENT_ID;
@@ -52,20 +51,10 @@ export async function GET(request: NextRequest) {
         return NextResponse.json({ error: 'Facebook app credentials not configured' }, { status: 500 });
     }
 
-    const verifyToken = 'TEST_TOKEN';
+    const verifyToken = process.env.FACEBOOK_WEBHOOK_VERIFY_TOKEN;
+    if (!verifyToken) return NextResponse.json({ error: 'Webhook verification is not configured' }, { status: 503 });
 
-    // Show token in development mode for Facebook webhook setup
     const isDevelopment = process.env.NODE_ENV !== 'production';
-    if (showToken && isDevelopment) {
-        console.log('🔵 Webhook verify token requested (development mode)');
-        return NextResponse.json({
-            verify_token: verifyToken,
-            message: 'Use this token when setting up your Facebook webhook',
-            webhook_url: `${process.env.NEXTAUTH_URL || 'http://localhost:3000'}/api/facebook/webhook`,
-            app_id: appId,
-            environment: 'development'
-        });
-    }
 
     if (mode === 'subscribe' && token === verifyToken) {
         console.log('✅ Webhook verified successfully');

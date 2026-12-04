@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS app_private.campaign_worker_configuration (
     worker_url TEXT NOT NULL CHECK(worker_url ~ '^https://[^/]+/api/cron/campaign-scheduled$')
 );
 INSERT INTO app_private.campaign_worker_configuration(singleton,worker_url)
-VALUES(TRUE,'https://tokkobeta.vercel.app/api/cron/campaign-scheduled') ON CONFLICT(singleton) DO NOTHING;
+VALUES(TRUE,'https://tokkosystem.vercel.app/api/cron/campaign-scheduled') ON CONFLICT(singleton) DO NOTHING;
 CREATE TABLE IF NOT EXISTS app_private.campaign_worker_handoffs (
     page_id UUID PRIMARY KEY REFERENCES public.pages(id) ON DELETE CASCADE,
     requested_at TIMESTAMPTZ NOT NULL,

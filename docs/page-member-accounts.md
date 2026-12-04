@@ -53,7 +53,7 @@ If Facebook callbacks and webhook Page lookups fail together, check the deployed
 
 ## Deployment and activation
 
-Use the existing canonical live application URL, `https://tokkobeta.vercel.app`. The live Vercel project is `tokkobeta` in `sircjdigiworks-4427s-projects`. The locally linked `tokkodev` project in `bigclicklara-2607s-projects` is a different project; do not deploy there or change the Facebook callback URL to bypass missing live-team access.
+Use the canonical live application at https://tokkosystem.vercel.app. See [current deployment settings](environment.md).
 
 Required server configuration is `NEXTAUTH_URL`, `NEXTAUTH_SECRET`, and existing Facebook/Supabase server credentials. HTTP workers are public and require no scheduler secret or Authorization header. Initial-password creation and assigning an existing account do not require an email sender. Email invitations and password recovery require `RESEND_API_KEY` and `TOKKO_ACCOUNT_EMAIL_FROM`.
 

@@ -14,7 +14,7 @@ const db = new Client({ connectionString, ssl: { rejectUnauthorized: false },
 const report = { checkedAt: new Date().toISOString(), mode: apply ? 'apply' : 'preflight', checks: 0,
     customerCampaignsCreated: 0, committed: false, rolledBack: false };
 const jobName = 'tokko-campaign-delivery';
-const workerUrl = 'https://tokkobeta.vercel.app/api/cron/campaign-scheduled';
+const workerUrl = 'https://tokkosystem.vercel.app/api/cron/campaign-scheduled';
 function check(actual, expected, message) { assert.deepEqual(actual, expected, message); report.checks++; }
 try {
     const response = await fetch(workerUrl, { method: 'OPTIONS', redirect: 'manual', signal: AbortSignal.timeout(15000) });

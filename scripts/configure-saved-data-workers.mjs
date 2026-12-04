@@ -44,7 +44,7 @@ try{
  const command=rewrite(installed[0].command).replaceAll('net.http_get','pg_temp.request_worker');
  assert.ok(!/public\.|app_private\.|net\.http_get/.test(command));report.checks++;
  const dispatches=async()=>(await db.query(command)).rows.map(row=>row.request_id).sort();
- const sync='https://tokkobeta.vercel.app/api/cron/sync',exports='https://tokkobeta.vercel.app/api/cron/exports';
+ const sync='https://tokkosystem.vercel.app/api/cron/sync',exports='https://tokkosystem.vercel.app/api/cron/exports';
  check(await dispatches(),[],'An empty saved queue remains idle');
  const page=randomUUID();await db.query('INSERT INTO pg_temp.pages(id) VALUES($1)',[page]);
  await db.query("INSERT INTO pg_temp.page_contact_imports(page_id) VALUES($1)",[page]);

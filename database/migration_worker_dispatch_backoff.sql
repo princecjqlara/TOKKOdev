@@ -22,7 +22,7 @@ DECLARE v_url TEXT:=url; v_timeout INTEGER:=timeout_milliseconds;
  state app_private.worker_dispatch_state; response RECORD; request_id BIGINT;
  failed BOOLEAN:=FALSE; failure_time TIMESTAMPTZ; delay_seconds INTEGER;
 BEGIN
- IF v_url !~ '^https://tokkobeta[.]vercel[.]app/api/cron/(campaign-scheduled|messaging-auto-tag|sync|exports)$'
+ IF v_url !~ '^https://tokkosystem[.]vercel[.]app/api/cron/(campaign-scheduled|messaging-auto-tag|sync|exports)$'
   OR v_timeout IS NULL OR v_timeout NOT BETWEEN 1000 AND 90000 THEN
   RAISE EXCEPTION 'Unsupported worker dispatch' USING ERRCODE='22023';
  END IF;

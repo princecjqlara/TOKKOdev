@@ -111,7 +111,7 @@ BEGIN
         IF job.jobname = 'tokko-saved-data-workers' THEN
             -- Keep the end of the export eligibility branch available for the
             -- independent retention migration, in either installation order.
-            IF updated !~* 'FROM\s+\(\s*SELECT ''https://tokkobeta.vercel.app/api/cron/sync'''
+            IF updated !~* 'FROM\s+\(\s*SELECT ''https://tokkosystem.vercel.app/api/cron/sync'''
                 OR updated !~* '\) worker;\s*$' THEN RAISE EXCEPTION 'Unknown saved-data scheduler'; END IF;
             updated := regexp_replace(updated, 'FROM\s+\(\s*SELECT ''https://',
                 'FROM (SELECT 1 AS ready WHERE (SELECT app_private.tokko_host_due()) OFFSET 0) gate CROSS JOIN LATERAL (SELECT ''https://', 'i');

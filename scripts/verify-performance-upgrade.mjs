@@ -104,15 +104,15 @@ try {
     CREATE FUNCTION net.http_get(url text,timeout_milliseconds integer DEFAULT 30000) RETURNS bigint LANGUAGE sql AS $$
      INSERT INTO net.requests(url) VALUES(http_get.url) RETURNING id;$$;
     INSERT INTO cron.job(jobname,schedule,command,active) VALUES
-     ('tokko-campaign-delivery','* * * * *',$cmd$SELECT net.http_get(url:='https://tokkobeta.vercel.app/api/cron/campaign-scheduled') WHERE FALSE$cmd$,false),
-     ('tokko-messaging-auto-tag','* * * * *',$cmd$SELECT net.http_get(url:='https://tokkobeta.vercel.app/api/cron/messaging-auto-tag') FROM generate_series(1,3)$cmd$,true),
-     ('tokko-saved-data-workers','* * * * *',$cmd$SELECT net.http_get(url:='https://tokkobeta.vercel.app/api/cron/sync') WHERE TRUE$cmd$,true);`);
+     ('tokko-campaign-delivery','* * * * *',$cmd$SELECT net.http_get(url:='https://tokkosystem.vercel.app/api/cron/campaign-scheduled') WHERE FALSE$cmd$,false),
+     ('tokko-messaging-auto-tag','* * * * *',$cmd$SELECT net.http_get(url:='https://tokkosystem.vercel.app/api/cron/messaging-auto-tag') FROM generate_series(1,3)$cmd$,true),
+     ('tokko-saved-data-workers','* * * * *',$cmd$SELECT net.http_get(url:='https://tokkosystem.vercel.app/api/cron/sync') WHERE TRUE$cmd$,true);`);
     const before = (await db.query('SELECT * FROM cron.job ORDER BY jobid')).rows;
     await db.exec(sql('migration_worker_dispatch_backoff.sql'));
     await db.exec(sql('migration_worker_dispatch_backoff.sql'));
     const after = (await db.query('SELECT * FROM cron.job ORDER BY jobid')).rows;
     eq(after.map(j => ({ ...j, command: j.command.replaceAll('app_private.dispatch_tokko_worker', 'net.http_get') })), before);
-    const url = 'https://tokkobeta.vercel.app/api/cron/messaging-auto-tag';
+    const url = 'https://tokkosystem.vercel.app/api/cron/messaging-auto-tag';
     const dispatch = async () => (await db.query('SELECT app_private.dispatch_tokko_worker($1) request_id FROM generate_series(1,3)', [url])).rows;
     eq((await dispatch()).length, 1);
     const respond = async (status, timedOut = false) => {

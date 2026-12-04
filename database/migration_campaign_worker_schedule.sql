@@ -9,7 +9,7 @@ SELECT cron.schedule(
     '* * * * *',
     $worker$
     SELECT net.http_get(
-        url := 'https://tokkobeta.vercel.app/api/cron/campaign-scheduled',
+        url := 'https://tokkosystem.vercel.app/api/cron/campaign-scheduled',
         timeout_milliseconds := 30000
     ) AS request_id
     WHERE EXISTS (
