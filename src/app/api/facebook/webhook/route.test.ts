@@ -543,6 +543,13 @@ describe('POST /api/facebook/webhook', () => {
             code: 'DATABASE_TIMEOUT', error: 'Database request timed out.'
         }));
         expect(supabase.contactsUpsert).not.toHaveBeenCalled();
+        const deferred = await POST(createWebhookRequest());
+        expect(deferred.status).toBe(503);
+        expect(deferred.headers.get('Retry-After')).toBe('5');
+        expect(supabase.pageSingle).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(5000);
+        expect((await POST(pageEcho('ordinary reply'))).status).toBe(200);
+        expect(supabase.pageSingle).toHaveBeenCalledTimes(2);
     });
 
     it('shares a pending Page read across concurrent deliveries and fetches fresh data on retry', async () => {

@@ -23,10 +23,18 @@ function fetchWebhookPage(db: ReturnType<typeof getSupabaseAdmin>, pageId: strin
 // Signed deliveries arriving together on this instance can share the same
 // database read. Discard both credentials and failures when the read settles.
 const pendingPageReads = new Map<string, ReturnType<typeof fetchWebhookPage>>();
+// A timed-out read signals pressure on this database client. Give it a short
+// recovery interval before accepting more work from a burst of redeliveries.
+const pageReadRetryAt = new WeakMap<ReturnType<typeof getSupabaseAdmin>, number>();
 function readWebhookPage(db: ReturnType<typeof getSupabaseAdmin>, pageId: string) {
     const pending = pendingPageReads.get(pageId);
     if (pending) return pending;
-    const read = fetchWebhookPage(db, pageId).finally(() => pendingPageReads.delete(pageId));
+    const read = fetchWebhookPage(db, pageId).catch((error: unknown) => {
+        if (error instanceof Error && 'code' in error && error.code === 'DATABASE_TIMEOUT') {
+            pageReadRetryAt.set(db, Date.now() + 5000);
+        }
+        throw error;
+    }).finally(() => pendingPageReads.delete(pageId));
     pendingPageReads.set(pageId, read);
     return read;
 }
@@ -147,6 +155,7 @@ export async function POST(request: NextRequest) {
         const batchPages = new Map<string, ReturnType<typeof fetchWebhookPage>>();
         let hadCriticalFailure = false;
         let missingPage = false;
+        let deferredReadUntil = 0;
 
         let processedEntries = 0;
         let processedEvents = 0;
@@ -186,6 +195,11 @@ export async function POST(request: NextRequest) {
                 }
 
                 // Get our page record
+                const retryAt = pageReadRetryAt.get(supabase) ?? 0;
+                if (Date.now() < retryAt && !batchPages.has(pageId) && !pendingPageReads.has(pageId)) {
+                    deferredReadUntil = retryAt;
+                    continue;
+                }
                 const pageLookupStartedAt = Date.now();
                 let lookup;
                 try {
@@ -821,6 +835,11 @@ export async function POST(request: NextRequest) {
             );
         }
 
+        if (deferredReadUntil) {
+            return NextResponse.json({ error: 'WEBHOOK_DATABASE_BUSY' }, {
+                status: 503, headers: { 'Retry-After': String(Math.max(1, Math.ceil((deferredReadUntil - Date.now()) / 1000))) }
+            });
+        }
         if (missingPage) {
             return NextResponse.json({ error: 'WEBHOOK_PAGE_NOT_CONNECTED' },
                 { status: 503, headers: { 'Retry-After': '60' } });
