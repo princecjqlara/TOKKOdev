@@ -22,7 +22,17 @@ try {
  assert(ledger.includes('20261204_006'));
  const before=await snapshot();
  if (ledger.includes(version)) {
-  assert(before.url.startsWith(current+'/') && before.jobs.every(job=>job.command.includes(current+'/')));
+  assert(before.url.startsWith(current+'/') && before.jobs.length === 3);
+  for (const job of before.jobs) {
+   let effectiveCommand = job.command;
+   if (ledger.includes('20261205_004')) {
+    const routine = 'app_private.' + job.jobname.replaceAll('-', '_');
+    assert.equal(job.command, 'SELECT * FROM ' + routine + '();');
+    effectiveCommand = (await db.query('SELECT prosrc FROM pg_proc WHERE oid=$1::regprocedure',
+     [routine + '()'])).rows[0].prosrc;
+   }
+   assert(effectiveCommand.includes(current+'/'));
+  }
  } else {
   assert.equal(before.jobs.length,3);
   assert(before.jobs.every(job=>job.command.includes(old+'/api/cron/') && job.command.includes('dispatch_tokko_worker_if_available')));
