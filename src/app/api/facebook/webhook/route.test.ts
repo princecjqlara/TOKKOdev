@@ -92,7 +92,7 @@ function createSupabaseMock(options?: {
         },
         error: null
     });
-    const pageEq = vi.fn().mockReturnValue({ single: pageSingle });
+    const pageEq = vi.fn().mockReturnValue({ maybeSingle: pageSingle });
     const pageSelect = vi.fn().mockReturnValue({ eq: pageEq });
 
     const existingContactMaybeSingle = vi.fn().mockResolvedValue({
@@ -192,7 +192,7 @@ function createSupabaseMockWithFirstInteractionColumnFailure() {
         },
         error: null
     });
-    const pageEq = vi.fn().mockReturnValue({ single: pageSingle });
+    const pageEq = vi.fn().mockReturnValue({ maybeSingle: pageSingle });
     const pageSelect = vi.fn().mockReturnValue({ eq: pageEq });
 
     const existingContactMaybeSingle = vi.fn().mockResolvedValue({
@@ -293,7 +293,7 @@ function createSupabaseMockWithGenericUpsertFailure() {
         },
         error: null
     });
-    const pageEq = vi.fn().mockReturnValue({ single: pageSingle });
+    const pageEq = vi.fn().mockReturnValue({ maybeSingle: pageSingle });
     const pageSelect = vi.fn().mockReturnValue({ eq: pageEq });
 
     const existingContactMaybeSingle = vi.fn().mockResolvedValue({
@@ -419,6 +419,8 @@ describe('POST /api/facebook/webhook', () => {
         vi.clearAllMocks();
         mocks.captureWebhookInquiry.mockResolvedValue(undefined);
         vi.stubEnv('NODE_ENV', 'test');
+        vi.stubEnv('FACEBOOK_APP_SECRET', 'fixture');
+        mocks.verifyWebhookSignature.mockReturnValue(true);
         mocks.handleFollowUpWorkflowContactReply.mockResolvedValue({
             checked: 0,
             scheduled: 0,
@@ -446,6 +448,7 @@ describe('POST /api/facebook/webhook', () => {
     });
 
     afterEach(() => {
+        vi.unstubAllEnvs();
         vi.unstubAllGlobals();
         vi.restoreAllMocks();
         vi.useRealTimers();
@@ -504,6 +507,13 @@ describe('POST /api/facebook/webhook', () => {
         expect(mocks.sendMessage).not.toHaveBeenCalled();
     });
 
+    it('stops before database access when production signature verification is unavailable', async () => {
+        vi.stubEnv('NODE_ENV', 'production');
+        vi.stubEnv('FACEBOOK_APP_SECRET', '');
+        expect((await POST(createWebhookRequest())).status).toBe(503);
+        expect(mocks.getSupabaseAdmin).not.toHaveBeenCalled();
+    });
+
     it('reports the HTTP status for gateway errors without a message and requests a retry', async () => {
         const supabase = createSupabaseMock();
         supabase.pageSingle.mockResolvedValueOnce({ data: null, error: { error: 'upstream unavailable' }, status: 521 });
@@ -555,7 +565,9 @@ describe('POST /api/facebook/webhook', () => {
         supabase.pageSingle.mockResolvedValueOnce({ data: null, error: null });
         mocks.getSupabaseAdmin.mockReturnValue(supabase);
         const response = await POST(createWebhookRequest());
-        expect(response.status).toBe(500);
+        expect(response.status).toBe(503);
+        expect(response.headers.get('Retry-After')).toBe('60');
+        expect(await response.json()).toMatchObject({ error: 'WEBHOOK_PAGE_NOT_CONNECTED' });
         expect(supabase.contactsUpsert).not.toHaveBeenCalled();
     });
 

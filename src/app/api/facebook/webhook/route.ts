@@ -17,7 +17,7 @@ const profileLookupSuppressedUntil = new Map<string, number>();
 
 function fetchWebhookPage(db: ReturnType<typeof getSupabaseAdmin>, pageId: string) {
     return databaseRequest(db.from('pages').select('id, access_token, messaging_auto_tag_enabled')
-        .eq('fb_page_id', pageId).single());
+        .eq('fb_page_id', pageId).maybeSingle());
 }
 
 // Signed deliveries arriving together on this instance can share the same
@@ -126,16 +126,19 @@ export async function POST(request: NextRequest) {
     try {
         const body = await request.text();
         const signature = request.headers.get('x-hub-signature-256') || '';
-        const appSecret = process.env.FACEBOOK_APP_SECRET!;
+        const appSecret = process.env.FACEBOOK_APP_SECRET;
 
         // Verify signature in production only (skip in development for easier testing)
         const isDevelopment = process.env.NODE_ENV !== 'production';
-        if (!isDevelopment && appSecret) {
+        if (!isDevelopment) {
+            if (!appSecret) {
+                return NextResponse.json({ error: 'Webhook signature verification is unavailable' }, { status: 503 });
+            }
             if (!verifyWebhookSignature(body, signature, appSecret)) {
                 logError('Webhook signature verification failed');
                 return NextResponse.json({ error: 'Invalid signature' }, { status: 401 });
             }
-        } else if (isDevelopment) {
+        } else {
             logInfo('Webhook signature verification skipped (development mode)');
         }
 
@@ -143,6 +146,7 @@ export async function POST(request: NextRequest) {
         const supabase = getSupabaseAdmin();
         const batchPages = new Map<string, ReturnType<typeof fetchWebhookPage>>();
         let hadCriticalFailure = false;
+        let missingPage = false;
 
         let processedEntries = 0;
         let processedEvents = 0;
@@ -210,7 +214,7 @@ export async function POST(request: NextRequest) {
 
                 if (!page) {
                     logWarn('No internal page record found for webhook entry', { pageId });
-                    hadCriticalFailure = true;
+                    missingPage = true;
                     continue;
                 }
 
@@ -817,6 +821,10 @@ export async function POST(request: NextRequest) {
             );
         }
 
+        if (missingPage) {
+            return NextResponse.json({ error: 'WEBHOOK_PAGE_NOT_CONNECTED' },
+                { status: 503, headers: { 'Retry-After': '60' } });
+        }
         return NextResponse.json({ success: true });
     } catch (error) {
         logError('Unhandled webhook error', {
