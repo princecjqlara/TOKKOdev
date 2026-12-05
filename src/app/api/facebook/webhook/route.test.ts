@@ -180,6 +180,7 @@ function createSupabaseMock(options?: {
 
     return {
         from,
+        rpc: vi.fn().mockResolvedValue({ error: null }),
         pageSingle,
         contactsUpsert,
         contactsUpdate,
@@ -284,6 +285,7 @@ function createSupabaseMockWithFirstInteractionColumnFailure() {
 
     return {
         from,
+        rpc: vi.fn().mockResolvedValue({ error: null }),
         contactsUpsert
     };
 }
@@ -389,20 +391,21 @@ function createSupabaseMockWithGenericUpsertFailure() {
 
     return {
         from,
+        rpc: vi.fn().mockResolvedValue({ error: null }),
         contactsUpsert,
         contactsInsert
     };
 }
 
 describe('POST /api/facebook/webhook', () => {
-    it.each([[6, 0], [7, 1]])('updates best time only when the stored hour %i changes', async (storedHour, writes) => {
-        const supabase = createSupabaseMock({ existingContact: {
-            id: 'contact_row_1', name: 'Jane Contact', best_contact_hour: storedHour, best_contact_confidence: 'inferred'
-        } });
+    it('records an inbound interaction and recalculates the contact hour in one request', async () => {
+        const supabase = createSupabaseMock({ existingContact: { id: 'contact_row_1', name: 'Jane Contact' } });
         mocks.getSupabaseAdmin.mockReturnValue(supabase);
         expect((await POST(createWebhookRequest())).status).toBe(200);
-        expect(supabase.contactsUpdate).toHaveBeenCalledTimes(writes);
-        if (writes) expect(supabase.contactsUpdate).toHaveBeenCalledWith({ best_contact_hour: 6, best_contact_confidence: 'inferred' });
+        expect(supabase.rpc).toHaveBeenCalledWith('record_inbound_contact_hour', {
+            p_page: 'page_row_1', p_contact: 'contact_row_1', p_at: new Date(1700000000000).toISOString()
+        });
+        expect(supabase.from).not.toHaveBeenCalledWith('contact_interactions');
     });
 
     it('captures an existing contact as a returning inquiry after resolving its Page', async () => {

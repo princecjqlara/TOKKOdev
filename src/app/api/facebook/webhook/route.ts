@@ -4,7 +4,6 @@ import { databaseErrorDetails, databaseRequest } from '@/lib/database-request';
 import { createContactMessagingAutoTagger } from '@/lib/messaging-auto-tag-sync';
 import { verifyWebhookSignature, sendMessage, getConversationForPsid, getUserProfile } from '@/lib/facebook';
 import { isExpectedFacebookProfileLookupError } from '@/lib/facebook-errors';
-import { getPhilippinesDayOfWeek, getPhilippinesHour } from '@/lib/philippines-time';
 import { replaceTemplateVariables } from '@/lib/placeholders';
 import { handleFollowUpWorkflowContactReply, stopWorkflowAutomationsFromPageMessage } from '@/lib/workflow-automations';
 import { recordOutboundMessageEvent } from '@/lib/outbound-message-events';
@@ -383,7 +382,7 @@ export async function POST(request: NextRequest) {
                         // Check if contact exists BEFORE upsert (to detect new contacts)
                         const { data: existingContact, error: existingContactError } = await supabase
                             .from('contacts')
-                            .select('id, name, last_inbound_at, tokko_inquiry_origin_mid, best_contact_hour, best_contact_confidence')
+                            .select('id, name, last_inbound_at, tokko_inquiry_origin_mid')
                             .eq('page_id', page.id)
                             .eq('psid', senderId)
                             .maybeSingle();
@@ -717,96 +716,13 @@ export async function POST(request: NextRequest) {
                                 }
                             }
 
-                            const hourOfDay = getPhilippinesHour(interactionTime);
-                            const dayOfWeek = getPhilippinesDayOfWeek(interactionTime);
-
-                            const { error: insertInteractionError } = await supabase
-                                .from('contact_interactions')
-                                .insert({
-                                    contact_id: contact.id,
-                                    page_id: page.id,
-                                    interaction_at: interactionAt,
-                                    hour_of_day: hourOfDay,
-                                    day_of_week: dayOfWeek,
-                                    is_from_contact: true
-                                });
-
-                            if (insertInteractionError) {
-                                logWarn('Failed to save contact interaction', {
-                                    pageId,
-                                    senderId,
-                                    contactId: contact.id,
-                                    error: insertInteractionError.message
-                                });
-                            }
-
-                            // Automatically recalculate best time to contact
-                            const { data: interactions, error: interactionsError } = await supabase
-                                .from('contact_interactions')
-                                .select('hour_of_day')
-                                .eq('contact_id', contact.id)
-                                .eq('is_from_contact', true);
-
-                            if (interactionsError) {
-                                logWarn('Failed to fetch interaction history for best-time calculation', {
-                                    pageId,
-                                    senderId,
-                                    contactId: contact.id,
-                                    error: interactionsError.message
-                                });
-                                continue;
-                            }
-
-                            const interactionCount = interactions?.length || 0;
-                            const hourDistribution: Record<number, number> = {};
-
-                            for (const interaction of interactions || []) {
-                                const hour = interaction.hour_of_day;
-                                hourDistribution[hour] = (hourDistribution[hour] || 0) + 1;
-                            }
-
-                            // Find most common hour
-                            let bestHour: number | null = null;
-                            let maxCount = 0;
-                            for (const [hour, count] of Object.entries(hourDistribution)) {
-                                if (count > maxCount) {
-                                    maxCount = count;
-                                    bestHour = parseInt(hour);
-                                }
-                            }
-
-                            // Determine confidence level
-                            let confidence: string;
-                            if (interactionCount >= 5) {
-                                confidence = 'high';
-                            } else if (interactionCount >= 2) {
-                                confidence = 'medium';
-                            } else if (interactionCount === 1) {
-                                confidence = 'inferred';
-                                // For single interaction, use neighbor inference (simplified - use this hour)
-                                bestHour = hourOfDay;
-                            } else {
-                                confidence = 'none';
-                            }
-
-                            if (existingContact?.best_contact_hour === bestHour &&
-                                existingContact.best_contact_confidence === confidence) continue;
-
-                            const { error: bestTimeUpdateError } = await supabase
-                                .from('contacts')
-                                .update({
-                                    best_contact_hour: bestHour,
-                                    best_contact_confidence: confidence
-                                })
-                                .eq('id', contact.id);
-
-                            if (bestTimeUpdateError) {
-                                logWarn('Failed to update best-time fields for contact', {
-                                    pageId,
-                                    senderId,
-                                    contactId: contact.id,
-                                    error: bestTimeUpdateError.message
-                                });
+                            const { error: interactionError } = await supabase.rpc('record_inbound_contact_hour', {
+                                p_page: page.id,
+                                p_contact: contact.id,
+                                p_at: interactionAt
+                            });
+                            if (interactionError) {
+                                logWarn('Failed to record inbound contact hour', databaseErrorDetails(interactionError));
                             }
                         }
                         } catch (eventError) {
