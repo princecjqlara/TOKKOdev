@@ -35,7 +35,7 @@ export async function processResumableMessagingScan(db: ReturnType<typeof getSup
         return result.data as State;
     };
     let state = await checkpoint('load');
-    await loadMessagingAutoTagIds(db, page.id);
+    let tagsReady = false;
     if (!state.batch) {
         const since = new Date(Math.max(Date.parse(page.messaging_auto_tag_checked_at) || 0,
             Date.parse(page.messaging_auto_tag_scan_started_at || new Date().toISOString()) - MESSAGING_AUTO_TAG_WINDOW_MS)).toISOString();
@@ -91,6 +91,12 @@ export async function processResumableMessagingScan(db: ReturnType<typeof getSup
         }).sort((a, b) => String(a.occurred_at).localeCompare(String(b.occurred_at)));
         const next = crossedWindow ? null : historyContinuation(body.paging?.next, conversation.conversation_id);
         if (next && next === conversation.continuation) throw new Error('Repeated Messenger continuation');
+        // The history checkpoint only uses default tags for stage events.
+        // Finish tag repair before advancing the cursor for any such event.
+        if (!tagsReady && events.some(event => event.kind === 'stage')) {
+            await loadMessagingAutoTagIds(db, page.id);
+            tagsReady = true;
+        }
         state = await checkpoint('history', { conversation_id: conversation.conversation_id, revision: conversation.revision,
             events, continuation: next, done: !next });
         tagged += state.tagged || 0;

@@ -599,7 +599,10 @@ describe('POST /api/facebook/webhook', () => {
         expect(supabase.contactsUpsert).not.toHaveBeenCalled();
         expect((await POST(createWebhookRequest())).status).toBe(503);
         expect(supabase.pageSingle).toHaveBeenCalledOnce();
-        await vi.advanceTimersByTimeAsync(15_000);
+        await vi.advanceTimersByTimeAsync(59_999);
+        expect((await POST(createWebhookRequest())).status).toBe(503);
+        expect(supabase.pageSingle).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(1);
         expect((await POST(pageEcho('ordinary reply'))).status).toBe(200);
         expect(supabase.pageSingle).toHaveBeenCalledTimes(2);
     });

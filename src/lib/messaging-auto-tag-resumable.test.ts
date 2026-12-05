@@ -34,6 +34,7 @@ describe('durable history slices', () => {
         expect(await f.run()).toMatchObject({ conversations: 1 });
         expect(f.fetch).toHaveBeenCalledTimes(12);
         expect(mocks.batch).toHaveBeenCalledTimes(1);
+        expect(mocks.tags).not.toHaveBeenCalled();
         expect(String(f.fetch.mock.calls[10][0])).toContain('after=cursor-10');
         expect(JSON.stringify(f.rpc.mock.calls)).not.toContain('private customer text');
         expect(JSON.stringify(f.rpc.mock.calls)).not.toContain('access_token');
@@ -49,6 +50,18 @@ describe('durable history slices', () => {
         expect(String(f.fetch.mock.calls[1][0])).not.toContain('after=');
         expect(f.fetch).toHaveBeenCalledTimes(3);
         expect(mocks.batch).not.toHaveBeenCalled();
+    });
+    it('keeps the checkpoint when required stage tags cannot be restored', async () => {
+        const f = fixture();
+        f.fetch.mockResolvedValue({ ok: true, json: async () => ({ data: [
+            { id: 'stage', created_time: '2026-12-03T00:00:00Z', from: { id: 'fb' }, message: 'Lead stage set to Converted' }
+        ] }) });
+        mocks.tags.mockRejectedValueOnce(new Error('tag repair failed'));
+        await expect(f.run()).rejects.toThrow('tag repair failed');
+        expect(f.state.conversations[0].revision).toBe(0);
+        await f.run();
+        expect(mocks.tags).toHaveBeenCalledTimes(2);
+        expect(f.state.conversations[0].revision).toBe(1);
     });
     it('does not advance or finish when the atomic write fails', async () => {
         const f = fixture(); f.fetch.mockResolvedValue(response());
