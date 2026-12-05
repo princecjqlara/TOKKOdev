@@ -27,7 +27,9 @@ export async function GET(_request: NextRequest) {
     try {
         console.log('🔄 Campaign loop cron starting...');
 
-        // Get active loop campaigns
+        // Match the recipient claim's due and lease rules before limiting campaigns.
+        const dueAt = new Date(startTime).toISOString();
+        const staleBefore = new Date(startTime - 10 * 60_000).toISOString();
         const { data: campaigns, error: campaignError } = await supabase
             .from('campaigns')
             .select(`
@@ -36,10 +38,16 @@ export async function GET(_request: NextRequest) {
                 name,
                 created_by,
                 ai_prompt,
-                pages(fb_page_id, access_token)
+                pages(fb_page_id, access_token),
+                due:campaign_recipients!inner(contact_id)
             `)
             .eq('is_loop', true)
             .eq('loop_status', 'active')
+            .or(`status.eq.pending,and(status.eq.processing,claimed_at.lt.${staleBefore})`, { referencedTable: 'due' })
+            .or(`scheduled_at.lte.${dueAt},next_scheduled_at.lte.${dueAt}`, { referencedTable: 'due' })
+            .limit(1, { referencedTable: 'due' })
+            .order('last_run_at', { ascending: true, nullsFirst: true })
+            .order('id')
             .limit(MAX_CAMPAIGNS_PER_RUN);
 
         if (campaignError) {
