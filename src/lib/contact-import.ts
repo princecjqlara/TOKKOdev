@@ -68,6 +68,7 @@ async function processContactImportImplementation(options: {
     }
 
     traceProgress({ queueAgeMs: Date.now() - Date.parse(job.started_at) });
+    let stage: 'fetch_conversations' | 'save_contacts' | 'apply_tags' = 'fetch_conversations';
     try {
         const autoTag = job.auto_tag && job.messaging_auto_tag_enabled !== false;
         const batch = await getPageConversationsBatch(job.fb_page_id, job.access_token, {
@@ -97,6 +98,7 @@ async function processContactImportImplementation(options: {
             histories.set(participant.id, [...(histories.get(participant.id) || []), ...messages]);
         }
         const nextFolder = batch.nextCursor ? job.folder : CONTACT_IMPORT_FOLDERS[CONTACT_IMPORT_FOLDERS.indexOf(job.folder) + 1] || null;
+        stage = 'save_contacts';
         const saved = await databaseRequest(db.rpc('finish_contact_import_slice', {
             p_page_id: job.page_id, p_owner: owner, p_contacts: [...contacts.values()],
             p_next_cursor: batch.nextCursor, p_next_folder: nextFolder
@@ -110,6 +112,7 @@ async function processContactImportImplementation(options: {
         // Facebook page behind per-contact profile or message-history requests.
         let tagged = 0, tagFailures = 0;
         if (autoTag) {
+            stage = 'apply_tags';
             const tagger = createContactMessagingAutoTagger(db, { id: job.page_id, fb_page_id: job.fb_page_id },
                 undefined, createImportInquiryWriter(db, job.page_id));
             const pending = [...histories.entries()];
@@ -129,13 +132,22 @@ async function processContactImportImplementation(options: {
             message: checkpoint.status === 'completed' ? 'All available Messenger folders have been imported.' : 'Saved contacts; continuing the remaining folders.' });
     } catch (error) {
         const reconnect = isFacebookReauthRequired(error);
-        const failure = error && typeof error === 'object' ? error as { message?: string; code?: number | string; status?: number } : {};
+        const failure = error && typeof error === 'object' ? error as { code?: number | string; status?: number; retryAfterMs?: number } : {};
         const rateLimited = failure.status === 429 || [4,17,32,341,613].includes(Number(failure.code));
+        const suggestedDelay = failure.retryAfterMs ?? 0;
+        const providerDelay = stage === 'fetch_conversations' && Number.isFinite(suggestedDelay)
+            ? Math.max(0, Math.min(suggestedDelay, 86_400_000)) : 0;
+        const retryDelay = Math.max(rateLimited ? 60_000 : 5000, providerDelay);
+        console.warn('[CONTACT_IMPORT] Slice interrupted', {
+            stage, code: /^(\d{1,6}|[0-9A-Z]{5}|PGRST\d{3}|DATABASE_TIMEOUT)$/.test(String(failure.code)) ? failure.code : null,
+            status: Number.isInteger(failure.status) ? failure.status : null,
+            retryAfterMs: reconnect ? null : retryDelay
+        });
         const message = reconnect ? 'Facebook Page access expired or was revoked. Reconnect this Page to continue importing.'
             : rateLimited ? 'Facebook requested a cooldown. Import progress is saved for retry.'
             : 'Contact import failed; the saved checkpoint will be retried.';
         await databaseRequest(db.from('page_contact_imports').update({ status: reconnect ? 'blocked' : 'queued',
-            retry_after: reconnect ? null : new Date(Date.now() + (rateLimited ? 60_000 : 5000)).toISOString(),
+            retry_after: reconnect ? null : new Date(Date.now() + retryDelay).toISOString(),
             last_error: message, lease_owner: null, lease_until: null }).eq('page_id',job.page_id).eq('lease_owner',owner))
             .catch(() => {});
         await databaseRequest(db.rpc('release_page_sync_lease', { p_page_id: job.page_id, p_owner: owner })).catch(() => {});

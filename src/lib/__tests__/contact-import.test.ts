@@ -84,6 +84,14 @@ describe('durable imports across Messenger folders',()=>{
         await expect(processContactImport({pageId:'page'})).rejects.toMatchObject({status:403});
         expect(update).toHaveBeenCalledWith(expect.objectContaining({status:'blocked',last_error:expect.stringContaining('Reconnect')}));
     });
+    it('retains a longer provider cooldown on the saved import',async()=>{
+        vi.useFakeTimers({toFake:['Date']});
+        vi.setSystemTime(new Date('2026-12-05T03:00:00Z'));
+        const {update}=fixture();
+        mocks.getBatch.mockRejectedValue(Object.assign(new Error('Rate limited'),{status:429,retryAfterMs:180_000}));
+        await expect(processContactImport({pageId:'page'})).rejects.toMatchObject({status:503});
+        expect(update).toHaveBeenCalledWith(expect.objectContaining({status:'queued',retry_after:'2026-12-05T03:03:00.000Z'}));
+    });
     it('cannot advance the cursor if saving the contact batch fails',async()=>{
         const {update}=fixture({saveError:{code:'57014',message:'statement timeout'}});
         mocks.getBatch.mockResolvedValue({conversations:[thread('psid')],nextCursor:'not-saved'});
