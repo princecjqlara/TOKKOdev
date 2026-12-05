@@ -535,6 +535,21 @@ describe('POST /api/facebook/webhook', () => {
         expect(supabase.contactsUpsert).not.toHaveBeenCalled();
     });
 
+    it('shares a pending Page read across concurrent deliveries and fetches fresh data on retry', async () => {
+        const supabase = createSupabaseMock();
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        let finish!: (value: any) => void;
+        supabase.pageSingle.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+        const attempts = [POST(createWebhookRequest()), POST(createWebhookRequest())];
+        await vi.waitFor(() => expect(supabase.pageSingle).toHaveBeenCalledOnce());
+        finish({ data: null, error: { code: 'PGRST000' }, status: 503 });
+        expect((await Promise.all(attempts)).map(result => result.status)).toEqual([500, 500]);
+        expect(supabase.pageSingle).toHaveBeenCalledOnce();
+        const retry = await POST(pageEcho('ordinary reply'));
+        expect(retry.status).toBe(200);
+        expect(supabase.pageSingle).toHaveBeenCalledTimes(2);
+    });
+
     it('does not acknowledge a delivery whose Page record is absent', async () => {
         const supabase = createSupabaseMock();
         supabase.pageSingle.mockResolvedValueOnce({ data: null, error: null });
@@ -542,6 +557,15 @@ describe('POST /api/facebook/webhook', () => {
         const response = await POST(createWebhookRequest());
         expect(response.status).toBe(500);
         expect(supabase.contactsUpsert).not.toHaveBeenCalled();
+    });
+
+    it('uses one failed lookup per distinct Page in a multi-entry delivery', async () => {
+        const supabase = createSupabaseMock();
+        supabase.pageSingle.mockResolvedValue({ data: null, error: { code: 'PGRST000' }, status: 503 });
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        const entry = ['one', 'one', 'two', 'two'].map(id => ({ id, messaging: [{ sender: { id: 'sender' } }] }));
+        expect((await POST(createWebhookRequest({ object: 'page', entry }))).status).toBe(500);
+        expect(supabase.pageSingle).toHaveBeenCalledTimes(2);
     });
 
     it('creates new contacts and enriches profile from Facebook on first inbound message', async () => {

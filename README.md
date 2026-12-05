@@ -187,7 +187,19 @@ For original Facebook parent users and their email/password team subaccounts, fo
 
 6. Deploy! Vercel will automatically build and deploy your app.
 
-### cron-jobs.org Setup
+### Manual cron setup for production
+
+Configure these three GET requests on cron-job.org with the URL alone.
+
+| Purpose | Frequency | Production URL |
+| --- | --- | --- |
+| Due follow-up steps | Every minute | https://tokkosystem.vercel.app/api/cron/follow-up-automations |
+| Active loop campaigns | Every minute | https://tokkosystem.vercel.app/api/cron/campaign-loop |
+| Start periodic contact refresh and advance a saved import | Every 30 minutes | https://tokkosystem.vercel.app/api/cron/sync |
+
+Production Supabase checks saved campaign delivery, Messenger tag scans, and saved import/export queues every minute. It dispatches eligible work under existing leases, retry windows and cooldowns. Subaccount expiry and database maintenance also run in Supabase. Schedule account email separately once its sender is configured.
+
+The follow-up endpoint processes a maximum of ten due steps per invocation. Each step reserves its due time before sending. An interrupted claim becomes eligible again after six minutes. Read the follow-up counters in its response and check dedicated worker results for the other queues.
 
 Vercel Cron is not used. With `migration_campaign_worker_schedule.sql` installed,
 saved campaigns continue through the database's `tokko-campaign-delivery` minute
@@ -196,7 +208,7 @@ retry windows, cooldowns, and scheduled recipient times. Existing cron-job.org
 campaign calls can coexist through the same delivery leases, but are optional
 for campaign continuation once the database job is enabled.
 
-Enabled Messenger lead tags can also recover when the external scheduler stops.
+Enabled Messenger lead tags are polled by Supabase.
 After worker coordination and shared quotas, install
 `database/migration_messaging_auto_tag_schedule.sql` using
 `node --env-file=.env.local scripts/configure-messaging-auto-tag-scheduler.mjs --preflight`
@@ -214,26 +226,6 @@ and `--apply`. The named minute job queues at most one request for each worker
 when a saved job has been idle for five minutes. It respects leases, retry
 windows, import Meta cooldowns, and export expiry. Healthy primary polling
 leaves it idle. This fallback does not send Facebook messages or run follow-ups.
-
-Configure the other background jobs in [cron-job.org](https://cron-job.org) to call
-the deployed API routes:
-
-- Contact/name sync, every 30 minutes: `https://your-app.vercel.app/api/cron/sync`
-  Each call advances a saved contact-import batch; the existing minute follow-up
-  worker also advances imports between these runs.
-- Scheduled campaigns, every minute: `https://your-app.vercel.app/api/cron/campaign-scheduled`
-- Loop campaigns, every minute: `https://your-app.vercel.app/api/cron/campaign-loop`
-- Follow-up automations, every minute: `https://your-app.vercel.app/api/cron/follow-up-automations`
-- Conversation export worker, every minute: `https://your-app.vercel.app/api/cron/exports`
-
-Use `GET` requests with the URL alone. All `/api/cron/*` endpoints are public:
-no sign-in, Authorization header, random key, or `CRON_SECRET` environment variable
-is required. Existing scheduler headers and an old `CRON_SECRET` value are ignored.
-Deploy this version before switching an older installation to public workers.
-Check each job's execution history and re-enable jobs disabled after repeated
-failures. Periodic sync triggers, loop campaigns, and follow-ups still require
-the external scheduler. Installed database fallback jobs keep saved campaigns,
-imports, exports, and enabled Messenger tag scans moving.
 
 Bulk sends save their background continuation before returning the prepared
 campaign. Both sending screens retry temporary network failures, gateway

@@ -15,6 +15,22 @@ const PROFILE_LOOKUP_FAILURE_TTL_MS = 60 * 60 * 1000;
 const CONTACT_NAME_LOOKUP_TIMEOUT_MS = 2500;
 const profileLookupSuppressedUntil = new Map<string, number>();
 
+function fetchWebhookPage(db: ReturnType<typeof getSupabaseAdmin>, pageId: string) {
+    return databaseRequest(db.from('pages').select('id, access_token, messaging_auto_tag_enabled')
+        .eq('fb_page_id', pageId).single());
+}
+
+// Signed deliveries arriving together on this instance can share the same
+// database read. Discard both credentials and failures when the read settles.
+const pendingPageReads = new Map<string, ReturnType<typeof fetchWebhookPage>>();
+function readWebhookPage(db: ReturnType<typeof getSupabaseAdmin>, pageId: string) {
+    const pending = pendingPageReads.get(pageId);
+    if (pending) return pending;
+    const read = fetchWebhookPage(db, pageId).finally(() => pendingPageReads.delete(pageId));
+    pendingPageReads.set(pageId, read);
+    return read;
+}
+
 function isProfileLookupSuppressed(pageId: string, senderId: string) {
     const key = `${pageId}:${senderId}`;
     const suppressedUntil = profileLookupSuppressedUntil.get(key) || 0;
@@ -125,6 +141,7 @@ export async function POST(request: NextRequest) {
 
         const data = JSON.parse(body);
         const supabase = getSupabaseAdmin();
+        const batchPages = new Map<string, ReturnType<typeof fetchWebhookPage>>();
         let hadCriticalFailure = false;
 
         let processedEntries = 0;
@@ -168,11 +185,12 @@ export async function POST(request: NextRequest) {
                 const pageLookupStartedAt = Date.now();
                 let lookup;
                 try {
-                    lookup = await databaseRequest(supabase
-                        .from('pages')
-                        .select('id, access_token, messaging_auto_tag_enabled')
-                        .eq('fb_page_id', pageId)
-                        .single());
+                    let read = batchPages.get(pageId);
+                    if (!read) {
+                        read = readWebhookPage(supabase, pageId);
+                        batchPages.set(pageId, read);
+                    }
+                    lookup = await read;
                 } catch (error) {
                     logError('Failed to fetch page by fb_page_id', {
                         pageId, ...databaseErrorDetails(error), durationMs: Date.now() - pageLookupStartedAt

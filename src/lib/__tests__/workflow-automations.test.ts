@@ -51,31 +51,30 @@ function createWorkflowSupabaseMock(options?: {
         if (table === 'workflow_automation_states') {
             const stateRows = options?.states || [];
             return {
-                select: vi.fn().mockReturnValue({
-                    eq: vi.fn().mockReturnValue({
-                        in: vi.fn().mockResolvedValue({
-                            data: stateRows,
-                            error: null
-                        }),
-                        lte: vi.fn().mockReturnValue({
-                            order: vi.fn().mockReturnValue({
-                                limit: vi.fn().mockResolvedValue({
-                                    data: stateRows,
-                                    error: null
-                                })
-                            })
-                        })
-                    })
-                }),
+                select: () => {
+                    const query = {
+                        eq: () => query, lte: () => query, order: () => query,
+                        in: async () => ({ data: stateRows, error: null }),
+                        limit: async () => ({ data: stateRows.map(row => ({ ...row })), error: null })
+                    };
+                    return query;
+                },
                 upsert: vi.fn((payload) => {
                     stateUpserts.push(payload);
                     return Promise.resolve({ error: null });
                 }),
                 update: vi.fn((payload) => {
-                    stateUpdates.push(payload);
-                    return {
-                        eq: vi.fn().mockResolvedValue({ error: null })
+                    const filters = new Map<string, unknown>();
+                    const query = {
+                        eq: (key: string, value: unknown) => { filters.set(key, value); return query; },
+                        select: () => query,
+                        maybeSingle: async () => {
+                            const row = stateRows.find(r => [...filters].every(([key, value]) => r[key] === value));
+                            if (row) { Object.assign(row, payload); stateUpdates.push(payload); }
+                            return { data: row ? { id: row.id } : null, error: null };
+                        }
                     };
+                    return query;
                 })
             };
         }
@@ -98,7 +97,7 @@ function createWorkflowSupabaseMock(options?: {
         throw new Error(`Unexpected table: ${table}`);
     });
 
-    return { supabase: { from }, stateUpserts, stateUpdates };
+    return { supabase: { from }, stateUpserts, stateUpdates, states: options?.states || [] };
 }
 
 const automation = {
@@ -150,6 +149,24 @@ describe('workflow automations', () => {
                 last_interaction_at: '2026-07-29T00:00:00Z', last_inbound_at: inbound, ...extra } }] });
     }
 
+    it('allows only one overlapping tick to send a due step', async () => {
+        const { supabase } = dueFixture('2026-07-28T23:00:00Z');
+        const tick = () => processDueFollowUpAutomationSteps({ supabase, now: new Date('2026-07-29T00:00:00Z') });
+        const results = await Promise.all([tick(), tick()]);
+        expect(results.map(row => row.sent).sort()).toEqual([0, 1]);
+        expect(mocks.sendMessage).toHaveBeenCalledOnce();
+    });
+
+    it('keeps a concurrent Stop when a previously claimed send finishes', async () => {
+        const { supabase, states } = dueFixture('2026-07-28T23:00:00Z');
+        mocks.sendMessage.mockImplementationOnce(async () => {
+            Object.assign(states[0], { status: 'stopped', next_step_at: null });
+            return { message_id: 'accepted' };
+        });
+        await processDueFollowUpAutomationSteps({ supabase, now: new Date('2026-07-29T00:00:00Z') });
+        expect(states[0]).toMatchObject({ status: 'stopped', next_step_at: null, current_step_index: 0 });
+    });
+
     it('selects a standard response for a recent inbound reply', async () => {
         const { supabase } = dueFixture('2026-07-28T23:00:00Z');
         expect((await processDueFollowUpAutomationSteps({ supabase, now: new Date('2026-07-29T00:00:00Z') })).sent).toBe(1);
@@ -164,7 +181,7 @@ describe('workflow automations', () => {
         expect(result).toMatchObject({ sent: 1, completed: 1, stopped: 0 });
         expect(mocks.sendMessage).toHaveBeenCalledWith('fb_page_1', 'token_1', 'psid_1', 'Hi Juan', 'UTILITY',
             'follow_up', 'en_US', ['Juan'], undefined, undefined);
-        expect(stateUpdates[0]).toMatchObject({ status: 'completed' });
+        expect(stateUpdates[stateUpdates.length - 1]).toMatchObject({ status: 'completed' });
     });
 
     it.each([null, 'invalid', '2026-07-21T00:00:00Z', '2026-07-29T00:01:00Z'])('stops without a template when inbound eligibility is missing or expired: %s', async inbound => {
@@ -173,7 +190,7 @@ describe('workflow automations', () => {
         expect(result).toMatchObject({ stopped: 1, sent: 0 });
         expect(mocks.sendMessage).not.toHaveBeenCalled();
         expect(mocks.sendMessengerMediaAttachment).not.toHaveBeenCalled();
-        expect(stateUpdates[0]).toMatchObject({ status: 'stopped', stopped_reason: 'template_required' });
+        expect(stateUpdates[stateUpdates.length - 1]).toMatchObject({ status: 'stopped', stopped_reason: 'template_required' });
     });
 
     it('never falls back to a different template when approval is revoked', async () => {
@@ -181,7 +198,7 @@ describe('workflow automations', () => {
         mocks.getPageTemplates.mockResolvedValue([{ name: 'follow_up', status: 'REJECTED', language: 'en_US', category: 'UTILITY', components: [] }]);
         expect((await processDueFollowUpAutomationSteps({ supabase, now: new Date('2026-07-29T00:00:00Z') })).stopped).toBe(1);
         expect(mocks.sendMessage).not.toHaveBeenCalled();
-        expect(stateUpdates[0]).toMatchObject({ stopped_reason: 'template_unavailable' });
+        expect(stateUpdates[stateUpdates.length - 1]).toMatchObject({ stopped_reason: 'template_unavailable' });
     });
 
     it('honors explicit template delivery inside an open reply window', async () => {
@@ -404,7 +421,7 @@ describe('workflow automations', () => {
             'Hi Juan step 1',
             'HUMAN_AGENT'
         );
-        expect(stateUpdates[0]).toMatchObject({
+        expect(stateUpdates[stateUpdates.length - 1]).toMatchObject({
             status: 'active',
             current_step_index: 1,
             next_step_at: '2026-07-29T03:30:00.000Z'
@@ -464,7 +481,7 @@ describe('workflow automations', () => {
             },
             'HUMAN_AGENT'
         );
-        expect(stateUpdates[0]).toMatchObject({
+        expect(stateUpdates[stateUpdates.length - 1]).toMatchObject({
             status: 'completed',
             current_step_index: 1
         });
