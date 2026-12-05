@@ -4,6 +4,7 @@ import { getSupabaseAdmin } from '@/lib/supabase';
 import { CONVERSATION_EXPORT_BUCKET } from '@/lib/conversation-export-jobs';
 import { userHasPageAccess } from '@/lib/page-access';
 import { exportChunkStream } from '@/lib/export-chunk-codec';
+import { isExportExpired } from '@/lib/export-retention';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
@@ -34,7 +35,7 @@ export async function GET(
     if (job.status !== 'completed') {
         return NextResponse.json({ message: 'This export is not ready to download yet.' }, { status: 409 });
     }
-    if (new Date(job.expires_at).getTime() <= Date.now()) {
+    if (isExportExpired(job.expires_at)) {
         return NextResponse.json({ message: 'This export has expired.' }, { status: 410 });
     }
 
@@ -49,6 +50,7 @@ export async function GET(
             try {
                 while (!cancelled) {
                     request.signal.throwIfAborted();
+                    if (isExportExpired(job.expires_at)) throw new Error('This export has expired.');
                     if (!reader) {
                         if (nextChunk >= chunkCount) { controller.close(); return; }
                         const chunkIndex = nextChunk++;

@@ -51,6 +51,7 @@ function baseJob(overrides: Record<string, unknown> = {}) {
         chunk_count: 0,
         filename: 'page-conversations.csv',
         storage_prefix: 'user_1/job_1',
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
         attempt_count: 0,
         claim_token: 'claim_1',
         ...overrides

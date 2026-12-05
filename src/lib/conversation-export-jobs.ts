@@ -12,6 +12,8 @@ import { chunkArray } from '@/lib/chunking';
 import { SUPABASE_IN_FILTER_BATCH_SIZE } from '@/lib/supabase-pagination';
 import { encodeExportChunk, MAX_EXPORT_CHUNK_BYTES } from '@/lib/export-chunk-codec';
 
+import { isExportExpired } from '@/lib/export-retention';
+
 export const CONVERSATION_EXPORT_BUCKET = 'conversation-exports';
 export const CONVERSATION_EXPORT_BATCH_SIZE = 25;
 const FACEBOOK_EXPORT_CONCURRENCY = 16;
@@ -39,6 +41,7 @@ type ContactRecord = {
 };
 
 type ExportJob = {
+    expires_at: string;
     id: string;
     page_id: string;
     created_by: string;
@@ -349,7 +352,7 @@ async function exportAllBatch(pageId: string, page: PageRecord, cursor: string |
 async function markJobError(job: ExportJob, error: unknown) {
     const supabase = getSupabaseAdmin();
     const attemptCount = Number(job.attempt_count || 0) + 1;
-    const fatal = isFacebookReauthRequired(error) || attemptCount >= MAX_ATTEMPTS;
+    const fatal = isExportExpired(job.expires_at) || isFacebookReauthRequired(error) || attemptCount >= MAX_ATTEMPTS;
     const message = error instanceof Error ? error.message : String(error);
     const { error: updateError } = await supabase
         .from('conversation_export_jobs')
@@ -405,6 +408,7 @@ async function claimExportJobWithoutRpc(jobId?: string): Promise<ExportJob | nul
             updated_at: nowIso
         })
         .eq('id', unclaimed.id)
+        .gt('expires_at', nowIso)
         .eq('status', unclaimed.status);
 
     // Compare the old lease as well as the status so two workers cannot both
@@ -436,6 +440,7 @@ export async function processOneConversationExportBatch(
 
     try {
         await ensureExportBucket();
+        if (isExportExpired(job.expires_at)) throw new Error('This export has expired.');
         const page = await loadPageOnce(job.page_id, context);
         const contactIds = normalizeContactIds(job.contact_ids);
         let rows: ExportedMessage[];
@@ -485,6 +490,7 @@ export async function processOneConversationExportBatch(
         for (const [index, body] of chunkBodies.entries()) {
             const encoded = await encodeExportChunk(body);
             const storagePath = `${job.storage_prefix}/chunk-${String(job.chunk_count + index).padStart(6, '0')}.csv`;
+            if (isExportExpired(job.expires_at)) throw new Error('This export has expired.');
             const { error: uploadError } = await supabase.storage
                 .from(CONVERSATION_EXPORT_BUCKET)
                 .upload(storagePath, encoded.body, {
