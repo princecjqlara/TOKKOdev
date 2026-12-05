@@ -26,15 +26,15 @@ const pendingPageReads = new Map<string, ReturnType<typeof fetchWebhookPage>>();
 // A timed-out read signals pressure on this database client. Give it a short
 // recovery interval before accepting more work from a burst of redeliveries.
 const pageReadRetryAt = new WeakMap<ReturnType<typeof getSupabaseAdmin>, number>();
+function deferPageReads(db: ReturnType<typeof getSupabaseAdmin>) {
+    const retryAt = Date.now() + 5000;
+    pageReadRetryAt.set(db, retryAt);
+    return retryAt;
+}
 function readWebhookPage(db: ReturnType<typeof getSupabaseAdmin>, pageId: string) {
     const pending = pendingPageReads.get(pageId);
     if (pending) return pending;
-    const read = fetchWebhookPage(db, pageId).catch((error: unknown) => {
-        if (error instanceof Error && 'code' in error && error.code === 'DATABASE_TIMEOUT') {
-            pageReadRetryAt.set(db, Date.now() + 5000);
-        }
-        throw error;
-    }).finally(() => pendingPageReads.delete(pageId));
+    const read = fetchWebhookPage(db, pageId).finally(() => pendingPageReads.delete(pageId));
     pendingPageReads.set(pageId, read);
     return read;
 }
@@ -213,7 +213,11 @@ export async function POST(request: NextRequest) {
                     logError('Failed to fetch page by fb_page_id', {
                         pageId, ...databaseErrorDetails(error), durationMs: Date.now() - pageLookupStartedAt
                     });
-                    hadCriticalFailure = true;
+                    if (error instanceof Error && 'code' in error && error.code === 'DATABASE_TIMEOUT') {
+                        deferredReadUntil = deferPageReads(supabase);
+                    } else {
+                        hadCriticalFailure = true;
+                    }
                     continue;
                 }
                 const { data: page, error: pageError, status: pageStatus } = lookup;
@@ -222,7 +226,11 @@ export async function POST(request: NextRequest) {
                     logError('Failed to fetch page by fb_page_id', {
                         pageId, ...databaseErrorDetails(pageError, pageStatus), durationMs: Date.now() - pageLookupStartedAt
                     });
-                    hadCriticalFailure = true;
+                    if ([502, 503, 504, 520, 521, 522, 523, 524].includes(pageStatus)) {
+                        deferredReadUntil = deferPageReads(supabase);
+                    } else {
+                        hadCriticalFailure = true;
+                    }
                     continue;
                 }
 
@@ -375,7 +383,7 @@ export async function POST(request: NextRequest) {
                         // Check if contact exists BEFORE upsert (to detect new contacts)
                         const { data: existingContact, error: existingContactError } = await supabase
                             .from('contacts')
-                            .select('id, name, last_inbound_at, tokko_inquiry_origin_mid')
+                            .select('id, name, last_inbound_at, tokko_inquiry_origin_mid, best_contact_hour, best_contact_confidence')
                             .eq('page_id', page.id)
                             .eq('psid', senderId)
                             .maybeSingle();
@@ -781,7 +789,9 @@ export async function POST(request: NextRequest) {
                                 confidence = 'none';
                             }
 
-                            // Update contact with best time data
+                            if (existingContact?.best_contact_hour === bestHour &&
+                                existingContact.best_contact_confidence === confidence) continue;
+
                             const { error: bestTimeUpdateError } = await supabase
                                 .from('contacts')
                                 .update({
