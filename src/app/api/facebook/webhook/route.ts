@@ -25,6 +25,9 @@ const pendingPageReads = new Map<string, ReturnType<typeof fetchWebhookPage>>();
 // A timed-out read signals pressure on this database client. Give it a short
 // recovery interval before accepting more work from a burst of redeliveries.
 const pageReadRetryAt = new WeakMap<ReturnType<typeof getSupabaseAdmin>, number>();
+// A Page may be connected between redeliveries. Cache only confirmed misses
+// briefly, and never retain Page credentials or database errors here.
+const missingPageReads = new WeakMap<ReturnType<typeof getSupabaseAdmin>, Map<string, number>>();
 function deferPageReads(db: ReturnType<typeof getSupabaseAdmin>) {
     const retryAt = Date.now() + 5000;
     pageReadRetryAt.set(db, retryAt);
@@ -194,6 +197,12 @@ export async function POST(request: NextRequest) {
                 }
 
                 // Get our page record
+                const missingReads = missingPageReads.get(supabase);
+                if ((missingReads?.get(pageId) ?? 0) > Date.now()) {
+                    missingPage = true;
+                    continue;
+                }
+                missingReads?.delete(pageId);
                 const retryAt = pageReadRetryAt.get(supabase) ?? 0;
                 if (Date.now() < retryAt && !batchPages.has(pageId) && !pendingPageReads.has(pageId)) {
                     deferredReadUntil = retryAt;
@@ -234,6 +243,10 @@ export async function POST(request: NextRequest) {
                 }
 
                 if (!page) {
+                    const misses = missingReads ?? new Map<string, number>();
+                    if (misses.size >= 256) misses.delete(misses.keys().next().value!);
+                    misses.set(pageId, Date.now() + 15_000);
+                    missingPageReads.set(supabase, misses);
                     logWarn('No internal page record found for webhook entry', { pageId });
                     missingPage = true;
                     continue;

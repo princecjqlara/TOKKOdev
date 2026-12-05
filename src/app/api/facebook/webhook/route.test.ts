@@ -588,6 +588,7 @@ describe('POST /api/facebook/webhook', () => {
     });
 
     it('does not acknowledge a delivery whose Page record is absent', async () => {
+        vi.useFakeTimers();
         const supabase = createSupabaseMock();
         supabase.pageSingle.mockResolvedValueOnce({ data: null, error: null });
         mocks.getSupabaseAdmin.mockReturnValue(supabase);
@@ -596,6 +597,11 @@ describe('POST /api/facebook/webhook', () => {
         expect(response.headers.get('Retry-After')).toBe('60');
         expect(await response.json()).toMatchObject({ error: 'WEBHOOK_PAGE_NOT_CONNECTED' });
         expect(supabase.contactsUpsert).not.toHaveBeenCalled();
+        expect((await POST(createWebhookRequest())).status).toBe(503);
+        expect(supabase.pageSingle).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect((await POST(pageEcho('ordinary reply'))).status).toBe(200);
+        expect(supabase.pageSingle).toHaveBeenCalledTimes(2);
     });
 
     it('defers remaining Pages in a multi-entry delivery after a gateway outage', async () => {
