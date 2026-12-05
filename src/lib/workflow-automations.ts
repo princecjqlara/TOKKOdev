@@ -227,25 +227,15 @@ async function upsertAutomationState(
     return true;
 }
 
-async function updateAutomationState(
-    supabase: SupabaseLike,
-    stateId: string,
-    payload: Record<string, unknown>
+async function changeDueStep(
+    supabase: SupabaseLike, stateId: string, stepIndex: number, expectedAt: string, payload: Record<string, unknown>
 ): Promise<boolean> {
-    const { error } = await supabase
-        .from('workflow_automation_states')
-        .update({
-            ...payload,
-            updated_at: new Date().toISOString()
-        })
-        .eq('id', stateId);
-
-    if (error) {
-        if (isMissingWorkflowTableError(error)) return false;
-        throw error;
-    }
-
-    return true;
+    const { data, error } = await supabase.from('workflow_automation_states')
+        .update({ ...payload, updated_at: new Date().toISOString() })
+        .eq('id', stateId).eq('status', 'active').eq('current_step_index', stepIndex)
+        .eq('next_step_at', expectedAt).select('id').maybeSingle();
+    if (error) throw error;
+    return Boolean(data);
 }
 
 async function fetchFollowUpAutomations(
@@ -383,12 +373,14 @@ export async function handleFollowUpWorkflowContactReply(params: {
             }
 
             if (automation.reply_action === 'continue' && existingState?.status === 'active') {
-                await upsertAutomationState(supabase, automation.id, contact.id, {
-                    status: 'active',
-                    current_step_index: existingState.current_step_index ?? 0,
-                    next_step_at: existingState.next_step_at || addMinutes(now, automation.steps[existingState.current_step_index || 0]?.delay_minutes || 0),
-                    last_contact_reply_at: interactionAt || now.toISOString()
-                });
+                // A reply must not restore a stale due time or step over a worker claim.
+                const changes: Record<string, unknown> = { last_contact_reply_at: interactionAt || now.toISOString() };
+                let write = supabase.from('workflow_automation_states');
+                if (!existingState.next_step_at) changes.next_step_at = addMinutes(now, automation.steps[existingState.current_step_index || 0]?.delay_minutes || 0);
+                write = write.update(changes).eq('automation_id', automation.id).eq('contact_id', contact.id).eq('status', 'active');
+                if (!existingState.next_step_at) write = write.is('next_step_at', null);
+                const { error } = await write;
+                if (error) throw error;
                 result.continued += 1;
                 continue;
             }
@@ -447,7 +439,7 @@ export async function processDueFollowUpAutomationSteps(params: {
             status,
             current_step_index,
             next_step_at,
-            workflow_automations(
+            workflow_automations!inner(
                 id,
                 page_id,
                 name,
@@ -463,6 +455,7 @@ export async function processDueFollowUpAutomationSteps(params: {
             contacts(id, psid, page_id, name, last_interaction_at, last_inbound_at)
         `)
         .eq('status', 'active')
+        .eq('workflow_automations.enabled', true)
         .lte('next_step_at', now.toISOString())
         .order('next_step_at', { ascending: true })
         .limit(limit);
@@ -492,9 +485,21 @@ export async function processDueFollowUpAutomationSteps(params: {
             const automation = normalizeAutomation(rawAutomation as WorkflowAutomationRecord);
             const stepIndex = Math.max(0, Number(state.current_step_index || 0));
             const step = automation.steps[stepIndex];
+            // Reserve this due time beyond the route's five-minute execution ceiling.
+            // An interrupted invocation becomes eligible again after six minutes.
+            const reservedUntil = addMinutes(params.now ?? new Date(), 6);
+            if (!await changeDueStep(supabase, state.id, stepIndex, state.next_step_at, { next_step_at: reservedUntil })) {
+                result.skipped++;
+                continue;
+            }
+            const finishStep = async (payload: Record<string, unknown>) => {
+                if (!await changeDueStep(supabase, state.id, stepIndex, reservedUntil, payload)) {
+                    throw new Error('Follow-up step changed during processing');
+                }
+            };
 
             if (!step) {
-                await updateAutomationState(supabase, state.id, {
+                await finishStep({
                     status: 'completed',
                     completed_at: now.toISOString(),
                     next_step_at: null
@@ -507,7 +512,7 @@ export async function processDueFollowUpAutomationSteps(params: {
             // can change the route selected by the schedule preview.
             const messagingType = step.use_template ? 'UTILITY' : getFollowUpMessagingType(contact.last_inbound_at, params.now ?? new Date());
             if (messagingType === 'UTILITY' && !step.template_name) {
-                await updateAutomationState(supabase, state.id, {
+                await finishStep({
                     status: 'stopped',
                     stopped_at: now.toISOString(),
                     stopped_reason: 'template_required',
@@ -538,7 +543,7 @@ export async function processDueFollowUpAutomationSteps(params: {
                     .map(value => replaceTemplateVariables(value, placeholderContact).trim()), media_url: mediaUrl || null };
                 const validationError = followUpTemplateError(resolvedStep, templates);
                 if (validationError) {
-                    await updateAutomationState(supabase, state.id, { status: 'stopped', stopped_at: now.toISOString(),
+                    await finishStep({ status: 'stopped', stopped_at: now.toISOString(),
                         stopped_reason: 'template_unavailable', next_step_at: null });
                     result.stopped += 1;
                     continue;
@@ -577,7 +582,7 @@ export async function processDueFollowUpAutomationSteps(params: {
             const nextStep = automation.steps[nextStepIndex];
 
             if (!nextStep) {
-                await updateAutomationState(supabase, state.id, {
+                await finishStep({
                     status: 'completed',
                     current_step_index: nextStepIndex,
                     next_step_at: null,
@@ -586,7 +591,7 @@ export async function processDueFollowUpAutomationSteps(params: {
                 });
                 result.completed += 1;
             } else {
-                await updateAutomationState(supabase, state.id, {
+                await finishStep({
                     status: 'active',
                     current_step_index: nextStepIndex,
                     next_step_at: addMinutes(now, nextStep.delay_minutes),

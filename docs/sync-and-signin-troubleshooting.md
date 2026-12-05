@@ -1,15 +1,13 @@
 # Sync and sign-in recovery
 
-Periodic sync triggers depend on the external scheduler. Configure every `/api/cron/*`
-job as a `GET` request to its URL. Worker endpoints are intentionally public and
+Periodic sync triggers depend on the external scheduler. The [production cron table](../README.md#manual-cron-setup-for-production) lists the three manual GET requests. Worker endpoints are intentionally public and
 require no sign-in, Authorization header, random key, or `CRON_SECRET` environment
 variable. Existing scheduler headers and an old environment value are ignored.
 Deploy this version to activate public workers; an older deployment may still
 reject requests with `401`. Verify the deployment without running a worker by
 sending `OPTIONS /api/cron/campaign-scheduled`, which should return `204` without
 credentials. Check job execution history and re-enable jobs disabled after
-repeated failures. The existing follow-up job also advances Messenger tag scans
-and campaigns.
+repeated failures. Supabase dispatches eligible Messenger tag and campaign work independently.
 
 Enabled Messenger tag scans also have a database fallback after applying
 `database/migration_messaging_auto_tag_schedule.sql` (after worker coordination
@@ -58,10 +56,7 @@ A successful cron SQL result means a request was queued; verify its HTTP status
 and actual campaign counters too. A run with zero rows means no Page was eligible
 at that tick, such as during another worker's lease or a Meta cooldown.
 
-Campaign continuation runs independently of follow-ups in that scheduler
-invocation. It calls the same worker as `/api/cron/campaign-scheduled` directly,
-so a follow-up failure or nested HTTP timeout cannot prevent queued campaigns
-from resuming. A failed scheduled or best-time lookup does not block a healthy
+The database campaign job calls the dedicated scheduled-campaign route when work is eligible. A failed scheduled or best-time lookup does not block a healthy
 immediate campaign; partial discovery failures appear in `discoveryErrors`.
 Recipient claims and durable delivery counts preserve progress across requests.
 Receipt writes also change the campaign's update timestamp. When a browser and
@@ -195,9 +190,7 @@ Contact imports scan **Inbox, Requests, Done, and Spam**. Install
 `database/migration_durable_contact_import.sql` after the database control-plane and sync-lease migrations
 before deploying this importer. Each bounded slice saves its contacts and the
 next folder/cursor atomically. Failed saves retain the current batch. Retrying
-Sync, including after reopening the browser, attaches to an unfinished Page import; the regular
-sync and existing minute follow-up workers also continue saved imports. Their
-scheduler jobs still need to be enabled and call the live deployment.
+Sync, including after reopening the browser, attaches to an unfinished Page import; the scheduled sync route and the database saved-data job also continue saved imports.
 
 The importer reads conversation participants first. It no longer fetches a
 separate profile and up to 500 historical messages for every contact before
