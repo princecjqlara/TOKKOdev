@@ -536,6 +536,17 @@ describe('workflow automations', () => {
         );
     });
 
+    it('skips the contact lookup for an ordinary outbound message', async () => {
+        const { supabase, stateUpserts } = createWorkflowSupabaseMock({ automations: [automation] });
+        const from = vi.spyOn(supabase, 'from');
+        const result = await stopWorkflowAutomationsFromPageMessage({
+            supabase, pageId: 'page_1', contactPsid: 'psid_1', messageText: 'Thanks for contacting us'
+        });
+        expect(result).toEqual({ checked: 1, stopped: 0, skipped: 1 });
+        expect(from).not.toHaveBeenCalledWith('contacts');
+        expect(stateUpserts).toHaveLength(0);
+    });
+
     it('stops automation for a contact when a page message exactly matches the stop code', async () => {
         const { supabase, stateUpserts } = createWorkflowSupabaseMock({
             automations: [automation],
