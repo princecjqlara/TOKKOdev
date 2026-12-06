@@ -252,7 +252,8 @@ export async function POST(request: NextRequest) {
 
                 // Process inbound events from both messaging and standby arrays
                 if (inboundEvents.length > 0) {
-                    for (const event of inboundEvents) {
+                    let echoBatchEnd = 0;
+                    for (const [index, event] of inboundEvents.entries()) {
                         processedEvents += 1;
                         try {
                             const eventType = event.message
@@ -286,10 +287,19 @@ export async function POST(request: NextRequest) {
 
                             // Page echoes can carry the manual workflow stop code.
                             if (!isFromContact) {
-                                try { await captureWebhookInquiry(supabase, page.id, pageId, event); }
-                                catch (error) {
-                                    hadCriticalFailure = true;
-                                    logError('Inquiry insight collection failed; webhook will retry', databaseErrorDetails(error));
+                                if (index >= echoBatchEnd) {
+                                    echoBatchEnd = index + 1;
+                                    while (echoBatchEnd < inboundEvents.length && echoBatchEnd - index < 100
+                                        && inboundEvents[echoBatchEnd]?.sender?.id === pageId
+                                        && inboundEvents[echoBatchEnd]?.recipient?.id === recipientId) {
+                                        echoBatchEnd++;
+                                    }
+                                    try {
+                                        await captureWebhookInquiry(supabase, page.id, pageId, inboundEvents.slice(index, echoBatchEnd));
+                                    } catch (error) {
+                                        hadCriticalFailure = true;
+                                        logError('Inquiry insight collection failed; webhook will retry', databaseErrorDetails(error));
+                                    }
                                 }
                                 skippedEvents += 1;
                                 const outboundMessageText = typeof event.message?.text === 'string'
