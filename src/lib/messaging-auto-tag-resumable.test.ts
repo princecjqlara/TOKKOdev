@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ batch: vi.fn(), tags: vi.fn() }));
 vi.mock('./facebook', () => ({ getPageConversationsBatch: mocks.batch }));
 vi.mock('./messaging-auto-tag-sync', () => ({ loadMessagingAutoTagIds: mocks.tags }));
-import { historyContinuation, processResumableMessagingScan } from './messaging-auto-tag-resumable';
+import { historyContinuation, MAX_HISTORY_READS_PER_RUN as cap, processResumableMessagingScan } from './messaging-auto-tag-resumable';
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
 const page = { id: 'page', fb_page_id: 'fb', access_token: 'private-token', messaging_auto_tag_checked_at: '2026-12-01T00:00:00Z',
     messaging_auto_tag_cursor: null, messaging_auto_tag_scan_started_at: '2026-12-04T00:00:00Z' };
@@ -26,16 +26,16 @@ const response = (next?: string) => ({ ok: true, status: 200, json: async () => 
     { id: 'message', created_time: '2026-12-03T00:00:00Z', from: { id: 'customer' }, message: 'private customer text' }
 ], paging: next ? { next: `https://graph.facebook.com/v21.0/thread/messages?after=${next}&access_token=secret` } : undefined }) });
 describe('durable history slices', () => {
-    it('yields beyond ten pages and resumes without refetching the outer conversation batch', async () => {
+    it('yields beyond the per-run read cap and resumes without refetching the outer conversation batch', async () => {
         const f = fixture();let count = 0;
-        f.fetch.mockImplementation(async () => response(++count < 12 ? `cursor-${count}` : undefined));
+        f.fetch.mockImplementation(async () => response(++count < cap + 2 ? `cursor-${count}` : undefined));
         expect(await f.run()).toMatchObject({ yielded: true, more: true });
-        expect(f.state.conversations[0].continuation).toBe('cursor-10');
+        expect(f.state.conversations[0].continuation).toBe(`cursor-${cap}`);
         expect(await f.run()).toMatchObject({ conversations: 1 });
-        expect(f.fetch).toHaveBeenCalledTimes(12);
+        expect(f.fetch).toHaveBeenCalledTimes(cap + 2);
         expect(mocks.batch).toHaveBeenCalledTimes(1);
         expect(mocks.tags).not.toHaveBeenCalled();
-        expect(String(f.fetch.mock.calls[10][0])).toContain('after=cursor-10');
+        expect(String(f.fetch.mock.calls[cap][0])).toContain(`after=cursor-${cap}`);
         expect(JSON.stringify(f.rpc.mock.calls)).not.toContain('private customer text');
         expect(JSON.stringify(f.rpc.mock.calls)).not.toContain('access_token');
     });

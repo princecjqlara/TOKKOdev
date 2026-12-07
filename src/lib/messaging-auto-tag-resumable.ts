@@ -24,6 +24,10 @@ export function historyContinuation(next: string | undefined, conversationId: st
     return cursor;
 }
 
+// Busy Pages took about a day per catch-up pass at 10 reads. The deadline
+// check below still reserves checkpoint time when Meta responds slowly.
+export const MAX_HISTORY_READS_PER_RUN = 25;
+
 /** Each provider page is committed with its events, tags and cursor in one leased transaction. */
 export async function processResumableMessagingScan(db: ReturnType<typeof getSupabaseAdmin>, page: Page, owner: string,
     signal: AbortSignal, deadline: number, conversationLimit = 10) {
@@ -52,7 +56,7 @@ export async function processResumableMessagingScan(db: ReturnType<typeof getSup
     const restarted = new Set<string>();
     while (state.conversations.some(c => !c.done)) {
         // Reserve time for a database checkpoint/release. A normal yield is not a worker failure.
-        if (signal.aborted || Date.now() >= deadline - (reads ? 6000 : 500) || reads >= 10) {
+        if (signal.aborted || Date.now() >= deadline - (reads ? 6000 : 500) || reads >= MAX_HISTORY_READS_PER_RUN) {
             await checkpoint('yield');
             return { pages: 1, pageId: page.id, conversations: state.conversations.filter(c => c.done).length, tagged, more: true, yielded: true };
         }
