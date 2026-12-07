@@ -1,4 +1,4 @@
-﻿import { exportDirectory, type BrowserExportRequest } from './browser-export-storage';
+import { exportDirectory, type BrowserExportRequest } from './browser-export-storage';
 
 const columns = ['pageId', 'pageName', 'fbPageId', 'conversationId', 'conversationUpdatedTime',
     'contactPsid', 'contactName', 'messageId', 'senderId', 'senderName', 'senderType', 'sentBy',
@@ -22,7 +22,7 @@ async function saveExport({ userId, pageId, contactIds }: BrowserExportRequest) 
     try {
         do {
             const batch = contactIds.slice(offset, offset + 5);
-            const response = await fetch('/api/pages/' + encodeURIComponent(pageId) + '/conversations/export', {
+            const response: Response = await fetch('/api/pages/' + encodeURIComponent(pageId) + '/conversations/export', {
                 method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ batched: true, format: 'json', batchSize: 5, cursor, contactIds: batch })
             });

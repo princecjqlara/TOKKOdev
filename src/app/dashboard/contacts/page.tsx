@@ -2062,6 +2062,7 @@ export default function ContactsPage() {
             </div>
 
             <p className="text-xs text-gray-500 mb-3">Contacts are shared with everyone assigned to this Page. One sync updates the whole team. Auto-tag follows this Page&apos;s setting in Settings.</p>
+            {exportingConversations && <p role="status" className="text-sm mb-3">Keep Contacts open until your export appears in My exports.</p>}
             {pagesError && <div role="alert" className="border border-amber-500 bg-amber-50 p-3 text-sm mb-3">
                 <p>{pagesError}</p><button disabled={pagesLoading} className="font-bold underline mt-1" onClick={() => void fetchPages()}>Retry loading Pages</button>
             </div>}
