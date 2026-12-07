@@ -606,20 +606,27 @@ export default function ContactsPage() {
         if (!selectedPageId) return;
         const intervalMs = 60_000;
         let nextRefreshAt = Date.now() + intervalMs;
-        let interval = setInterval(refresh, intervalMs);
+        let timer = setTimeout(refresh, intervalMs);
         let refreshing = false;
         function refresh() {
+            clearTimeout(timer);
             const now = Date.now();
-            if (document.hidden || refreshing || now < nextRefreshAt) return;
+            const remaining = nextRefreshAt - now;
+            if (remaining > 0) {
+                timer = setTimeout(refresh, Math.ceil(remaining));
+                return;
+            }
+            if (document.hidden || refreshing) {
+                timer = setTimeout(refresh, intervalMs);
+                return;
+            }
             nextRefreshAt = now + intervalMs;
-            // A focus refresh after a suspended tab starts a new polling interval.
-            clearInterval(interval);
-            interval = setInterval(refresh, intervalMs);
+            timer = setTimeout(refresh, intervalMs);
             refreshing = true;
             void fetchContacts({ silent: true }).finally(() => { refreshing = false; });
         }
         window.addEventListener('focus', refresh);
-        return () => { clearInterval(interval); window.removeEventListener('focus', refresh); };
+        return () => { clearTimeout(timer); window.removeEventListener('focus', refresh); };
     }, [selectedPageId, fetchContacts]);
 
     const fetchTags = async () => {
