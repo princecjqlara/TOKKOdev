@@ -1,5 +1,6 @@
 'use client';
 
+import { canPollInThisTab } from '@/lib/foreground-refresh';
 import { useSession } from 'next-auth/react';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -341,7 +342,7 @@ export default function CampaignsPage() {
         if (selectedPageId === null || (!hasActiveCampaigns && !sendingCampaignId && !campaignFetchError)) return;
         let refreshing = false;
         const timer = window.setInterval(async () => {
-            if (refreshing || document.hidden) return;
+            if (refreshing || !canPollInThisTab()) return;
             refreshing = true;
             try { await fetchCampaigns(true); }
             finally { refreshing = false; }

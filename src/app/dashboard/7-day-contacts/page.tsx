@@ -1,5 +1,6 @@
 'use client';
 
+import { scheduleContactRefresh } from '@/lib/foreground-refresh';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckSquare, Clock3, RefreshCw, Search, Send, Paperclip, X } from 'lucide-react';
 import Pagination from '@/components/Pagination';
@@ -140,19 +141,15 @@ export default function SevenDayContactsPage() {
     }, [search]);
 
     useEffect(() => {
-        const timer = setInterval(() => {
-            if (document.hidden) return;
+        const stopRefresh = scheduleContactRefresh(() => {
             setNow(Date.now());
-            setRefreshKey((value) => value + 1);
-        }, 60_000);
-        const onFocus = () => {
-            setNow(Date.now());
-            setRefreshKey((value) => value + 1);
-        };
-        window.addEventListener('focus', onFocus);
+            setRefreshKey(value => value + 1);
+        });
+        const updateClock = () => setNow(Date.now());
+        window.addEventListener('focus', updateClock);
         return () => {
-            clearInterval(timer);
-            window.removeEventListener('focus', onFocus);
+            stopRefresh();
+            window.removeEventListener('focus', updateClock);
         };
     }, []);
 

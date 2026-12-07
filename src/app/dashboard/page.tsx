@@ -1,5 +1,6 @@
 'use client';
 
+import { canPollInThisTab } from '@/lib/foreground-refresh';
 import { useSession } from 'next-auth/react';
 import { useEffect, useRef, useState } from 'react';
 import { Users, Tag, MessageSquare, RefreshCw, Clock, ArrowUpRight } from 'lucide-react';
@@ -73,7 +74,7 @@ export default function DashboardPage() {
             } finally { refreshing = false; }
         };
         void refresh();
-        const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 15_000);
+        const timer = window.setInterval(() => { if (canPollInThisTab()) void refresh(); }, 15_000);
         return () => { controller.abort(); window.clearInterval(timer); };
     }, [selectedPageId]);
 

@@ -1,5 +1,6 @@
 'use client';
 
+import { scheduleContactRefresh } from '@/lib/foreground-refresh';
 import { useSession } from 'next-auth/react';
 import { runBrowserExport } from '@/lib/browser-exports';
 import { useRouter } from 'next/navigation';
@@ -604,29 +605,7 @@ export default function ContactsPage() {
 
     useEffect(() => {
         if (!selectedPageId) return;
-        const intervalMs = 60_000;
-        let nextRefreshAt = Date.now() + intervalMs;
-        let timer = setTimeout(refresh, intervalMs);
-        let refreshing = false;
-        function refresh() {
-            clearTimeout(timer);
-            const now = Date.now();
-            const remaining = nextRefreshAt - now;
-            if (remaining > 0) {
-                timer = setTimeout(refresh, Math.ceil(remaining));
-                return;
-            }
-            if (document.hidden || refreshing) {
-                timer = setTimeout(refresh, intervalMs);
-                return;
-            }
-            nextRefreshAt = now + intervalMs;
-            timer = setTimeout(refresh, intervalMs);
-            refreshing = true;
-            void fetchContacts({ silent: true }).finally(() => { refreshing = false; });
-        }
-        window.addEventListener('focus', refresh);
-        return () => { clearTimeout(timer); window.removeEventListener('focus', refresh); };
+        return scheduleContactRefresh(() => fetchContacts({ silent: true }));
     }, [selectedPageId, fetchContacts]);
 
     const fetchTags = async () => {

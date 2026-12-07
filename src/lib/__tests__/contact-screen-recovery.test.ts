@@ -52,6 +52,22 @@ it('limits idle contact reads across timer ticks and repeated focus events', asy
     expect(reads()).toBe(2);
 });
 
+it.each([ContactsPage, SevenDayContactsPage])('refreshes an overdue unfocused window once when it regains focus', async component => {
+    let focused = false;
+    vi.stubGlobal('document', { hidden: false, hasFocus: () => focused });
+    await render(component);
+    const reads = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/contacts?')).length;
+    const initial = reads();
+    expect(initial).toBeGreaterThan(0);
+    const focus = vi.mocked(window.addEventListener).mock.calls
+        .filter(([event]) => event === 'focus').map(([, fn]) => fn as () => void);
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(reads()).toBe(initial);
+    focused = true;
+    await act(async () => { focus.forEach(fn => fn()); focus.forEach(fn => fn()); });
+    expect(reads()).toBe(initial + 1);
+});
+
 it('keeps a foreground contact read active when the window regains focus', async () => {
     const normalFetch = vi.mocked(fetch).getMockImplementation()!;
     let finish!: (response: Response) => void;
