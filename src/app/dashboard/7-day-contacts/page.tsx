@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckSquare, Clock3, RefreshCw, Search, Send, Paperclip, X } from 'lucide-react';
 import Pagination from '@/components/Pagination';
-import { getSupabaseClient } from '@/lib/supabase';
+import { getSupabaseClient } from '@/lib/supabase-browser';
 import { MAX_MESSENGER_MEDIA_BYTES, MAX_MESSENGER_MEDIA_FILES } from '@/lib/messenger-media';
 import {
     createManualReplyFingerprint,
@@ -15,6 +15,7 @@ import type { Contact, Page, PaginatedResponse, Tag } from '@/types';
 import { readJson } from '@/lib/read-json';
 
 type PreparedUpload = { path: string; token: string; type: 'image' | 'video' | 'audio' | 'file'; bucket: string };
+type SelectedContact = Pick<Contact, 'id' | 'name' | 'updated_at' | 'last_inbound_at' | 'tags'>;
 type ContactSort = 'expiring' | 'latest' | 'name_asc' | 'name_desc';
 type SendProgress = { completed: number; total: number } | null;
 type SendResult = {
@@ -33,7 +34,7 @@ function formatRemaining(lastInboundAt: string | null | undefined, now: number):
     return hours >= 24 ? `${Math.floor(hours / 24)}d ${hours % 24}h left` : `${hours}h left`;
 }
 
-function areContactsEquivalent(left: Contact, right: Contact): boolean {
+function areContactsEquivalent(left: SelectedContact, right: SelectedContact): boolean {
     if (
         left.id !== right.id ||
         left.name !== right.name ||
@@ -95,7 +96,7 @@ export default function SevenDayContactsPage() {
     const [sort, setSort] = useState<ContactSort>('expiring');
     const [listPage, setListPage] = useState(1);
     const [total, setTotal] = useState(0);
-    const [selectedContacts, setSelectedContacts] = useState<Record<string, Contact>>({});
+    const [selectedContacts, setSelectedContacts] = useState<Record<string, SelectedContact>>({});
     const [partialDeliveries, setPartialDeliveries] = useState<Record<string, ManualReplyRetryState>>({});
     const [text, setText] = useState('');
     const [files, setFiles] = useState<File[]>([]);
@@ -119,7 +120,7 @@ export default function SevenDayContactsPage() {
     useEffect(() => {
         const controller = new AbortController();
         setPagesLoading(true);
-        readJson<{ pages: Page[] }>('/api/pages', 'Your assigned Pages could not be loaded. Please retry.', controller.signal)
+        readJson<{ pages: Page[] }>('/api/pages?savedContacts=1', 'Your assigned Pages could not be loaded. Please retry.', controller.signal)
             .then((data) => {
                 if (controller.signal.aborted) return;
                 if (!Array.isArray(data.pages)) throw new Error('Invalid Page response');
@@ -176,7 +177,7 @@ export default function SevenDayContactsPage() {
     const selectedContactList = Object.values(selectedContacts);
     const allVisibleSelected = contacts.length > 0 && contacts.every((contact) => selectedContacts[contact.id]);
 
-    const toggleContact = useCallback((contact: Contact) => {
+    const toggleContact = useCallback((contact: SelectedContact) => {
         setAllMatchingSelected(false);
         const next = { ...selectedContacts };
         if (next[contact.id]) {
@@ -223,13 +224,16 @@ export default function SevenDayContactsPage() {
         setError('');
         setNotice('');
         try {
-            const selected: Record<string, Contact> = {};
+            const selected: Record<string, SelectedContact> = {};
             const pageSize = 1000;
             let pageNumber = 1;
+            let cursor: string | null = null;
 
             while (true) {
-                const params = new URLSearchParams({
+                const params: URLSearchParams = new URLSearchParams({
                     page: String(pageNumber),
+                    view: 'bulk-selection',
+                    ...(cursor ? { cursor } : {}),
                     pageSize: String(pageSize),
                     humanAgentWindow: 'true',
                     sort,
@@ -239,12 +243,17 @@ export default function SevenDayContactsPage() {
                     ...(includeTagIds.length ? { tagIds: includeTagIds.join(',') } : {}),
                     ...(excludeTagIds.length ? { excludeTagIds: excludeTagIds.join(',') } : {})
                 });
-                const data = await readJson<PaginatedResponse<Contact>>(`/api/pages/${encodeURIComponent(pageId)}/contacts?${params}`, 'Could not select all matching contacts. Please retry.');
+                const data = await readJson<PaginatedResponse<SelectedContact> & { nextCursor?: string | null }>(`/api/pages/${encodeURIComponent(pageId)}/contacts?${params}`, 'Could not select all matching contacts. Please retry.');
                 if (selectAllRequestRef.current !== requestId) return;
 
-                const items: Contact[] = data.items || [];
+                if (!Array.isArray(data.items)) throw new Error('Could not read the matching contacts. Please retry.');
+                const items = data.items;
                 for (const contact of items) selected[contact.id] = contact;
-                if (items.length < pageSize) break;
+                if ('nextCursor' in data) {
+                    if (!data.nextCursor) break;
+                    if (cursor === data.nextCursor) throw new Error('Contact selection stopped advancing. Please retry.');
+                    cursor = data.nextCursor;
+                } else if (items.length < pageSize) break;
                 pageNumber += 1;
             }
 
@@ -359,7 +368,7 @@ export default function SevenDayContactsPage() {
             }));
 
             const successes = new Set<string>();
-            const failures: Array<{ contact: Contact; message: string }> = [];
+            const failures: Array<{ contact: SelectedContact; message: string }> = [];
             const nextPartialDeliveries = { ...partialDeliveries };
             let nextIndex = 0;
             let completed = 0;

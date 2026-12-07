@@ -116,7 +116,7 @@ export async function GET(request: NextRequest) {
             }
         } else {
             // Get all accessible tags (user's own + pages they have access to + their businesses)
-            const { data: userPages } = await supabase
+            const { data: userPages, error: pagesError } = await supabase
                 .from('user_pages')
                 .select('page_id')
                 .eq('user_id', currentUserId);
@@ -126,6 +126,7 @@ export async function GET(request: NextRequest) {
                 .select('business_id')
                 .eq('user_id', currentUserId);
 
+            if (pagesError) throw pagesError;
             const pageIds = userPages?.map(up => up.page_id) || [];
             const businessIds = businessUsers?.map(bu => bu.business_id) || [];
             const accessiblePageIds = pageId
@@ -151,11 +152,12 @@ export async function GET(request: NextRequest) {
 
             // Get page tags
             if (accessiblePageIds.length > 0) {
-                const { data: pageTags } = await supabase
+                const { data: pageTags, error: pageTagsError } = await supabase
                     .from('tags')
                     .select('*')
                     .eq('owner_type', 'page')
                     .in('owner_id', accessiblePageIds);
+                if (pageTagsError) throw pageTagsError;
                 if (pageTags) allTags.push(...pageTags);
             }
 

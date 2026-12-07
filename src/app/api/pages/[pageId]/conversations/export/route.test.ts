@@ -188,6 +188,8 @@ describe('GET /api/pages/[pageId]/conversations/export', () => {
             Number.MAX_SAFE_INTEGER,
             { throwOnError: true }
         );
+        expect(body).not.toContain('Thanks for messaging us');
+        expect(response.headers.get('Cache-Control')).toBe('private, no-store');
         expect(body).toContain('senderType,sentBy,direction,messageSource,sourceName');
         expect(body).toContain('"message_1","contact_psid_1","Jane Contact","contact","Jane Contact","incoming","contact","Messenger contact"');
         expect(body).toContain('"message_2","fb_page_1","Study Page","page","Study Page","outgoing","facebook_page_untracked"');

@@ -60,11 +60,7 @@ export async function recordOutboundMessageEvents(
                 contact_id: event.contactId || null,
                 message_id: event.messageId,
                 source_type: event.sourceType,
-                source_id: event.sourceId || null,
-                source_name: event.sourceName || null,
                 actor_user_id: event.actorUserId || null,
-                actor_name: event.actorName || null,
-                message_kind: event.messageKind || null,
                 sent_at: event.sentAt || new Date().toISOString()
             })), { onConflict: 'message_id' }));
 

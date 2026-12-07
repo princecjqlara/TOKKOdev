@@ -89,17 +89,16 @@ export async function GET(request: NextRequest) {
 
         const userId = session.user?.id;
         if (!userId) {
-            console.error('🔴 No user ID in session:', session.user);
+            console.error('🔴 No user ID in session');
             return NextResponse.json(
                 { error: 'Unauthorized', message: 'User not found. Please sign in again.' },
                 { status: 401 }
             );
         }
 
-        console.log('🔵 Session found:', { 
-            email: session.user?.email, 
-            userId 
-        });
+        const membershipOnly = request.nextUrl?.searchParams.get('membershipOnly') === '1';
+        const savedContacts = request.nextUrl?.searchParams.get('savedContacts') === '1';
+        const checkTokens = !savedContacts && !membershipOnly && session.user.provider !== 'credentials';
 
         const supabase = getSupabaseAdmin();
 
@@ -113,8 +112,7 @@ export async function GET(request: NextRequest) {
           name,
           business_id,
           created_at,
-          updated_at,
-          access_token
+          updated_at${checkTokens ? ',access_token' : ''}
         )
       `)
             .eq('user_id', userId));
@@ -126,7 +124,7 @@ export async function GET(request: NextRequest) {
         // access. Connect Pages can discover newly available Pages as well.
         // Membership-only polling remains a database read.
         if ((!userPages?.length || request.nextUrl?.searchParams.get('discoverFacebook') === '1')
-            && session.user.provider === 'facebook' && request.nextUrl?.searchParams.get('membershipOnly') !== '1') {
+            && session.user.provider === 'facebook' && !membershipOnly) {
             try {
                 const restored = await restoreFacebookPageMemberships(session, supabase);
                 facebookDiscovery = { restored };
@@ -148,7 +146,7 @@ export async function GET(request: NextRequest) {
         // Membership refreshes must not make a Meta request for every Page.
         // Email members can still use stored contacts/tags when a connection
         // needs its Facebook manager to reconnect.
-        if (request.nextUrl?.searchParams.get('membershipOnly') === '1' || session.user?.provider === 'credentials') {
+        if (!checkTokens) {
             return NextResponse.json({ pages: pageRecords.map(withoutAccessToken), reconnectRequiredPages: [] },
                 { headers: { 'Cache-Control': 'private, no-store' } });
         }

@@ -217,7 +217,7 @@ function mapMessageToExportRow(
         actorUserId: '',
         actorName: '',
         messageKind: '',
-        message: options.message.message || '',
+        message: senderType === 'contact' ? options.message.message || '' : '',
         sentAt: createdTime,
         createdTime
     };
@@ -567,6 +567,7 @@ async function handleExport(
         const batchHeaders: Record<string, string> = batched
             ? {
                 'X-Export-Batched': 'true',
+                'X-Export-Owner': userId,
                 'X-Export-Batch-Complete': String(batchMetadata.batchComplete !== false),
                 'X-Export-Conversation-Count': String(conversationCount),
                 'X-Export-Message-Count': String(rows.length),
@@ -593,7 +594,8 @@ async function handleExport(
                 {
                     headers: {
                         'Content-Type': 'application/json; charset=utf-8',
-                        'Content-Disposition': `attachment; filename="${filenameBase}.json"`,
+                        'Cache-Control': 'private, no-store',
+                'Content-Disposition': `attachment; filename="${filenameBase}.json"`,
                         ...batchHeaders
                     }
                 }
@@ -603,6 +605,7 @@ async function handleExport(
         return new NextResponse(toCsv(rows), {
             headers: {
                 'Content-Type': 'text/csv; charset=utf-8',
+                'Cache-Control': 'private, no-store',
                 'Content-Disposition': `attachment; filename="${filenameBase}.csv"`,
                 ...batchHeaders
             }
