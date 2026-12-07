@@ -202,6 +202,40 @@ async function addOutboundAttribution(pageId: string, rows: ExportedMessage[]) {
         return rows;
     }
 
+    // Loop-campaign receipts carry the same attribution without audit rows.
+    const unresolved = messageIds.filter(id => !events.has(id));
+    if (unresolved.length > 0) {
+        try {
+            const receiptGroups = await mapWithConcurrency(
+                chunkArray(unresolved, SUPABASE_IN_FILTER_BATCH_SIZE),
+                async (ids) => {
+                    const { data, error } = await supabase
+                        .from('campaign_recipients')
+                        .select('message_id, campaign_id, campaigns(name, created_by, users!campaigns_created_by_fkey(name))')
+                        .eq('campaigns.page_id', pageId)
+                        .in('message_id', ids);
+                    if (error) throw error;
+                    return (data || []) as unknown as Array<{ message_id: string; campaign_id: string; campaigns?: { name: string | null; created_by: string | null; users?: { name: string | null }[] } }>;
+                },
+                ATTRIBUTION_LOOKUP_CONCURRENCY
+            );
+            for (const receipt of receiptGroups.flat()) {
+                if (!receipt.message_id) continue;
+                events.set(receipt.message_id, {
+                    message_id: receipt.message_id,
+                    source_type: 'campaign',
+                    source_id: receipt.campaign_id,
+                    source_name: receipt.campaigns?.name || null,
+                    actor_user_id: receipt.campaigns?.created_by || null,
+                    actor_name: receipt.campaigns?.users?.[0]?.name || null,
+                    message_kind: 'campaign receipt'
+                });
+            }
+        } catch {
+            // Campaign receipt attribution is best effort like the audit store.
+        }
+    }
+
     return rows.map((row) => {
         const event = events.get(row.messageId);
         return event ? {

@@ -458,7 +458,7 @@ describe('sendCampaignById', () => {
         expect(sendMessage).not.toHaveBeenCalled();
     });
 
-    it('persists accepted sends before a stalled optional audit write', async () => {
+    it('persists accepted sends through receipts even when the audit store stalls', async () => {
         vi.useFakeTimers();
         const supabase = createSupabaseMock('draft', { recipients: [{ id: 'recipient', contact_id: 'contact', contacts: { psid: 'psid' } }] });
         supabase.outboundUpsert.mockImplementationOnce(() => new Promise(() => {}));
@@ -469,41 +469,42 @@ describe('sendCampaignById', () => {
         expect(result.status).toBe(200);
         expect(result.sent).toBe(1);
         expect(sendMessage).toHaveBeenCalledTimes(1);
-        expect(supabase.finishBatchRpc.mock.invocationCallOrder[0]).toBeLessThan(supabase.outboundUpsert.mock.invocationCallOrder[0]);
+        // Receipts no longer depend on the optional audit write at all.
+        expect(supabase.outboundUpsert).not.toHaveBeenCalled();
+        expect(supabase.finishBatchRpc).toHaveBeenCalled();
         expect(vi.getTimerCount()).toBe(0);
     });
 
-    it.each(['timeout', 'error'])('does not repeatedly stall a healthy bulk send after optional attribution fails: %s', async failure => {
+    it('completes a 1000-recipient bulk send without any audit rows (attribution rides on receipts)', async () => {
         vi.useFakeTimers();
         const supabase = createSupabaseMock('draft', { deliveryBatchSize: 100, recipients:
             Array.from({ length: 1000 }, (_, i) => ({ id: `r${i}`, contact_id: `c${i}`, contacts: { psid: `p${i}` } }))
         });
-        supabase.outboundUpsert.mockImplementation(() => failure === 'timeout'
-            ? new Promise(() => {}) : Promise.resolve({ error: { message: 'Attribution storage unavailable' } }));
+        supabase.outboundUpsert.mockImplementation(() => new Promise(() => {}));
         vi.mocked(sendMessage).mockImplementation(async (_page, _token, psid) => ({ message_id: `accepted-${psid}` }));
         const started = Date.now();
         const pending = sendCampaignById({ campaignId: 'campaign_1', supabase: supabase as never, maxProcessingTimeMs: 45_000 });
         await vi.runAllTimersAsync();
-        console.info(JSON.stringify({ scenario: `bulk-attribution-${failure}`, recipients: 1000,
+        console.info(JSON.stringify({ scenario: 'bulk-receipt-attribution', recipients: 1000,
             simulatedElapsedMs: Date.now() - started, attributionWrites: supabase.outboundUpsert.mock.calls.length }));
         expect((await pending).body).toMatchObject({ success: true, sent: 1000, failed: 0 });
-        expect(supabase.outboundUpsert).toHaveBeenCalledTimes(1);
+        expect(supabase.outboundUpsert).not.toHaveBeenCalled();
         expect(Date.now() - started).toBeLessThanOrEqual(DATABASE_REQUEST_TIMEOUT_MS);
         expect(sendMessage).toHaveBeenCalledTimes(1000);
         expect(vi.getTimerCount()).toBe(0);
     });
 
-    it('tries attribution again on the next slice without replaying completed recipients', async () => {
+    it('carries attribution across slices through receipts without replaying completed recipients', async () => {
         const supabase = createSupabaseMock('draft', { recipients: [1, 2].map(i => ({
             id: `r${i}`, contact_id: `c${i}`, contacts: { psid: `p${i}` }
         })) });
-        supabase.outboundUpsert.mockResolvedValueOnce({ error: { message: 'Attribution temporarily unavailable' } });
         vi.mocked(sendMessage).mockImplementation(async (_page, _token, psid) => ({ message_id: `accepted-${psid}` }));
         const options = { campaignId: 'campaign_1', supabase: supabase as never, maxRecipientsPerRun: 1 };
         expect((await sendCampaignById(options)).body).toMatchObject({ success: true, sent: 1, remaining: 1 });
         expect((await sendCampaignById(options)).body).toMatchObject({ success: true, sent: 2, failed: 0 });
-        expect(supabase.outboundUpsert).toHaveBeenCalledTimes(2);
-        expect(supabase.outboundUpsert.mock.calls[1][0][0]).toMatchObject({ message_id: 'accepted-p2', contact_id: 'c2' });
+        expect(supabase.outboundUpsert).not.toHaveBeenCalled();
+        const receipts = supabase.finishBatchRpc.mock.calls.flatMap(([args]) => args.p_results);
+        expect(receipts.map((receipt: any) => receipt.message_id)).toEqual(['accepted-p1', 'accepted-p2']);
         expect(vi.mocked(sendMessage).mock.calls.map(call => call[2])).toEqual(['p1', 'p2']);
     });
 
@@ -566,7 +567,7 @@ describe('sendCampaignById', () => {
         expect(sendMessage).not.toHaveBeenCalled();
     });
 
-    it('records message attribution once per recipient batch', async () => {
+    it('records message attribution on recipient receipts instead of audit rows', async () => {
         const recipients = Array.from({ length: 3 }, (_, index) => ({
             id: `recipient_${index}`, contact_id: `contact_${index}`,
             contacts: { psid: `psid_${index}`, name: 'Alex' }
@@ -577,10 +578,11 @@ describe('sendCampaignById', () => {
         const result = await sendCampaignById({ campaignId: 'campaign_1', supabase: supabase as never });
 
         expect(result.sent).toBe(3);
-        expect(supabase.outboundUpsert).toHaveBeenCalledTimes(1);
-        expect(supabase.outboundUpsert.mock.calls[0][0]).toHaveLength(3);
-        expect(supabase.outboundUpsert.mock.calls[0][0].map((event: any) => event.contact_id)).toEqual([
-            'contact_0', 'contact_1', 'contact_2'
+        expect(supabase.outboundUpsert).not.toHaveBeenCalled();
+        const receipts = supabase.finishBatchRpc.mock.calls.flatMap(([args]) => args.p_results);
+        expect(receipts).toHaveLength(3);
+        expect(receipts.map((receipt: any) => receipt.message_id)).toEqual([
+            'mid_psid_0', 'mid_psid_1', 'mid_psid_2'
         ]);
     });
 
@@ -766,8 +768,10 @@ describe('sendCampaignById', () => {
         expect(supabase.claimRpc.mock.calls[0][0].p_batch_size).toBe(500);
         expect(supabase.claimRpc.mock.calls.every(([args]) => args.p_batch_size <= 500)).toBe(true);
         expect(waitForPageDeliveryBatch).not.toHaveBeenCalled();
-        expect(supabase.outboundUpsert).toHaveBeenCalledTimes(4);
-        expect(supabase.outboundUpsert.mock.calls.flatMap(([events]) => events)).toHaveLength(1000);
+        expect(supabase.outboundUpsert).not.toHaveBeenCalled();
+        const receipts = supabase.finishBatchRpc.mock.calls.flatMap(([args]) => args.p_results);
+        expect(receipts).toHaveLength(1000);
+        expect(receipts.filter((receipt: any) => receipt.message_id)).toHaveLength(1000);
         expect(new Set(vi.mocked(sendMessage).mock.calls.map(call => call[2])).size).toBe(1000);
     });
 
@@ -784,7 +788,9 @@ describe('sendCampaignById', () => {
         expect(result.body).toMatchObject({ retryable: true, remaining: 100 - accepted, sent: accepted, failed: 0 });
         expect(vi.mocked(sendMessage).mock.calls.length).toBeLessThanOrEqual(50);
         expect(supabase.claimRpc.mock.calls.map(([args]) => args.p_batch_size)).toEqual([125]);
-        expect(supabase.outboundUpsert.mock.calls.flatMap(([events]) => events)).toHaveLength(accepted);
+        const receipts = supabase.finishBatchRpc.mock.calls.flatMap(([args]) => args.p_results);
+        expect(receipts.filter((receipt: any) => receipt.success)).toHaveLength(accepted);
+        expect(receipts.filter((receipt: any) => receipt.success).every((receipt: any) => receipt.message_id)).toBe(true);
         expect(supabase.campaignRecord.background_delivery_enabled).toBe(true);
     });
 
@@ -1248,7 +1254,7 @@ describe('sendCampaignById', () => {
         expect(result.failed).toBe(0);
         expect(sendMessage).toHaveBeenCalledTimes(2);
         expect(supabase.finishBatchRpc).toHaveBeenCalledWith(expect.objectContaining({
-            p_results: [{ contact_id: 'contact_1', success: true, error_message: null }]
+            p_results: [{ contact_id: 'contact_1', success: true, error_message: null, message_id: 'mid_retry' }]
         }));
     });
 

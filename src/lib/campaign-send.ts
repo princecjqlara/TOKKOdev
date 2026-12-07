@@ -21,7 +21,7 @@ import {
 import type { ClaimedCampaignRecipient, CampaignRecipientResult } from './campaign-recipient-queue';
 import { mapConcurrentSettled } from './concurrent-work';
 import type { TemplateMediaType } from './facebook-templates';
-import { recordOutboundMessageEvents, type OutboundMessageEventInput } from './outbound-message-events';
+
 import { acquirePageDelivery, releasePageDelivery, reportPageDeliveryFeedback, requestCampaignDeliveryContinuation,
     waitForPageDeliveryBatch, MAX_PAGE_DELIVERY_CONCURRENCY } from './page-delivery';
 import { AdaptiveDeliveryController } from './adaptive-delivery';
@@ -67,6 +67,7 @@ type DeliveryInterruption = { error: string; retryable: boolean; yielded?: boole
 type RecipientDeliveryResult = {
     success: boolean; contactId: string; error?: string; pauseCampaign: boolean;
     retryable?: boolean; yielded?: boolean; diagnostic?: DeliveryDiagnostic;
+    messageId?: string;
 };
 class CampaignDeliveryInterruptedError extends Error {
     constructor(readonly interruption: DeliveryInterruption) { super(interruption.error); }
@@ -197,21 +198,6 @@ async function sendCampaignByIdImplementation({
         if (budget.retryAt && Date.parse(budget.retryAt) > Date.now()) {
             adaptive.pause(Date.parse(budget.retryAt) - Date.now());
             pageRateLimited = true;
-        }
-    };
-    const pendingOutboundEvents: OutboundMessageEventInput[] = [];
-    let attributionUnavailable = false;
-    const flushOutboundEvents = async (includePartial = false) => {
-        while (pendingOutboundEvents.length >= OUTBOUND_AUDIT_BATCH_SIZE || includePartial && pendingOutboundEvents.length) {
-            const recorded = await recordOutboundMessageEvents(supabase, pendingOutboundEvents.splice(0, OUTBOUND_AUDIT_BATCH_SIZE));
-            if (!recorded) {
-                // Attribution is optional and already best effort. Avoid
-                // paying another database timeout after every healthy batch.
-                // A new delivery invocation probes storage again.
-                attributionUnavailable = true;
-                pendingOutboundEvents.length = 0;
-                return;
-            }
         }
     };
     try {
@@ -588,7 +574,6 @@ async function sendCampaignByIdImplementation({
 
             if (batch.length === 0) break;
 
-            const outboundEvents: OutboundMessageEventInput[] = [];
             let batchPause: DeliveryInterruption | null = null;
             const getBatchPause = (): DeliveryInterruption | null => batchPause;
             let saveError: unknown;
@@ -614,6 +599,7 @@ async function sendCampaignByIdImplementation({
 
                 let deliveryError: string | undefined;
                 let pauseCampaign = false;
+                let recipientMessageId: string | undefined;
                 try {
                     let messagesToSend = campaignMessageParts;
 
@@ -714,17 +700,11 @@ async function sendCampaignByIdImplementation({
                                     }
                                     return true;
                                 });
-                                outboundEvents.push({
-                                    pageId: campaign.page_id,
-                                    contactId: recipient.contact_id,
-                                    messageId: sendResult.message_id,
-                                    sourceType: 'campaign',
-                                    sourceId: campaign.id,
-                                    sourceName: campaign.name,
-                                    actorUserId: campaign.created_by || null,
-                                    messageKind: messagingType,
-                                    sentAt: new Date().toISOString()
-                                });
+                                // Bulk campaign attribution rides on the recipient
+                                // receipt (message_id column), not on a per-send
+                                // audit row: campaigns generate hundreds of
+                                // thousands of rows that no export reads back.
+                                recipientMessageId = sendResult.message_id;
                                 break;
                             } catch (sendError) {
                                 if (sendError instanceof CampaignDeliveryInterruptedError) throw sendError;
@@ -829,13 +809,14 @@ async function sendCampaignByIdImplementation({
 
                 return deliveryError
                     ? { success: false, contactId: recipient.contact_id, error: deliveryError, pauseCampaign, retryable: false }
-                    : { success: true, contactId: recipient.contact_id, pauseCampaign: false, retryable: false };
+                    : { success: true, contactId: recipient.contact_id, pauseCampaign: false, retryable: false, messageId: recipientMessageId };
             };
 
             const batchResults = await mapConcurrentSettled(batch, MAX_SEND_BATCH_SIZE, deliverRecipient, async result => {
                 if (result.status !== 'fulfilled' || result.value.pauseCampaign || saveFailed) return;
                 checkpointResults.push({ contact_id: result.value.contactId, success: result.value.success,
                     error_message: result.value.success ? null : result.value.error || 'Unknown delivery error',
+                    ...(result.value.messageId ? { message_id: result.value.messageId } : {}),
                     ...(!result.value.success ? { diagnostic: result.value.diagnostic || diagnoseDeliveryError(result.value.error) } : {}) });
                 // Slow Pages also need durable progress and a timely Stop
                 // check; waiting for 50 receipts can take several minutes.
@@ -876,6 +857,7 @@ async function sendCampaignByIdImplementation({
                         contact_id: result.value.contactId,
                         success: result.value.success,
                         error_message: result.value.success ? null : result.value.error || 'Unknown delivery error',
+                        ...(result.value.messageId ? { message_id: result.value.messageId } : {}),
                         ...(!result.value.success ? { diagnostic: result.value.diagnostic || diagnoseDeliveryError(result.value.error) } : {})
                     }];
                 }
@@ -930,11 +912,7 @@ async function sendCampaignByIdImplementation({
                 });
             }
 
-            // Persist delivery results before optional attribution. An unavailable
-            // audit table must not leave accepted sends eligible for replay.
-            if (!attributionUnavailable) pendingOutboundEvents.push(...outboundEvents);
             if (saveFailed) throw saveError;
-            if (pendingOutboundEvents.length >= OUTBOUND_AUDIT_BATCH_SIZE) await flushOutboundEvents();
 
             for (const result of batchResults) {
                 if (result.status === 'fulfilled') {
@@ -1139,8 +1117,6 @@ async function sendCampaignByIdImplementation({
             }
         };
     } finally {
-        try { await flushOutboundEvents(true); }
-        catch (auditError) { console.error('Optional campaign attribution could not be flushed:', auditError); }
         if (pageLease) {
             if (adaptive?.limited) pageRateLimited = true;
             try { await persistFeedback(); }

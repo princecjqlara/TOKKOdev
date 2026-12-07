@@ -184,7 +184,8 @@ export async function finishLoopCampaignRecipient({
     claimToken,
     success,
     nextScheduledAt,
-    errorMessage
+    errorMessage,
+    messageId
 }: {
     supabase: SupabaseAdmin;
     campaignId: string;
@@ -193,6 +194,7 @@ export async function finishLoopCampaignRecipient({
     success: boolean;
     nextScheduledAt?: string;
     errorMessage?: string;
+    messageId?: string;
 }) {
     const { data, error } = await databaseRequest(supabase.rpc('finish_loop_campaign_recipient', {
         p_campaign_id: campaignId,
@@ -200,7 +202,8 @@ export async function finishLoopCampaignRecipient({
         p_claim_token: claimToken,
         p_success: success,
         p_next_scheduled_at: nextScheduledAt || null,
-        p_error_message: errorMessage || null
+        p_error_message: errorMessage || null,
+        p_message_id: messageId || null
     }));
 
     if (error) throw error;

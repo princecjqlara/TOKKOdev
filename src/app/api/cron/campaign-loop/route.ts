@@ -5,7 +5,7 @@ import { sendMessage } from '@/lib/facebook';
 import { generatePersonalizedMessage } from '@/lib/ai';
 import { getNextPhilippinesScheduledAtIso } from '@/lib/philippines-time';
 import { claimCampaignRecipients, finishLoopCampaignRecipient } from '@/lib/campaign-recipient-queue';
-import { recordOutboundMessageEvent } from '@/lib/outbound-message-events';
+
 
 export const dynamic = 'force-dynamic';
 
@@ -146,28 +146,20 @@ async function GETImplementation(_request: NextRequest) {
                         messageText,
                         'HUMAN_AGENT'
                     );
-                    await recordOutboundMessageEvent(supabase, {
-                        pageId: campaign.page_id,
-                        contactId: recipient.contact_id,
-                        messageId: sendResult.message_id,
-                        sourceType: 'campaign',
-                        sourceId: campaign.id,
-                        sourceName: campaign.name,
-                        actorUserId: campaign.created_by || null,
-                        messageKind: 'HUMAN_AGENT (AI loop)'
-                    });
 
                     // Calculate next scheduled time at the next PH best-time hour.
                     const bestHour = recipient.contact_best_hour ?? 12;
                     const nextScheduledAt = getNextPhilippinesScheduledAtIso(bestHour);
 
+                    // Attribution rides on the recipient receipt, not an audit row.
                     await finishLoopCampaignRecipient({
                         supabase,
                         campaignId: campaign.id,
                         contactId: recipient.contact_id,
                         claimToken: recipient.claim_token,
                         success: true,
-                        nextScheduledAt
+                        nextScheduledAt,
+                        messageId: sendResult.message_id
                     });
 
                     results.messagesSent++;
