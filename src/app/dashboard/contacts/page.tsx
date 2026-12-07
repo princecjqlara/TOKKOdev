@@ -604,14 +604,20 @@ export default function ContactsPage() {
 
     useEffect(() => {
         if (!selectedPageId) return;
+        const intervalMs = 60_000;
+        let nextRefreshAt = Date.now() + intervalMs;
+        let interval = setInterval(refresh, intervalMs);
         let refreshing = false;
-        const refresh = async () => {
-            if (refreshing || document.hidden) return;
+        function refresh() {
+            const now = Date.now();
+            if (document.hidden || refreshing || now < nextRefreshAt) return;
+            nextRefreshAt = now + intervalMs;
+            // A focus refresh after a suspended tab starts a new polling interval.
+            clearInterval(interval);
+            interval = setInterval(refresh, intervalMs);
             refreshing = true;
-            try { await fetchContacts({ silent: true }); }
-            finally { refreshing = false; }
-        };
-        const interval = setInterval(() => { void refresh(); }, 15000);
+            void fetchContacts({ silent: true }).finally(() => { refreshing = false; });
+        }
         window.addEventListener('focus', refresh);
         return () => { clearInterval(interval); window.removeEventListener('focus', refresh); };
     }, [selectedPageId, fetchContacts]);

@@ -41,6 +41,17 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => screen?.unmount());screen = undefined;vi.useRealTimers();vi.unstubAllGlobals(); });
 
+it('limits idle contact reads across timer ticks and repeated focus events', async () => {
+    await render(ContactsPage);
+    const reads = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/contacts?')).length;
+    const focus = vi.mocked(window.addEventListener).mock.calls.find(([event]) => event === 'focus')![1] as () => void;
+    expect(reads()).toBe(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(59_999); focus(); });
+    expect(reads()).toBe(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); focus(); focus(); });
+    expect(reads()).toBe(2);
+});
+
 it('keeps a foreground contact read active when the window regains focus', async () => {
     const normalFetch = vi.mocked(fetch).getMockImplementation()!;
     let finish!: (response: Response) => void;

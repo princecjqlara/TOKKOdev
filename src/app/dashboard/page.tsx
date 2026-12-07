@@ -50,10 +50,13 @@ export default function DashboardPage() {
         if (!selectedPageId || typeof document === 'undefined') return;
         const controller = new AbortController();
         let refreshing = false;
+        let nextRefreshAt = 0;
         setLatestBulk(null);
         setLatestBulkError(null);
         const refresh = async () => {
-            if (refreshing) return;
+            if (refreshing || Date.now() < nextRefreshAt) return;
+            const started = Date.now();
+            nextRefreshAt = started + 60_000;
             refreshing = true;
             try {
                 const data = await requestWithTimeout(async signal => {
@@ -61,7 +64,12 @@ export default function DashboardPage() {
                     if (!response.ok) throw new Error('Latest bulk results could not be refreshed.');
                     return response.json();
                 }, 12_000, 'Latest bulk results timed out.', controller.signal);
-                if (!controller.signal.aborted) { setLatestBulk(data.items?.[0] || null); setLatestBulkError(null); }
+                if (!controller.signal.aborted) {
+                    const campaign = data.items?.[0] || null;
+                    if (campaign?.status === 'sending' || campaign?.status === 'scheduled') nextRefreshAt = started + 15_000;
+                    setLatestBulk(campaign);
+                    setLatestBulkError(null);
+                }
             } catch {
                 if (!controller.signal.aborted) setLatestBulkError('Latest bulk results could not be refreshed. Retrying automatically.');
             } finally { refreshing = false; }
