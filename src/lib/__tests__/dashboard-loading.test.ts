@@ -19,6 +19,31 @@ beforeEach(() => {
 afterEach(() => { act(() => screen?.unmount()); screen = undefined; vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('dashboard loading recovery', () => {
+    it('refreshes an idle bulk summary once a minute and active progress every 15 seconds', async () => {
+        let reads = 0;
+        vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+            if (url === '/api/pages') return Response.json({ pages: [{ id: 'page', name: 'Assigned Page' }] });
+            if (url.includes('latestBulk=true')) {
+                reads++;
+                return Response.json({ items: reads === 2 ? [{ id: 'campaign', page_id: 'page', status: 'sending',
+                    total_recipients: 5, sent_count: 1, failed_count: 0 }] : [] });
+            }
+            return Response.json({ items: [], total: 0 });
+        }));
+        await act(async () => { screen = create(React.createElement(DashboardPage)); });
+        const tick = vi.mocked(window.setInterval).mock.calls[0][0] as () => void;
+        const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); tick(); });
+        expect(reads).toBe(1);
+        await advance(15_000);
+        expect(reads).toBe(1);
+        await advance(45_000);
+        expect(reads).toBe(2);
+        await advance(15_000);
+        expect(reads).toBe(3);
+        await advance(15_000);
+        expect(reads).toBe(3);
+    });
+
     it.each([
         { component: DashboardPage, stage: 'request' },
         { component: DashboardPage, stage: 'response body' },
