@@ -71,3 +71,25 @@ Facebook Login uses `https://tokkomessenger.vercel.app/api/auth/callback/faceboo
 ## Database and worker release, 5 December 2026
 
 Production migrations `20261205_001` and `20261205_002` reduce full-audience scans and batch saved inquiry writes across up to ten contacts per request. Sliced selections retain their full match count and ordering. Migration `20261204_007` installs leased Messenger history checkpoints. Production sets `MESSAGING_RESUMABLE_SCAN_ENABLED=true`. Check normal scheduled runs after a release. The preceding app works with the additive schema if the worker release is rolled back.
+
+## Event retention and platform limits (December 2026)
+
+Migration `20261208_002` bounds the two unbounded event stores inside the
+existing hourly maintenance job. `outbound_message_events` drains rows older
+than 30 days (attribution only needs recent exports); `tokko_inquiry_events`
+drains rows older than 90 days while keeping every event that still anchors an
+open insight episode. Both run in bounded batches from
+`app_private.run_database_maintenance` and are tunable through
+`database_maintenance_config` columns without a redeploy.
+
+Platform ceilings observed on the free tier:
+- Supabase: 500 MB database, ~60 connections. Health snapshots already mark
+  `critical` past 490 MB, but nothing consumed that status before; the
+  retention drains are what move size back under it. Row deletion frees space
+  inside the existing files; a `VACUUM (FULL)` on the two drained tables is a
+  manual, one-off compaction if the quota still reads high after a week.
+- Vercel Hobby: 10-second default function timeout (300 s per function here
+  via `vercel.json`, which requires Pro for cron paths — flag if a downgrade
+  is ever requested), one region, and Fluid Compute logging per-invocation
+  CPU. The polling reductions and single stats endpoint are what keep
+  invocations low enough for Hobby traffic.
