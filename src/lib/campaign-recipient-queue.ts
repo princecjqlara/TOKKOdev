@@ -1,5 +1,6 @@
 import { getSupabaseAdmin } from './supabase';
 import { databaseRequest } from './database-request';
+import { traceProgress } from './operation-telemetry';
 import type { DeliveryDiagnostic } from './delivery-diagnostics';
 
 type SupabaseAdmin = ReturnType<typeof getSupabaseAdmin>;
@@ -109,6 +110,7 @@ export async function finishCampaignRecipientBatch({
             lastError = error;
         }
         if (attempt < 2) {
+            traceProgress({ retries: 1 });
             await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
         }
     }

@@ -1,5 +1,6 @@
 import { AccessError } from './account-security';
 import { getSupabaseServerUrl } from './supabase-config';
+import { measureWait } from './operation-telemetry';
 
 export const DATABASE_REQUEST_TIMEOUT_MS = 8_000;
 
@@ -22,10 +23,10 @@ export async function databaseRequest<T>(request: PromiseLike<T> & {
                 controller.abort(error);
             }, DATABASE_REQUEST_TIMEOUT_MS);
         });
-        return await Promise.race([
+        return await measureWait('database', () => Promise.race([
             request.abortSignal ? request.abortSignal(controller.signal) : request,
             deadline
-        ]);
+        ]));
     } finally {
         clearTimeout(timer);
     }

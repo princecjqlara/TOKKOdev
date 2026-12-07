@@ -1,3 +1,5 @@
+import { measuredFetch as fetch } from './operation-telemetry';
+import { traceFunction, traceOutcome } from '@/lib/operation-telemetry';
 // NVIDIA AI Message Generation Utility with Conversation Analysis
 import { ConversationMessage } from './facebook';
 
@@ -37,7 +39,7 @@ function formatConversationHistory(
  * @param pageId Page ID to identify which messages are from the business
  * @returns Generated personalized message
  */
-export async function generatePersonalizedMessage(
+async function generatePersonalizedMessageImplementation(
     prompt: string,
     contactName: string,
     conversationHistory: ConversationMessage[] = [],
@@ -91,6 +93,7 @@ Write a short, friendly intro message (1-2 sentences). Output ONLY the message, 
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), AI_REQUEST_TIMEOUT_MS);
+    let status: number | undefined;
     try {
         const response = await fetch(NVIDIA_API_URL, {
             signal: controller.signal,
@@ -111,12 +114,9 @@ Write a short, friendly intro message (1-2 sentences). Output ONLY the message, 
             })
         });
 
+        status = response.status;
         if (!response.ok) {
-            const errorData = await response.json().catch(() => ({}));
-            console.error('❌ NVIDIA API error:', {
-                status: response.status,
-                error: errorData
-            });
+            await response.body?.cancel();
             throw new Error(`NVIDIA API error: ${response.status}`);
         }
 
@@ -137,10 +137,10 @@ Write a short, friendly intro message (1-2 sentences). Output ONLY the message, 
             .replace(/^["']|["']$/g, '') // Remove surrounding quotes
             .trim();
 
-        console.log('✅ AI generated message for', firstName, ':', generatedMessage.substring(0, 50) + '...');
         return generatedMessage;
-    } catch (error) {
-        console.error('❌ Error generating AI message:', error);
+    } catch {
+        traceOutcome('fallback');
+        console.warn('[AI] Message generation used the fallback', { status, timedOut: controller.signal.aborted });
         // Fallback: Create a simple greeting (do NOT include raw prompt text)
         return `Hi ${firstName}! Just wanted to check in with you. Hope you're doing well!`;
     } finally {
@@ -159,3 +159,5 @@ export async function testNvidiaConnection(): Promise<boolean> {
         return false;
     }
 }
+
+export const generatePersonalizedMessage = traceFunction('ai_generation', generatePersonalizedMessageImplementation, () => 1);

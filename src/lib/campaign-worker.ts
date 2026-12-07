@@ -1,3 +1,4 @@
+import { traceFunction, traceProgress } from './operation-telemetry';
 import { sendCampaignById } from './campaign-send';
 import { getSupabaseAdmin } from './supabase';
 import { databaseRequest } from './database-request';
@@ -164,7 +165,7 @@ async function getResumableImmediateCampaigns(
     return (data || []) as ScheduledCampaign[];
 }
 
-export async function processCampaignQueue({ extendedRun = false }: { extendedRun?: boolean } = {}) {
+async function processCampaignQueueImplementation({ extendedRun = false }: { extendedRun?: boolean } = {}) {
     const supabase = getSupabaseAdmin();
     const now = new Date().toISOString();
     const staleSendingCutoff = new Date(Date.now() - STALE_SENDING_AFTER_MS).toISOString();
@@ -233,6 +234,7 @@ export async function processCampaignQueue({ extendedRun = false }: { extendedRu
                 campaign.audience_materialized_at = materialized.audience_materialized_at;
             }
 
+            traceProgress({ queueAgeMs: Date.now() - Date.parse(campaign.scheduled_at || campaign.updated_at || '') });
             const sendResult = await sendCampaignById({
                 campaignId: campaign.id,
                 supabase,
@@ -334,3 +336,5 @@ export async function processCampaignQueue({ extendedRun = false }: { extendedRu
         } : {})
     };
 }
+
+export const processCampaignQueue = traceFunction('scheduled_delivery', processCampaignQueueImplementation);

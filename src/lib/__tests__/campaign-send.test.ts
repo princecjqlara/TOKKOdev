@@ -9,8 +9,7 @@ vi.mock('../facebook', () => ({
     sendMessage: vi.fn(),
     getPageTemplates: vi.fn(),
     takeThreadControl: vi.fn(),
-    getConversationIdForPsid: vi.fn(),
-    getConversationMessages: vi.fn()
+    getPersonalizationHistory: vi.fn()
 }));
 
 vi.mock('../ai', () => ({

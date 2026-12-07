@@ -1,3 +1,4 @@
+import { traceFunction, traceProgress } from '@/lib/operation-telemetry';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { sendMessage } from '@/lib/facebook';
@@ -13,7 +14,7 @@ const MAX_MESSAGES_PER_RUN = 5;
 const MAX_CAMPAIGNS_PER_RUN = 3;
 
 // GET /api/cron/campaign-loop - Called by cron-jobs.org every minute
-export async function GET(_request: NextRequest) {
+async function GETImplementation(_request: NextRequest) {
     const startTime = Date.now();
 
     const supabase = getSupabaseAdmin();
@@ -123,27 +124,10 @@ export async function GET(_request: NextRequest) {
 
                 try {
                     // Fetch conversation history for AI context
-                    const { getConversationIdForPsid, getConversationMessages } = await import('@/lib/facebook');
-                    let conversationHistory: Awaited<ReturnType<typeof getConversationMessages>> = [];
-
-                    try {
-                        const conversationId = await getConversationIdForPsid(
-                            page.fb_page_id,
-                            recipient.contact_psid,
-                            page.access_token
-                        );
-
-                        if (conversationId) {
-                            conversationHistory = await getConversationMessages(
-                                conversationId,
-                                page.access_token,
-                                100 // Get all messages for full context
-                            );
-                            console.log(`📝 Fetched ${conversationHistory.length} messages for context`);
-                        }
-                    } catch (convError) {
-                        console.warn('⚠️ Could not fetch conversation history:', convError);
-                    }
+                    const { getPersonalizationHistory } = await import('@/lib/facebook');
+                    const conversationHistory = await getPersonalizationHistory(
+                        page.fb_page_id, recipient.contact_psid, page.access_token, 100
+                    );
 
                     // Generate AI message using conversation context
                     const contactName = recipient.contact_name || 'there';
@@ -187,6 +171,7 @@ export async function GET(_request: NextRequest) {
                     });
 
                     results.messagesSent++;
+                    traceProgress({ completedUnits: 1 });
                     console.log(`Sent to ${recipient.contact_name || recipient.contact_psid}`);
                 } catch (sendError) {
                     results.messagesFailed++;
@@ -230,3 +215,5 @@ export async function GET(_request: NextRequest) {
         );
     }
 }
+
+export const GET = traceFunction('scheduled_delivery', GETImplementation);

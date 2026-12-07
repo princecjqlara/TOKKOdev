@@ -1,3 +1,4 @@
+import { measuredFetch as fetch } from './operation-telemetry';
 import { FacebookPage, FacebookConversation } from '@/types';
 import { FACEBOOK_REAUTH_MESSAGE } from './facebook-permissions';
 import { isFacebookReauthMessage } from './facebook-errors';
@@ -817,6 +818,24 @@ export async function getConversationForPsid(
         if (options.throwOnError) throw error;
         console.warn('⚠️ Error finding conversation for PSID:', error);
         return null;
+    }
+}
+
+export async function getPersonalizationHistory(pageId: string, psid: string, token: string, maxMessages?: number) {
+    try {
+        const thread = await getConversationForPsid(pageId, psid, token, { throwOnError: true });
+        if (!thread?.id) return [];
+        return await getConversationMessages(thread.id, token, maxMessages, {
+            initialPage: Array.isArray(thread.messages?.data) ? thread.messages : undefined
+        });
+    } catch (error) {
+        // Some Graph configurations allow an ID lookup and direct history reads but reject nested fields.
+        if (error instanceof FacebookGraphApiError && !error.requiresReauth && !error.isTransient &&
+            [10, 100, 200].includes(error.code ?? 0)) {
+            const id = await getConversationIdForPsid(pageId, psid, token);
+            if (id) return getConversationMessages(id, token, maxMessages);
+        }
+        return [];
     }
 }
 

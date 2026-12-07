@@ -1,5 +1,6 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseServerUrl } from './supabase-config';
+import { measuredDatabaseFetch } from './operation-telemetry';
 
 function getSupabaseUrl() {
     const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? process.env.SUPABASE_URL;
@@ -41,6 +42,7 @@ export function getSupabaseAdmin(): GenericSupabaseClient {
     if (!supabaseAdminClient) {
         const url = getSupabaseServerUrl();
         supabaseAdminClient = createClient(url, getSupabaseServiceKey(), {
+            global: { fetch: measuredDatabaseFetch },
             auth: {
                 autoRefreshToken: false,
                 persistSession: false
