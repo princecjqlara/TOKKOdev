@@ -93,3 +93,10 @@ Platform ceilings observed on the free tier:
   is ever requested), one region, and Fluid Compute logging per-invocation
   CPU. The polling reductions and single stats endpoint are what keep
   invocations low enough for Hobby traffic.
+
+Migration 20261208_003 removed the per-send audit row for bulk campaign
+sends. Campaign attribution now rides on the recipient receipt
+(campaign_recipients.message_id); manual, automation and welcome sends
+still write outbound_message_events rows at conversation volume. The
+drained audit store compacts to kilobytes, and the daily write volume drops
+from roughly 40 MB to a few MB.
