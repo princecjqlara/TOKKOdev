@@ -22,7 +22,7 @@ beforeEach(async () => {
     writer.abort.mockResolvedValue(undefined);
     await import('../browser-export-worker');
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); });
 it('assembles all batches in one local file and commits once', async () => {
     vi.mocked(fetch).mockResolvedValueOnce(batch('next')).mockResolvedValueOnce(batch());
     await worker.onmessage({ data: request });
