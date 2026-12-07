@@ -1,15 +1,15 @@
 # Current TOKKO environment
 
-Verified 5 December 2026 PHT. This is the current configuration reference. Older rollout reports describe historical states.
+Deployment target updated 8 December 2026 PHT. This is the current configuration reference. Older rollout reports describe historical states.
 
 | Setting | Current value |
 | --- | --- |
 | Maintained local checkout | `C:/Users/Cj Lara/Downloads/tokkodev` |
 | Git repository | `princecjqlara/TOKKOdev`, branch `main` |
-| Vercel project | `tokkosystem` |
-| Vercel project ID | `prj_72nRoCM1ieCmlDU4LDpf4P8iqsLO` |
-| Vercel team | `marketistasystem-6685` |
-| Live origin | `https://tokkosystem.vercel.app` |
+| Vercel project | `tokkomessenger` |
+| Vercel project ID | `prj_zNkWA7KKRkM4tLduyi5GQt6DfiZR` |
+| Vercel team | `tokko-messenger` |
+| Live origin | `https://tokkomessenger.vercel.app` |
 | Supabase project | `ucirfbweulbvjxmvtiox` |
 
 Non-secret identifiers live in `config/deployment.json`. The ignored `.vercel/project.json` must match them. The similarly named `Downloads/sunobot/tokkodev` checkout contains historical code and analysis; its obsolete database variables were removed after an encrypted backup. Do not source deployment settings from it or from Suno/Veo environments.
@@ -66,7 +66,7 @@ after rollback verification. All three affected schedules completed their
 first subsequent minute tick. The shared hosting recovery rules and the
 pending Vercel region change are documented in [performance architecture](performance.md).
 
-The live domain moved to the Vercel project above on 4 December. The app-wide Facebook Page and permissions callbacks belong at `https://tokkosystem.vercel.app/api/facebook/webhook`. Facebook Login uses `https://tokkosystem.vercel.app/api/auth/callback/facebook`. Use the configured verification token when updating subscriptions. The domain switch installer changes the installed worker commands and dispatch allowlist in place and preserves schedule, eligibility and backoff state. Its private rollback snapshot lives under .vercel/backups.
+Facebook Login uses `https://tokkomessenger.vercel.app/api/auth/callback/facebook`. Messenger webhook subscriptions use `https://tokkomessenger.vercel.app/api/facebook/webhook`. The 4 December origin-switch installer is historical.
 
 ## Database and worker release, 5 December 2026
 
