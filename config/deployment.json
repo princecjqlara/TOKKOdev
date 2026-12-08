@@ -1,8 +1,8 @@
 {
-  "projectName": "tokkosystem",
-  "projectId": "prj_72nRoCM1ieCmlDU4LDpf4P8iqsLO",
-  "teamId": "team_56n2OdmCShDhJBkm7QNWay0a",
-  "teamSlug": "marketistasystem-6685",
-  "productionOrigin": "https://tokkosystem.vercel.app",
+  "projectName": "tokkomessenger",
+  "projectId": "prj_zNkWA7KKRkM4tLduyi5GQt6DfiZR",
+  "teamId": "team_NZiHQQvK5ZntEfzUM2IR1mqD",
+  "teamSlug": "tokko-messenger",
+  "productionOrigin": "https://tokkomessenger.vercel.app",
   "databaseProject": "ucirfbweulbvjxmvtiox"
 }
