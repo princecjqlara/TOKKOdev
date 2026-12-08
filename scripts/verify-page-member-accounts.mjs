@@ -76,6 +76,12 @@ try {
     assert.equal((await db.query(`SELECT * FROM ${schema}.tokko_recover_legacy_facebook_login('fb-noemail','fb_fb-noemail@facebook.local','Original',NULL,'{}')`)).rows[0].user_id,noEmailOriginal); checks++;
     await db.query(migration('database/migration_page_member_isolation.sql'));
     assert.equal(await scalar(`SELECT ${schema}.tokko_accounts_ready() value`), true); checks++;
+    await db.query(`CREATE FUNCTION ${schema}.cleanup_outbound_message_events(interval,integer) RETURNS integer LANGUAGE sql SECURITY DEFINER AS $$ SELECT 0 $$;
+        CREATE FUNCTION ${schema}.cleanup_tokko_inquiry_events(interval,integer) RETURNS integer LANGUAGE sql SECURITY DEFINER AS $$ SELECT 0 $$;
+        GRANT EXECUTE ON FUNCTION ${schema}.cleanup_outbound_message_events(interval,integer),${schema}.cleanup_tokko_inquiry_events(interval,integer) TO anon,authenticated`);
+    assert.equal(await scalar(`SELECT ${schema}.tokko_accounts_ready() value`), false); checks++;
+    await db.query(migration('database/migration_revoke_public_cleanup_exec.sql'));
+    assert.equal(await scalar(`SELECT ${schema}.tokko_accounts_ready() value`), true); checks++;
     await denied(`SELECT ${schema}.tokko_provision_member($1,$2,'denied@example.test','Member',$3,'request','hash','encrypted')`, [member,[pageA],randomUUID()]);
     await denied(`SELECT ${schema}.tokko_provision_member($1,$2,'mixed@example.test','Member',$3,'request','hash','encrypted')`, [manager,[pageA,foreign],randomUUID()]);
     assert.equal(await scalar("SELECT count(*)::int value FROM users WHERE email='mixed@example.test'"), 0); checks++;
