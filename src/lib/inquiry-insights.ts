@@ -36,16 +36,24 @@ export function inquiryEventFromWebhook(pageFacebookId: string, event: any): { e
 
 async function captureWebhookInquiryImplementation(db: any, pageId: string, pageFacebookId: string, event: any,
     contactId?: string, newContact = false): Promise<void> {
-    const parsed = inquiryEventFromWebhook(pageFacebookId, event);
-    if (!parsed) return;
+    const events = (Array.isArray(event) ? event : [event]).flatMap(item => {
+        const parsed = inquiryEventFromWebhook(pageFacebookId, item);
+        return parsed ? [parsed] : [];
+    });
+    if (!events.length) return;
+    const psid = events[0].psid;
+    if (events.some(item => item.psid !== psid)) throw new Error('Mixed webhook recipients');
+    const payload = events.map(item => item.event);
     if (!contactId) {
-        const contact = await databaseRequest<any>(db.from('contacts').select('id').eq('page_id', pageId).eq('psid', parsed.psid).maybeSingle());
-        if (contact.error) throw contact.error;
-        contactId = contact.data?.id;
+        const result = await databaseRequest<any>(db.rpc('record_webhook_echo_inquiries', {
+            p_page: pageId, p_psid: psid, p_events: payload
+        }));
+        if (result.error) throw result.error;
+        traceProgress({ completedUnits: events.length });
+        return;
     }
-    if (!contactId) return; // An outbound echo never creates a contact.
     const result = await databaseRequest<any>(db.rpc('record_tokko_inquiry_events', {
-        p_page: pageId, p_contact: contactId, p_events: [parsed.event], p_new_contact: newContact
+        p_page: pageId, p_contact: contactId, p_events: payload, p_new_contact: newContact
     }));
     if (result.error) throw result.error;
     traceProgress({ completedUnits: 1 });

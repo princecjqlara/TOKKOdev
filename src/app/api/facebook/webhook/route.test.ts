@@ -477,6 +477,22 @@ describe('POST /api/facebook/webhook', () => {
         }] }] });
     }
 
+    it('bounds echo batches, separates recipients and retries a failed group with the original IDs', async () => {
+        mocks.getSupabaseAdmin.mockReturnValue(createSupabaseMock());
+        const messaging = Array.from({ length: 102 }, (_, index) => ({
+            sender: { id: 'fb_page_1' }, recipient: { id: index === 101 ? 'other' : 'person' },
+            timestamp: 1770000000000, message: { mid: String(index) }
+        }));
+        const request = () => createWebhookRequest({ object: 'page', entry: [{ id: 'fb_page_1', messaging }] });
+        mocks.captureWebhookInquiry.mockRejectedValueOnce({ code: 'DATABASE_TIMEOUT' });
+        expect((await POST(request())).status).toBe(500);
+        expect((await POST(request())).status).toBe(200);
+        const batches = mocks.captureWebhookInquiry.mock.calls.map(call => call[3]);
+        expect(batches.map(batch => batch.length)).toEqual([100,1,1,100,1,1]);
+        expect(batches.slice(3)).toEqual(batches.slice(0,3));
+        expect(batches.slice(0,3).flat()).toEqual(messaging);
+    });
+
     it.each([
         ['Lead stage set to Qualified', 'qualified_tag'],
         ['Lead stage set to Converted', 'converted_tag'],
@@ -599,7 +615,10 @@ describe('POST /api/facebook/webhook', () => {
         expect(supabase.contactsUpsert).not.toHaveBeenCalled();
         expect((await POST(createWebhookRequest())).status).toBe(503);
         expect(supabase.pageSingle).toHaveBeenCalledOnce();
-        await vi.advanceTimersByTimeAsync(15_000);
+        await vi.advanceTimersByTimeAsync(59_999);
+        expect((await POST(createWebhookRequest())).status).toBe(503);
+        expect(supabase.pageSingle).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(1);
         expect((await POST(pageEcho('ordinary reply'))).status).toBe(200);
         expect(supabase.pageSingle).toHaveBeenCalledTimes(2);
     });

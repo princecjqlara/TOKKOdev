@@ -33,12 +33,16 @@ describe('forward inquiry source capture', () => {
         const failure = { code: '503' };
         await expect(captureWebhookInquiry({ rpc: vi.fn().mockResolvedValue({ error: failure }) }, 'page-row', 'page', inbound(), 'contact-row')).rejects.toEqual(failure);
     });
-    it('does not create contacts for outbound echoes', async () => {
-        const maybeSingle = vi.fn().mockResolvedValue({ data: null, error: null });
-        const query: any = { select: vi.fn(() => query), eq: vi.fn(() => query), maybeSingle };
-        const db = { from: vi.fn(() => query), rpc: vi.fn() };
-        await captureWebhookInquiry(db, 'page-row', 'page', inbound({ sender: { id: 'page' }, recipient: { id: 'untracked' } }));
-        expect(db.rpc).not.toHaveBeenCalled();expect(db.from).toHaveBeenCalledWith('contacts');
+    it('sends only ordered source evidence in one contact-scoped echo RPC', async () => {
+        const db = { rpc: vi.fn().mockResolvedValue({ error: null }) };
+        const echoes = ['first','second'].map(mid => inbound({ sender: { id: 'page' }, recipient: { id: 'person' }, message: { mid, text: 'private' } }));
+        await captureWebhookInquiry(db, 'page-row', 'page', echoes);
+        expect(db.rpc).toHaveBeenCalledOnce();
+        expect(db.rpc).toHaveBeenCalledWith('record_webhook_echo_inquiries', {
+            p_page: 'page-row', p_psid: 'person',
+            p_events: ['first','second'].map(mid => expect.objectContaining({ message_id: mid, kind: 'outbound' }))
+        });
+        expect(JSON.stringify(db.rpc.mock.calls)).not.toContain('private');
     });
     it('reuses history IDs/times in event order without reading Meta or storing message content', async () => {
         const query: any = { select: vi.fn(() => query), eq: vi.fn(() => query), maybeSingle: vi.fn().mockResolvedValue({ data: { id: 'contact-row' }, error: null }) };

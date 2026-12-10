@@ -472,6 +472,7 @@ async function processOneConversationExportBatchImplementation(
     try {
         if (isExportExpired(job.expires_at)) throw new Error('This export has expired.');
         await ensureExportBucket();
+        if (isExportExpired(job.expires_at)) throw new Error('This export has expired.');
         const page = await loadPageOnce(job.page_id, context);
         const contactIds = normalizeContactIds(job.contact_ids);
         let rows: ExportedMessage[];
@@ -522,6 +523,7 @@ async function processOneConversationExportBatchImplementation(
             const encoded = await encodeExportChunk(body);
             if (isExportExpired(job.expires_at)) throw new Error('This export has expired.');
             const storagePath = `${job.storage_prefix}/chunk-${String(job.chunk_count + index).padStart(6, '0')}.csv`;
+            if (isExportExpired(job.expires_at)) throw new Error('This export has expired.');
             const { error: uploadError } = await supabase.storage
                 .from(CONVERSATION_EXPORT_BUCKET)
                 .upload(storagePath, encoded.body, {

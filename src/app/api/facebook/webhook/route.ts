@@ -28,6 +28,7 @@ const pageReadRetryAt = new WeakMap<ReturnType<typeof getSupabaseAdmin>, number>
 // A Page may be connected between redeliveries. Cache only confirmed misses
 // briefly, and never retain Page credentials or database errors here.
 const missingPageReads = new WeakMap<ReturnType<typeof getSupabaseAdmin>, Map<string, number>>();
+const missingPageRetrySeconds = 60;
 function deferPageReads(db: ReturnType<typeof getSupabaseAdmin>) {
     const retryAt = Date.now() + 5000;
     pageReadRetryAt.set(db, retryAt);
@@ -164,14 +165,6 @@ export async function POST(request: NextRequest) {
         let processedContacts = 0;
         let skippedEvents = 0;
 
-        const entryCount = Array.isArray(data.entry) ? data.entry.length : 0;
-        logInfo('Webhook payload parsed', {
-            object: data.object,
-            entryCount,
-            bodyLength: body.length,
-            signatureProvided: Boolean(signature)
-        });
-
         // Process messaging events
         if (data.object === 'page') {
             for (const entry of data.entry) {
@@ -243,9 +236,9 @@ export async function POST(request: NextRequest) {
                 }
 
                 if (!page) {
-                    const misses = missingReads ?? new Map<string, number>();
+                    const misses = missingPageReads.get(supabase) ?? new Map<string, number>();
                     if (misses.size >= 256) misses.delete(misses.keys().next().value!);
-                    misses.set(pageId, Date.now() + 15_000);
+                    misses.set(pageId, Date.now() + missingPageRetrySeconds * 1000);
                     missingPageReads.set(supabase, misses);
                     logWarn('No internal page record found for webhook entry', { pageId });
                     missingPage = true;
@@ -259,7 +252,8 @@ export async function POST(request: NextRequest) {
 
                 // Process inbound events from both messaging and standby arrays
                 if (inboundEvents.length > 0) {
-                    for (const event of inboundEvents) {
+                    let echoBatchEnd = 0;
+                    for (const [index, event] of inboundEvents.entries()) {
                         processedEvents += 1;
                         try {
                             const eventType = event.message
@@ -293,10 +287,19 @@ export async function POST(request: NextRequest) {
 
                             // Page echoes can carry the manual workflow stop code.
                             if (!isFromContact) {
-                                try { await captureWebhookInquiry(supabase, page.id, pageId, event); }
-                                catch (error) {
-                                    hadCriticalFailure = true;
-                                    logError('Inquiry insight collection failed; webhook will retry', databaseErrorDetails(error));
+                                if (index >= echoBatchEnd) {
+                                    echoBatchEnd = index + 1;
+                                    while (echoBatchEnd < inboundEvents.length && echoBatchEnd - index < 100
+                                        && inboundEvents[echoBatchEnd]?.sender?.id === pageId
+                                        && inboundEvents[echoBatchEnd]?.recipient?.id === recipientId) {
+                                        echoBatchEnd++;
+                                    }
+                                    try {
+                                        await captureWebhookInquiry(supabase, page.id, pageId, inboundEvents.slice(index, echoBatchEnd));
+                                    } catch (error) {
+                                        hadCriticalFailure = true;
+                                        logError('Inquiry insight collection failed; webhook will retry', databaseErrorDetails(error));
+                                    }
                                 }
                                 skippedEvents += 1;
                                 const outboundMessageText = typeof event.message?.text === 'string'
@@ -761,7 +764,8 @@ export async function POST(request: NextRequest) {
             processedEvents,
             processedContacts,
             skippedEvents,
-            hadCriticalFailure
+            hadCriticalFailure,
+            missingPage
         });
 
         if (hadCriticalFailure) {
@@ -781,7 +785,7 @@ export async function POST(request: NextRequest) {
         }
         if (missingPage) {
             return NextResponse.json({ error: 'WEBHOOK_PAGE_NOT_CONNECTED' },
-                { status: 503, headers: { 'Retry-After': '60' } });
+                { status: 503, headers: { 'Retry-After': String(missingPageRetrySeconds) } });
         }
         return NextResponse.json({ success: true });
     } catch (error) {

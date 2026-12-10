@@ -627,21 +627,6 @@ export async function stopWorkflowAutomationsFromPageMessage(params: {
         return { checked: 0, stopped: 0, skipped: 0 };
     }
 
-    const { data: contact, error: contactError } = await supabase
-        .from('contacts')
-        .select('id')
-        .eq('page_id', pageId)
-        .eq('psid', contactPsid)
-        .maybeSingle();
-
-    if (contactError) {
-        throw contactError;
-    }
-
-    if (!contact?.id) {
-        return { checked: 0, stopped: 0, skipped: 1 };
-    }
-
     const { data: automations, error } = await supabase
         .from('workflow_automations')
         .select('id, page_stop_code')
@@ -660,6 +645,19 @@ export async function stopWorkflowAutomationsFromPageMessage(params: {
     const matchedAutomations = (automations || []).filter((automation: { id: string; page_stop_code: string | null }) =>
         workflowTextMatchesCode(messageText, automation.page_stop_code)
     );
+    if (!matchedAutomations.length) {
+        const checked = automations?.length || 0;
+        return { checked, stopped: 0, skipped: checked };
+    }
+
+    const { data: contact, error: contactError } = await supabase
+        .from('contacts')
+        .select('id')
+        .eq('page_id', pageId)
+        .eq('psid', contactPsid)
+        .maybeSingle();
+    if (contactError) throw contactError;
+    if (!contact?.id) return { checked: 0, stopped: 0, skipped: 1 };
 
     for (const automation of matchedAutomations) {
         const saved = await upsertAutomationState(supabase, automation.id, contact.id, {
