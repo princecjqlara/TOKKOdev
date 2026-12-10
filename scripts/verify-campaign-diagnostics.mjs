@@ -43,6 +43,11 @@ try {
     await db.query('UPDATE campaigns SET failed_count=0 WHERE id=$1', [campaign]);
     check((await state()).failure_counts, {});
     await db.query('DELETE FROM campaign_delivery_failures WHERE campaign_id=$1', [campaign]);
+    await db.exec(`ALTER TABLE campaign_recipients ADD COLUMN message_id text;
+        ALTER TABLE campaigns ADD COLUMN status text, ADD COLUMN background_delivery_enabled boolean,
+            ADD COLUMN total_recipients integer, ADD COLUMN audience_materialized_at timestamptz;
+        CREATE TABLE outbound_message_events(source_id uuid, source_type text, contact_id uuid);`);
+    await db.exec(await readFile('database/migration_restore_campaign_receipt_totals.sql', 'utf8'));
     for (const id of contacts) await db.query("INSERT INTO campaign_recipients VALUES($1,$2,'processing',$3,now(),NULL,NULL)", [campaign, id, token]);
     const recipientDiagnostic = { kind: 'recipient_unavailable', category: 'recipient_unavailable', source: 'meta', code: 551, subcode: 1545041 };
     check(await finish([
@@ -76,6 +81,9 @@ try {
     check(await finish([{ contact_id: contacts[4], success: false, error_message: 'Meta permission failure',
         diagnostic: { kind: 'page_configuration', category: 'permission_missing', source: 'meta', code: 200 } }]), 1);
     check(await scalar('SELECT status value FROM campaign_recipients WHERE contact_id=$1', [contacts[4]]), 'failed');
+    check(await finish([{ contact_id: contacts[5], success: true, message_id: 'mid.test' }]), 1);
+    check(await scalar('SELECT message_id value FROM campaign_recipients WHERE contact_id=$1', [contacts[5]]), 'mid.test');
+    check((await state()).sent_count, 2);
     check(await scalar("SELECT diagnostic->>'code' value FROM campaign_delivery_failures WHERE contact_id=$1", [contacts[4]]), '200');
     await db.query('UPDATE campaigns SET sent_count=0,failed_count=0 WHERE id=$1', [campaign]);
     check((await state()).failure_counts, {});

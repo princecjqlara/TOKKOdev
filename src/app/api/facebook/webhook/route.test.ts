@@ -78,6 +78,8 @@ function createSupabaseMock(options?: {
     };
     existingContact?: {
         id: string;
+        best_contact_hour?: number | null;
+        best_contact_confidence?: string;
         name?: string | null;
         profile_pic?: string | null;
         last_inbound_at?: string | null;
@@ -178,8 +180,10 @@ function createSupabaseMock(options?: {
 
     return {
         from,
+        rpc: vi.fn().mockResolvedValue({ error: null }),
         pageSingle,
         contactsUpsert,
+        contactsUpdate,
         tagAssignments
     };
 }
@@ -281,6 +285,7 @@ function createSupabaseMockWithFirstInteractionColumnFailure() {
 
     return {
         from,
+        rpc: vi.fn().mockResolvedValue({ error: null }),
         contactsUpsert
     };
 }
@@ -386,12 +391,23 @@ function createSupabaseMockWithGenericUpsertFailure() {
 
     return {
         from,
+        rpc: vi.fn().mockResolvedValue({ error: null }),
         contactsUpsert,
         contactsInsert
     };
 }
 
 describe('POST /api/facebook/webhook', () => {
+    it('records an inbound interaction and recalculates the contact hour in one request', async () => {
+        const supabase = createSupabaseMock({ existingContact: { id: 'contact_row_1', name: 'Jane Contact' } });
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        expect((await POST(createWebhookRequest())).status).toBe(200);
+        expect(supabase.rpc).toHaveBeenCalledWith('record_inbound_contact_hour', {
+            p_page: 'page_row_1', p_contact: 'contact_row_1', p_at: new Date(1700000000000).toISOString()
+        });
+        expect(supabase.from).not.toHaveBeenCalledWith('contact_interactions');
+    });
+
     it('captures an existing contact as a returning inquiry after resolving its Page', async () => {
         const supabase = createSupabaseMock({ existingContact: { id: 'contact_row_1', name: 'Jane Contact' } });
         mocks.getSupabaseAdmin.mockReturnValue(supabase);
@@ -520,7 +536,10 @@ describe('POST /api/facebook/webhook', () => {
         mocks.getSupabaseAdmin.mockReturnValue(supabase);
         const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
         const response = await POST(createWebhookRequest());
-        expect(response.status).toBe(500);
+        expect(response.status).toBe(503);
+        expect(response.headers.get('Retry-After')).toBe('5');
+        expect((await POST(createWebhookRequest())).status).toBe(503);
+        expect(supabase.pageSingle).toHaveBeenCalledOnce();
         expect(logged).toHaveBeenCalledWith(expect.stringContaining('Failed to fetch page by fb_page_id'), expect.objectContaining({
             pageId: 'fb_page_1', status: 521, error: 'Database service is unavailable (HTTP 521).'
         }));
@@ -538,7 +557,8 @@ describe('POST /api/facebook/webhook', () => {
         await vi.advanceTimersByTimeAsync(0);
         await vi.advanceTimersByTimeAsync(DATABASE_REQUEST_TIMEOUT_MS);
         const response = await pending;
-        expect(response.status).toBe(500);
+        expect(response.status).toBe(503);
+        expect(response.headers.get('Retry-After')).toBe('5');
         expect(logged).toHaveBeenCalledWith(expect.stringContaining('Failed to fetch page by fb_page_id'), expect.objectContaining({
             code: 'DATABASE_TIMEOUT', error: 'Database request timed out.'
         }));
@@ -559,7 +579,7 @@ describe('POST /api/facebook/webhook', () => {
         supabase.pageSingle.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
         const attempts = [POST(createWebhookRequest()), POST(createWebhookRequest())];
         await vi.waitFor(() => expect(supabase.pageSingle).toHaveBeenCalledOnce());
-        finish({ data: null, error: { code: 'PGRST000' }, status: 503 });
+        finish({ data: null, error: { code: 'PGRST116' }, status: 406 });
         expect((await Promise.all(attempts)).map(result => result.status)).toEqual([500, 500]);
         expect(supabase.pageSingle).toHaveBeenCalledOnce();
         const retry = await POST(pageEcho('ordinary reply'));
@@ -568,6 +588,7 @@ describe('POST /api/facebook/webhook', () => {
     });
 
     it('does not acknowledge a delivery whose Page record is absent', async () => {
+        vi.useFakeTimers();
         const supabase = createSupabaseMock();
         supabase.pageSingle.mockResolvedValueOnce({ data: null, error: null });
         mocks.getSupabaseAdmin.mockReturnValue(supabase);
@@ -576,15 +597,20 @@ describe('POST /api/facebook/webhook', () => {
         expect(response.headers.get('Retry-After')).toBe('60');
         expect(await response.json()).toMatchObject({ error: 'WEBHOOK_PAGE_NOT_CONNECTED' });
         expect(supabase.contactsUpsert).not.toHaveBeenCalled();
+        expect((await POST(createWebhookRequest())).status).toBe(503);
+        expect(supabase.pageSingle).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect((await POST(pageEcho('ordinary reply'))).status).toBe(200);
+        expect(supabase.pageSingle).toHaveBeenCalledTimes(2);
     });
 
-    it('uses one failed lookup per distinct Page in a multi-entry delivery', async () => {
+    it('defers remaining Pages in a multi-entry delivery after a gateway outage', async () => {
         const supabase = createSupabaseMock();
         supabase.pageSingle.mockResolvedValue({ data: null, error: { code: 'PGRST000' }, status: 503 });
         mocks.getSupabaseAdmin.mockReturnValue(supabase);
         const entry = ['one', 'one', 'two', 'two'].map(id => ({ id, messaging: [{ sender: { id: 'sender' } }] }));
-        expect((await POST(createWebhookRequest({ object: 'page', entry }))).status).toBe(500);
-        expect(supabase.pageSingle).toHaveBeenCalledTimes(2);
+        expect((await POST(createWebhookRequest({ object: 'page', entry }))).status).toBe(503);
+        expect(supabase.pageSingle).toHaveBeenCalledOnce();
     });
 
     it('creates new contacts and enriches profile from Facebook on first inbound message', async () => {

@@ -3,6 +3,7 @@ import { getSessionFromRequest } from '@/lib/get-session';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { processConversationExportQueue } from '@/lib/conversation-export-jobs';
 import { userHasPageAccess } from '@/lib/page-access';
+import { isExportExpired } from '@/lib/export-retention';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
@@ -19,13 +20,16 @@ export async function POST(
     const supabase = getSupabaseAdmin();
     const { data: accessibleJob, error: lookupError } = await supabase
         .from('conversation_export_jobs')
-        .select('id, page_id, status')
+        .select('id, page_id, status, expires_at')
         .eq('id', exportId)
         .maybeSingle();
 
     if (lookupError) return NextResponse.json({ message: lookupError.message }, { status: 500 });
     if (!accessibleJob || !await userHasPageAccess(userId, accessibleJob.page_id)) {
         return NextResponse.json({ message: 'Export not found.' }, { status: 404 });
+    }
+    if (isExportExpired(accessibleJob.expires_at)) {
+        return NextResponse.json({ message: 'This export has expired. Create a new export.' }, { status: 410 });
     }
     if (accessibleJob.status !== 'queued' && accessibleJob.status !== 'running') {
         return NextResponse.json({ message: 'This export is not active.' }, { status: 409 });

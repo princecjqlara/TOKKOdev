@@ -39,12 +39,13 @@ function createSupabaseMock() {
     lookup.select = vi.fn(() => lookup);
     lookup.eq = vi.fn(() => lookup);
     lookup.maybeSingle = vi.fn().mockResolvedValue({
-        data: { id: 'job_1', page_id: 'page_1', status: 'failed' }, error: null
+        data: { id: 'job_1', page_id: 'page_1', status: 'failed', expires_at: new Date(Date.now() + 3_600_000).toISOString() }, error: null
     });
 
     const update: Record<string, any> = {};
     update.update = vi.fn(() => update);
     update.eq = vi.fn(() => update);
+    update.gt = vi.fn(() => update);
     update.select = vi.fn(() => update);
     update.maybeSingle = vi.fn().mockResolvedValue({ data: { id: 'job_1' }, error: null });
 

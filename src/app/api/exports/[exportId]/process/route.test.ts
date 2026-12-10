@@ -26,7 +26,7 @@ vi.mock('@/lib/page-access', () => ({
 
 import { POST } from './route';
 
-function createSupabaseMock(job: { id: string; page_id: string; status: string } | null) {
+function createSupabaseMock(job: { id: string; page_id: string; status: string; expires_at: string } | null) {
     const builder: Record<string, any> = {};
     builder.select = vi.fn(() => builder);
     builder.eq = vi.fn(() => builder);
@@ -40,7 +40,7 @@ describe('POST /api/exports/[exportId]/process', () => {
         mocks.getSessionFromRequest.mockResolvedValue({ user: { id: 'user_1' } });
         mocks.userHasPageAccess.mockResolvedValue(true);
         mocks.getSupabaseAdmin.mockReturnValue(createSupabaseMock({
-            id: 'job_1', page_id: 'page_1', status: 'queued'
+            id: 'job_1', page_id: 'page_1', status: 'queued', expires_at: new Date(Date.now() + 3_600_000).toISOString()
         }));
         mocks.processConversationExportQueue.mockResolvedValue([{
             jobId: 'job_1', complete: false, processedItems: 25, conversations: 25, messages: 100

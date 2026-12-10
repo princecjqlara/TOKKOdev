@@ -81,6 +81,11 @@ async function GETImplementation(
         const sendableOnly = searchParams.get('sendable') === 'true'; // Only return contacts with valid PSIDs
         const humanAgentWindowOnly = searchParams.get('humanAgentWindow') === 'true';
         const humanAgentSort = getHumanAgentSort(searchParams.get('sort'));
+        const idsOnly = searchParams.get('view') === 'ids';
+        const afterId = searchParams.get('afterId');
+        if (afterId !== null && (!idsOnly || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(afterId))) {
+            return NextResponse.json({ message: 'Invalid contact ID cursor.' }, { status: 400 });
+        }
         const selection = searchParams.get('view') === 'bulk-selection' && humanAgentWindowOnly;
         const chronological = selection && (humanAgentSort === 'expiring' || humanAgentSort === 'latest');
         const token = searchParams.get('cursor');
@@ -88,8 +93,8 @@ async function GETImplementation(
         if (token !== null && !cursor) {
             return NextResponse.json({ message: 'Invalid contact selection cursor.' }, { status: 400 });
         }
-        const includeCount = !selection && searchParams.get('includeCount') !== 'false';
-        const includeTags = !selection && searchParams.get('includeTags') !== 'false';
+        const includeCount = !idsOnly && !selection && searchParams.get('includeCount') !== 'false';
+        const includeTags = !idsOnly && !selection && searchParams.get('includeTags') !== 'false';
         const dateFrom = searchParams.get('dateFrom') || '';
         const dateTo = searchParams.get('dateTo') || '';
         const dateFilterMode: DateFilterMode = searchParams.get('dateFilterMode') === 'exclude'
@@ -114,13 +119,18 @@ async function GETImplementation(
 
         const supabase = getSupabaseAdmin();
 
-        // Verify user has access to page
-        const { data: userPage, error: accessError } = await databaseRequest(supabase
-            .from('user_pages')
-            .select('page_id')
-            .eq('user_id', session.user.id)
-            .eq('page_id', pageId)
-            .single());
+        // Verify user has access to page. The tag-authorization read has no
+        // dependency on the membership row, so both guards run concurrently.
+        const [userPageResult, tagAssertResult] = await Promise.all([
+            databaseRequest(supabase
+                .from('user_pages')
+                .select('page_id')
+                .eq('user_id', session.user.id)
+                .eq('page_id', pageId)
+                .single()),
+            databaseRequest(assertReadableTagIds(supabase, session.user.id, pageId, [...tagIds, ...excludeTagIds]))
+        ]);
+        const { data: userPage, error: accessError } = userPageResult;
 
         if (accessError && accessError.code !== 'PGRST116') {
             logError('Page assignment lookup failed', databaseErrorDetails(accessError));
@@ -142,20 +152,17 @@ async function GETImplementation(
         // causing failures on large pages (e.g., "Zeus Media") because the
         // joined response could exceed Supabase row/size limits. Tags are
         // fetched separately below for the page of contacts being returned.
-        await databaseRequest(assertReadableTagIds(supabase, session.user.id, pageId, [...tagIds, ...excludeTagIds]));
         const tagFilterSelect = [
             tagIds.length > 0 ? 'included_tag_filter:contact_tags!inner()' : '',
             excludeTagIds.length > 0 ? 'excluded_tag_filter:contact_tags!left()' : ''
         ].filter(Boolean).join(',');
-        const columns = selection ? 'id,name,last_inbound_at,updated_at' : '*';
+        const columns = idsOnly ? 'id' : selection ? 'id,name,last_inbound_at,updated_at' : '*';
         const contactSelect = [columns, tagFilterSelect].filter(Boolean).join(',') as '*';
         const contactsTable = supabase.from('contacts');
-        let query = includeCount
-            ? contactsTable.select(contactSelect, { count: 'exact' })
-            : contactsTable.select(contactSelect);
+        let query = contactsTable.select(contactSelect);
         query = query.eq('page_id', pageId);
 
-        if (humanAgentWindowOnly) {
+        if (humanAgentWindowOnly && !idsOnly) {
             if (humanAgentSort === 'name_asc' || humanAgentSort === 'name_desc') {
                 query = query
                     .order('name', { ascending: humanAgentSort === 'name_asc', nullsFirst: false })
@@ -166,7 +173,7 @@ async function GETImplementation(
                     nullsFirst: false
                 });
             }
-        } else {
+        } else if (!idsOnly) {
             query = query.order('last_interaction_at', { ascending: false, nullsFirst: false });
         }
 
@@ -231,20 +238,40 @@ async function GETImplementation(
         }
 
         // Apply pagination
+        if (afterId) query = query.gt('id', afterId);
         if (cursor) {
             const ascending = humanAgentSort === 'expiring';
             query = ascending ? query.gte('last_inbound_at', cursor.inbound) : query.lte('last_inbound_at', cursor.inbound);
             query = query.or(`last_inbound_at.${ascending ? 'gt' : 'lt'}.${cursor.inbound},and(last_inbound_at.eq.${cursor.inbound},id.gt.${cursor.id})`);
         }
-        const from = cursor ? 0 : (page - 1) * pageSize;
+        const from = afterId || cursor ? 0 : (page - 1) * pageSize;
         const to = from + pageSize - 1;
         query = query.order('id', { ascending: true }).range(from, to);
 
-        const { data: rawContacts, error, count } = await databaseRequest(query);
+        // An exact count forces a full scan of the Page's contacts on every
+        // foreground load. Run it as a separate head-only request beside the
+        // rows query instead of dragging it through the same scan.
+        const countQuery = includeCount
+            ? databaseRequest(contactsTable.select('id', { count: 'exact', head: true }).eq('page_id', pageId))
+            : Promise.resolve({ count: null, error: null as unknown });
+        const [{ data: rawContacts, error }, countResult] = await Promise.all([
+            databaseRequest(query),
+            countQuery as Promise<{ count: number | null; error: unknown }>
+        ]);
+        const count = includeCount ? countResult.count : null;
 
         if (error) {
             logError('Supabase error fetching contacts', databaseErrorDetails(error));
             throw error;
+        }
+
+        if (countResult.error) {
+            logWarn('Exact contact count could not be read', databaseErrorDetails(countResult.error));
+        }
+
+        if (idsOnly) {
+            return NextResponse.json({ items: (rawContacts || []).map(({ id }) => ({ id })), page, pageSize, total: null },
+                { headers: { 'Cache-Control': 'private, no-store' } });
         }
 
         // Fetch tag relations only for the contacts on this page of results.

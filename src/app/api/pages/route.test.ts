@@ -308,7 +308,8 @@ describe('GET /api/pages', () => {
 
     it.each([
         { provider: 'credentials', search: '' },
-        { provider: 'facebook', search: '?membershipOnly=1' }
+        { provider: 'facebook', search: '?membershipOnly=1' },
+        { provider: 'facebook', search: '?savedContacts=1' }
     ])('loads assigned Pages without Facebook calls for %j', async ({ provider, search }) => {
         const db = createSupabaseMock();
         mocks.getSupabaseAdmin.mockReturnValue(db);

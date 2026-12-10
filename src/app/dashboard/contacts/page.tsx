@@ -405,6 +405,7 @@ export default function ContactsPage() {
         (bulkMediaEnabled && bulkDeliveryMode !== 'now') ||
         (bulkMediaEnabled && !bulkMediaUrl.trim()) ||
         (bulkDeliveryMode === 'best_time_next_day' ? !scheduledMessagesComplete : !messagePart1.trim());
+    const foregroundContactRequest = useRef<number | null>(null);
     const contactsRequestGateRef = useRef(createRequestGate());
     const tagsRequestGateRef = useRef(createRequestGate());
     const syncingRef = useRef(false);
@@ -437,7 +438,6 @@ export default function ContactsPage() {
     useEffect(() => {
         if (selectedPageId) {
             fetchContacts();
-            fetchTags();
         }
     }, [selectedPageId, page, pageSize, search, selectedTagFilters, excludedTagFilters, dateFrom, dateTo, dateFilterMode]);
 
@@ -521,7 +521,7 @@ export default function ContactsPage() {
     const fetchPages = async () => {
         setPagesLoading(true);
         try {
-            const data = await readJson<{ pages: Page[] }>('/api/pages', 'Your assigned Pages could not be loaded. Please retry.');
+            const data = await readJson<{ pages: Page[] }>('/api/pages?savedContacts=1', 'Your assigned Pages could not be loaded. Please retry.');
             if (!Array.isArray(data.pages)) throw new Error('Invalid Page response');
             setPages(data.pages);
             setPagesError(null);
@@ -538,11 +538,12 @@ export default function ContactsPage() {
 
     const fetchContacts = useCallback(async ({ silent = false }: { silent?: boolean } = {}) => {
         if (!selectedPageId) return;
-        if (silent && syncingRef.current) return;
+        if (silent && (syncingRef.current || foregroundContactRequest.current !== null)) return;
 
         const requestToken = contactsRequestGateRef.current.next();
 
         if (!silent) {
+            foregroundContactRequest.current = requestToken;
             setLoading(true);
         }
         try {
@@ -578,6 +579,7 @@ export default function ContactsPage() {
             console.error('Error fetching contacts:', error);
             setContactFetchError('Contacts could not be loaded. Please retry.');
         } finally {
+            if (foregroundContactRequest.current === requestToken) foregroundContactRequest.current = null;
             if (contactsRequestGateRef.current.isLatest(requestToken)) {
                 setLoading(false);
             }
@@ -626,61 +628,38 @@ export default function ContactsPage() {
         }
     };
 
-    const fetchAllContactIds = async (): Promise<string[]> => {
+    useEffect(() => {
+        if (selectedPageId) void fetchTags();
+    }, [selectedPageId]);
+
+    const fetchAllContactIds = async (sendableOnly: boolean): Promise<string[]> => {
         if (!selectedPageId) return [];
-
-        try {
-            let allIds: string[] = [];
-            let currentPage = 1;
-            const pageSize = 1000;
-            let hasMore = true;
-
-
-
-            while (hasMore) {
-                const params = new URLSearchParams({
-                    page: currentPage.toString(),
-                    pageSize: pageSize.toString(),
-                    sendable: 'true', // Only fetch contacts with valid PSIDs for messaging
-                    ...(search && { search }),
-                    ...(selectedTagFilters.size > 0 && { tagIds: [...selectedTagFilters].join(',') }),
-                    ...(excludedTagFilters.size > 0 && { excludeTagIds: [...excludedTagFilters].join(',') }),
-                    ...(dateFrom && { dateFrom }),
-                    ...(dateTo && { dateTo }),
-                    ...((dateFrom || dateTo) && { dateFilterMode })
-                });
-
-                const res = await fetch(`/api/pages/${selectedPageId}/contacts?${params}`);
-                const data: PaginatedResponse<Contact> = await res.json();
-
-
-
-                if (data.items && data.items.length > 0) {
-                    const pageIds = data.items.map(c => c.id);
-                    allIds = [...allIds, ...pageIds];
-
-                    if ((currentPage * pageSize) >= (data.total || 0) || data.items.length < pageSize) {
-                        hasMore = false;
-                    } else {
-                        currentPage++;
-                    }
-                } else {
-                    hasMore = false;
-                }
+        const ids = new Set<string>();
+        const pageSize = 1000;
+        const params = new URLSearchParams({
+            view: 'ids',
+            pageSize: String(pageSize),
+            ...(sendableOnly && { sendable: 'true' }),
+            ...(search && { search }),
+            ...(selectedTagFilters.size > 0 && { tagIds: [...selectedTagFilters].join(',') }),
+            ...(excludedTagFilters.size > 0 && { excludeTagIds: [...excludedTagFilters].join(',') }),
+            ...(dateFrom && { dateFrom }),
+            ...(dateTo && { dateTo }),
+            ...((dateFrom || dateTo) && { dateFilterMode })
+        });
+        const message = 'Could not load the full contact selection. Please retry.';
+        while (true) {
+            const data = await readJson<{ items: { id: string }[] }>(
+                `/api/pages/${selectedPageId}/contacts?${params}`, message);
+            if (!Array.isArray(data.items)) throw new Error(message);
+            for (const item of data.items) {
+                if (!item || typeof item.id !== 'string' || !item.id) throw new Error(message);
+                if (!excludedIds.has(item.id)) ids.add(item.id);
             }
-
-            const beforeExcludeCount = allIds.length;
-            if (excludedIds.size > 0) {
-                allIds = allIds.filter(id => !excludedIds.has(id));
-            }
-
-
-
-            return allIds;
-        } catch (error) {
-            console.error('Error fetching all contact IDs:', error);
-
-            return [];
+            if (!data.items.length) return Array.from(ids);
+            const lastId = data.items[data.items.length - 1].id;
+            if (lastId <= (params.get('afterId') || '')) throw new Error(message);
+            params.set('afterId', lastId);
         }
     };
 
@@ -967,9 +946,9 @@ export default function ContactsPage() {
         }
     };
 
-    const getSelectedContactIds = async (): Promise<string[]> => {
+    const getSelectedContactIds = async (sendableOnly = false): Promise<string[]> => {
         if (selectAllMode) {
-            const allIds = await fetchAllContactIds();
+            const allIds = await fetchAllContactIds(sendableOnly);
             console.log(`📤 Select All Mode: Fetched ${allIds.length} contact IDs`);
             return allIds;
         }
@@ -1350,7 +1329,7 @@ export default function ContactsPage() {
             setFailedContactIds([]);
             setFailedContactErrors([]);
             setLastSendResults(null);
-            const allContactIds = await getSelectedContactIds();
+            const allContactIds = await getSelectedContactIds(true);
             console.log(`📤 ========== STARTING BULK MESSAGE SEND ==========`);
             console.log(`📤 Total contacts selected: ${allContactIds.length}`);
             console.log(`📤 Selected page ID: ${selectedPageId}`);
@@ -2413,7 +2392,7 @@ export default function ContactsPage() {
                                                     {contact.name || 'Unnamed Contact'}
                                                 </p>
                                                 <p className="font-mono text-xs text-gray-500">
-                                                    ID: {contact.psid.slice(0, 8)}...
+                                                    {contact.psid ? `ID: ${contact.psid.slice(0, 8)}...` : 'No Messenger ID'}
                                                 </p>
                                             </div>
                                         </div>

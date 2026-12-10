@@ -2,6 +2,7 @@ import { traceFunction, traceProgress, traceOutcome } from '@/lib/operation-tele
 import { randomUUID } from 'crypto';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import {
+    FacebookGraphApiError,
     getConversationForPsid,
     getConversationMessages,
     getPageConversationsBatch,
@@ -12,6 +13,7 @@ import type { FacebookConversation } from '@/types';
 import { chunkArray } from '@/lib/chunking';
 import { SUPABASE_IN_FILTER_BATCH_SIZE } from '@/lib/supabase-pagination';
 import { encodeExportChunk, MAX_EXPORT_CHUNK_BYTES } from '@/lib/export-chunk-codec';
+import { isExportExpired } from '@/lib/export-retention';
 
 export const CONVERSATION_EXPORT_BUCKET = 'conversation-exports';
 export const CONVERSATION_EXPORT_BATCH_SIZE = 25;
@@ -20,6 +22,35 @@ const ATTRIBUTION_LOOKUP_CONCURRENCY = 6;
 const EXPORT_BUCKET_FILE_SIZE_LIMIT_BYTES = 50 * 1024 * 1024;
 const MAX_EXPORT_OBJECT_BYTES = MAX_EXPORT_CHUNK_BYTES;
 const MAX_ATTEMPTS = 3;
+// Facebook app-level (4) and Page-level (17/32/613) rate limits. A short
+// in-batch retry avoids burning one of the job's few attempt slots.
+const GRAPH_RATE_LIMIT_CODES = new Set([4, 17, 32, 613]);
+const GRAPH_RATE_LIMIT_RETRY_DELAYS_MS = [2_000, 5_000];
+const GRAPH_RATE_LIMIT_MAX_RETRY_DELAY_MS = 15_000;
+
+function isGraphRateLimit(error: unknown): error is FacebookGraphApiError {
+    return error instanceof FacebookGraphApiError
+        && !error.requiresReauth
+        && GRAPH_RATE_LIMIT_CODES.has(error.code ?? -1);
+}
+
+/** Retry a Graph read briefly when Facebook rate-limits it; rethrow anything else. */
+async function withRateLimitRetry<T>(operation: () => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return await operation();
+        } catch (error) {
+            if (attempt >= GRAPH_RATE_LIMIT_RETRY_DELAYS_MS.length || !isGraphRateLimit(error)) throw error;
+            const hinted = error.retryAfterMs;
+            // A provider hint beyond the cap means a real throttle: let the
+            // job's attempt backoff absorb it instead of stalling the batch.
+            if (hinted !== undefined && hinted > GRAPH_RATE_LIMIT_MAX_RETRY_DELAY_MS) throw error;
+            traceProgress({ retries: 1 });
+            await new Promise(resolve => setTimeout(resolve,
+                Math.min(hinted ?? GRAPH_RATE_LIMIT_RETRY_DELAYS_MS[attempt], GRAPH_RATE_LIMIT_MAX_RETRY_DELAY_MS)));
+        }
+    }
+}
 
 type ExportProcessingContext = {
     pages: Map<string, PageRecord>;
@@ -56,6 +87,7 @@ type ExportJob = {
     storage_prefix: string;
     attempt_count: number;
     claim_token: string;
+    expires_at: string;
 };
 
 type UnclaimedExportJob = Omit<ExportJob, 'claim_token'> & {
@@ -296,19 +328,19 @@ async function loadContacts(pageId: string, ids: string[]): Promise<ContactRecor
 async function exportSelectedBatch(pageId: string, page: PageRecord, contacts: ContactRecord[]) {
     const results = await mapWithConcurrency(contacts, async (contact) => {
         if (!contact.psid) return { hasConversation: false, rows: [] as ExportedMessage[] };
-        const conversation = await getConversationForPsid(
+        const conversation = await withRateLimitRetry(() => getConversationForPsid(
             page.fb_page_id,
-            contact.psid,
+            contact.psid!,
             page.access_token,
             { throwOnError: true }
-        );
+        ));
         if (!conversation) return { hasConversation: false, rows: [] as ExportedMessage[] };
-        const messages = await getConversationMessages(
+        const messages = await withRateLimitRetry(() => getConversationMessages(
             conversation.id,
             page.access_token,
             Number.MAX_SAFE_INTEGER,
             { throwOnError: true, initialPage: conversation.messages }
-        );
+        ));
         return {
             hasConversation: true,
             rows: messages.map((message) => mapMessage(
@@ -323,19 +355,19 @@ async function exportSelectedBatch(pageId: string, page: PageRecord, contacts: C
 }
 
 async function exportAllBatch(pageId: string, page: PageRecord, cursor: string | null) {
-    const batch = await getPageConversationsBatch(page.fb_page_id, page.access_token, {
+    const batch = await withRateLimitRetry(() => getPageConversationsBatch(page.fb_page_id, page.access_token, {
         limit: CONVERSATION_EXPORT_BATCH_SIZE,
         after: cursor,
         includeMessages: true
-    });
+    }));
     const rowGroups = await mapWithConcurrency(batch.conversations, async (conversation) => {
         const contact = getContactParticipant(conversation, page.fb_page_id);
-        const messages = await getConversationMessages(
+        const messages = await withRateLimitRetry(() => getConversationMessages(
             conversation.id,
             page.access_token,
             Number.MAX_SAFE_INTEGER,
             { throwOnError: true, initialPage: conversation.messages }
-        );
+        ));
         return messages.map((message) => mapMessage(
             pageId, page, conversation, contact?.id || '', contact?.name || '', message
         ));
@@ -350,7 +382,7 @@ async function exportAllBatch(pageId: string, page: PageRecord, cursor: string |
 async function markJobError(job: ExportJob, error: unknown) {
     const supabase = getSupabaseAdmin();
     const attemptCount = Number(job.attempt_count || 0) + 1;
-    const fatal = isFacebookReauthRequired(error) || attemptCount >= MAX_ATTEMPTS;
+    const fatal = isExportExpired(job.expires_at) || isFacebookReauthRequired(error) || attemptCount >= MAX_ATTEMPTS;
     const message = error instanceof Error ? error.message : String(error);
     const { error: updateError } = await supabase
         .from('conversation_export_jobs')
@@ -406,6 +438,7 @@ async function claimExportJobWithoutRpc(jobId?: string): Promise<ExportJob | nul
             updated_at: nowIso
         })
         .eq('id', unclaimed.id)
+        .gt('expires_at', nowIso)
         .eq('status', unclaimed.status);
 
     // Compare the old lease as well as the status so two workers cannot both
@@ -437,6 +470,7 @@ async function processOneConversationExportBatchImplementation(
     traceProgress({ retries: job.attempt_count > 0 ? 1 : 0 });
 
     try {
+        if (isExportExpired(job.expires_at)) throw new Error('This export has expired.');
         await ensureExportBucket();
         const page = await loadPageOnce(job.page_id, context);
         const contactIds = normalizeContactIds(job.contact_ids);
@@ -486,6 +520,7 @@ async function processOneConversationExportBatchImplementation(
 
         for (const [index, body] of chunkBodies.entries()) {
             const encoded = await encodeExportChunk(body);
+            if (isExportExpired(job.expires_at)) throw new Error('This export has expired.');
             const storagePath = `${job.storage_prefix}/chunk-${String(job.chunk_count + index).padStart(6, '0')}.csv`;
             const { error: uploadError } = await supabase.storage
                 .from(CONVERSATION_EXPORT_BUCKET)

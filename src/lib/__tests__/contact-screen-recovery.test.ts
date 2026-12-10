@@ -41,6 +41,39 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => screen?.unmount());screen = undefined;vi.useRealTimers();vi.unstubAllGlobals(); });
 
+it('keeps a foreground contact read active when the window regains focus', async () => {
+    const normalFetch = vi.mocked(fetch).getMockImplementation()!;
+    let finish!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementation(async (url, options) => String(url).includes('/contacts?')
+        ? new Promise<Response>(resolve => { finish = resolve; }) : normalFetch(url, options));
+    await render(ContactsPage);
+    const focus = vi.mocked(window.addEventListener).mock.calls.find(([event]) => event === 'focus')![1] as () => void;
+    act(() => { focus(); });
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/contacts?'))).toHaveLength(1);
+    await act(async () => { finish(Response.json({ items: [{ id: 'contact', name: 'Ada Contact', tags: [] }], total: 1 })); });
+    expect(text()).toContain('Ada Contact');
+});
+
+it('stops a bulk action when a later contact ID batch fails', async () => {
+    const normalFetch = vi.mocked(fetch).getMockImplementation()!;
+    const alert = vi.fn();
+    vi.stubGlobal('alert', alert);
+    const id = '00000000-0000-4000-8000-000000000001';
+    vi.mocked(fetch).mockImplementation(async (url, options) => {
+        const path = String(url);
+        if (path.includes('view=ids')) return path.includes('afterId=' + id)
+            ? Response.json({}, { status: 503 }) : Response.json({ items: [{ id }] });
+        if (path.includes('/contacts?')) return Response.json({ items: [{ id, name: 'Ada Contact', tags: [] }], total: 2 });
+        return normalFetch(url, options);
+    });
+    await render(ContactsPage);
+    act(() => screen!.root.findByType('thead').findByType('input').props.onChange());
+    act(() => screen!.root.findAllByType('button').find(b => b.children.join('') === 'Select all 2 contacts')!.props.onClick());
+    await retry('Export Selected (2)');
+    expect(alert).toHaveBeenCalledWith('Could not load the full contact selection. Please retry.');
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/exports'))).toBe(false);
+});
+
 describe.each([['Contacts', ContactsPage], ['7-day contacts', SevenDayContactsPage]] as const)('%s recovery', (_name, component) => {
     it.each(['http', 'request', 'body', 'malformed'])('recovers a failed Page lookup: %s', async failure => {
         pageFailure = failure;
@@ -95,7 +128,7 @@ describe.each([['Contacts', ContactsPage], ['7-day contacts', SevenDayContactsPa
         let complete!: (response: Response) => void;
         vi.mocked(fetch).mockImplementation(async (url, options) => {
             const path = String(url);
-            if (path === '/api/pages') return Response.json({ pages: [{ id: 'page', name: 'First' }, { id: 'other', name: 'Other' }] });
+            if (path === '/api/pages?savedContacts=1') return Response.json({ pages: [{ id: 'page', name: 'First' }, { id: 'other', name: 'Other' }] });
             const oldResource = resource === 'contacts' ? path.startsWith('/api/pages/page/contacts?') : path.startsWith('/api/tags?') && path.includes('pageId=page&');
             if (oldResource) return new Promise<Response>(resolve => { complete = resolve; });
             return normalFetch(url, options);

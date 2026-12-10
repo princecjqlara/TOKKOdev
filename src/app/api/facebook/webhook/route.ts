@@ -4,7 +4,6 @@ import { databaseErrorDetails, databaseRequest } from '@/lib/database-request';
 import { createContactMessagingAutoTagger } from '@/lib/messaging-auto-tag-sync';
 import { verifyWebhookSignature, sendMessage, getConversationForPsid, getUserProfile } from '@/lib/facebook';
 import { isExpectedFacebookProfileLookupError } from '@/lib/facebook-errors';
-import { getPhilippinesDayOfWeek, getPhilippinesHour } from '@/lib/philippines-time';
 import { replaceTemplateVariables } from '@/lib/placeholders';
 import { handleFollowUpWorkflowContactReply, stopWorkflowAutomationsFromPageMessage } from '@/lib/workflow-automations';
 import { recordOutboundMessageEvent } from '@/lib/outbound-message-events';
@@ -26,15 +25,18 @@ const pendingPageReads = new Map<string, ReturnType<typeof fetchWebhookPage>>();
 // A timed-out read signals pressure on this database client. Give it a short
 // recovery interval before accepting more work from a burst of redeliveries.
 const pageReadRetryAt = new WeakMap<ReturnType<typeof getSupabaseAdmin>, number>();
+// A Page may be connected between redeliveries. Cache only confirmed misses
+// briefly, and never retain Page credentials or database errors here.
+const missingPageReads = new WeakMap<ReturnType<typeof getSupabaseAdmin>, Map<string, number>>();
+function deferPageReads(db: ReturnType<typeof getSupabaseAdmin>) {
+    const retryAt = Date.now() + 5000;
+    pageReadRetryAt.set(db, retryAt);
+    return retryAt;
+}
 function readWebhookPage(db: ReturnType<typeof getSupabaseAdmin>, pageId: string) {
     const pending = pendingPageReads.get(pageId);
     if (pending) return pending;
-    const read = fetchWebhookPage(db, pageId).catch((error: unknown) => {
-        if (error instanceof Error && 'code' in error && error.code === 'DATABASE_TIMEOUT') {
-            pageReadRetryAt.set(db, Date.now() + 5000);
-        }
-        throw error;
-    }).finally(() => pendingPageReads.delete(pageId));
+    const read = fetchWebhookPage(db, pageId).finally(() => pendingPageReads.delete(pageId));
     pendingPageReads.set(pageId, read);
     return read;
 }
@@ -195,6 +197,12 @@ export async function POST(request: NextRequest) {
                 }
 
                 // Get our page record
+                const missingReads = missingPageReads.get(supabase);
+                if ((missingReads?.get(pageId) ?? 0) > Date.now()) {
+                    missingPage = true;
+                    continue;
+                }
+                missingReads?.delete(pageId);
                 const retryAt = pageReadRetryAt.get(supabase) ?? 0;
                 if (Date.now() < retryAt && !batchPages.has(pageId) && !pendingPageReads.has(pageId)) {
                     deferredReadUntil = retryAt;
@@ -213,7 +221,11 @@ export async function POST(request: NextRequest) {
                     logError('Failed to fetch page by fb_page_id', {
                         pageId, ...databaseErrorDetails(error), durationMs: Date.now() - pageLookupStartedAt
                     });
-                    hadCriticalFailure = true;
+                    if (error instanceof Error && 'code' in error && error.code === 'DATABASE_TIMEOUT') {
+                        deferredReadUntil = deferPageReads(supabase);
+                    } else {
+                        hadCriticalFailure = true;
+                    }
                     continue;
                 }
                 const { data: page, error: pageError, status: pageStatus } = lookup;
@@ -222,11 +234,19 @@ export async function POST(request: NextRequest) {
                     logError('Failed to fetch page by fb_page_id', {
                         pageId, ...databaseErrorDetails(pageError, pageStatus), durationMs: Date.now() - pageLookupStartedAt
                     });
-                    hadCriticalFailure = true;
+                    if ([502, 503, 504, 520, 521, 522, 523, 524].includes(pageStatus)) {
+                        deferredReadUntil = deferPageReads(supabase);
+                    } else {
+                        hadCriticalFailure = true;
+                    }
                     continue;
                 }
 
                 if (!page) {
+                    const misses = missingReads ?? new Map<string, number>();
+                    if (misses.size >= 256) misses.delete(misses.keys().next().value!);
+                    misses.set(pageId, Date.now() + 15_000);
+                    missingPageReads.set(supabase, misses);
                     logWarn('No internal page record found for webhook entry', { pageId });
                     missingPage = true;
                     continue;
@@ -709,94 +729,13 @@ export async function POST(request: NextRequest) {
                                 }
                             }
 
-                            const hourOfDay = getPhilippinesHour(interactionTime);
-                            const dayOfWeek = getPhilippinesDayOfWeek(interactionTime);
-
-                            const { error: insertInteractionError } = await supabase
-                                .from('contact_interactions')
-                                .insert({
-                                    contact_id: contact.id,
-                                    page_id: page.id,
-                                    interaction_at: interactionAt,
-                                    hour_of_day: hourOfDay,
-                                    day_of_week: dayOfWeek,
-                                    is_from_contact: true
-                                });
-
-                            if (insertInteractionError) {
-                                logWarn('Failed to save contact interaction', {
-                                    pageId,
-                                    senderId,
-                                    contactId: contact.id,
-                                    error: insertInteractionError.message
-                                });
-                            }
-
-                            // Automatically recalculate best time to contact
-                            const { data: interactions, error: interactionsError } = await supabase
-                                .from('contact_interactions')
-                                .select('hour_of_day')
-                                .eq('contact_id', contact.id)
-                                .eq('is_from_contact', true);
-
-                            if (interactionsError) {
-                                logWarn('Failed to fetch interaction history for best-time calculation', {
-                                    pageId,
-                                    senderId,
-                                    contactId: contact.id,
-                                    error: interactionsError.message
-                                });
-                                continue;
-                            }
-
-                            const interactionCount = interactions?.length || 0;
-                            const hourDistribution: Record<number, number> = {};
-
-                            for (const interaction of interactions || []) {
-                                const hour = interaction.hour_of_day;
-                                hourDistribution[hour] = (hourDistribution[hour] || 0) + 1;
-                            }
-
-                            // Find most common hour
-                            let bestHour: number | null = null;
-                            let maxCount = 0;
-                            for (const [hour, count] of Object.entries(hourDistribution)) {
-                                if (count > maxCount) {
-                                    maxCount = count;
-                                    bestHour = parseInt(hour);
-                                }
-                            }
-
-                            // Determine confidence level
-                            let confidence: string;
-                            if (interactionCount >= 5) {
-                                confidence = 'high';
-                            } else if (interactionCount >= 2) {
-                                confidence = 'medium';
-                            } else if (interactionCount === 1) {
-                                confidence = 'inferred';
-                                // For single interaction, use neighbor inference (simplified - use this hour)
-                                bestHour = hourOfDay;
-                            } else {
-                                confidence = 'none';
-                            }
-
-                            // Update contact with best time data
-                            const { error: bestTimeUpdateError } = await supabase
-                                .from('contacts')
-                                .update({
-                                    best_contact_hour: bestHour,
-                                    best_contact_confidence: confidence
-                                })
-                                .eq('id', contact.id);
-
-                            if (bestTimeUpdateError) {
-                                logWarn('Failed to update best-time fields for contact', {
-                                    pageId,
-                                    senderId,
-                                    contactId: contact.id,
-                                    error: bestTimeUpdateError.message
-                                });
+                            const { error: interactionError } = await supabase.rpc('record_inbound_contact_hour', {
+                                p_page: page.id,
+                                p_contact: contact.id,
+                                p_at: interactionAt
+                            });
+                            if (interactionError) {
+                                logWarn('Failed to record inbound contact hour', databaseErrorDetails(interactionError));
                             }
                         }
                         } catch (eventError) {

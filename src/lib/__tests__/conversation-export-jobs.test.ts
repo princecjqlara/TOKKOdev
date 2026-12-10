@@ -13,6 +13,20 @@ vi.mock('@/lib/supabase', () => ({
 }));
 
 vi.mock('@/lib/facebook', () => ({
+    FacebookGraphApiError: class FacebookGraphApiError extends Error {
+        code?: number;
+        status: number;
+        requiresReauth: boolean;
+        retryAfterMs?: number;
+        constructor(message: string, options: { status: number; code?: number; requiresReauth?: boolean; retryAfterMs?: number }) {
+            super(message);
+            this.name = 'FacebookGraphApiError';
+            this.status = options.status;
+            this.code = options.code;
+            this.requiresReauth = options.requiresReauth === true;
+            this.retryAfterMs = options.retryAfterMs;
+        }
+    },
     getConversationForPsid: mocks.getConversationForPsid,
     getConversationMessages: mocks.getConversationMessages,
     getPageConversationsBatch: mocks.getPageConversationsBatch,
@@ -20,6 +34,7 @@ vi.mock('@/lib/facebook', () => ({
 }));
 
 import { processOneConversationExportBatch } from '@/lib/conversation-export-jobs';
+import { FacebookGraphApiError } from '@/lib/facebook';
 
 type Result = { data?: unknown; error?: unknown };
 
@@ -51,6 +66,7 @@ function baseJob(overrides: Record<string, unknown> = {}) {
         chunk_count: 0,
         filename: 'page-conversations.csv',
         storage_prefix: 'user_1/job_1',
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
         attempt_count: 0,
         claim_token: 'claim_1',
         ...overrides
@@ -254,5 +270,85 @@ describe('conversation export background worker', () => {
         expect(updates[0]).toMatchObject({ status: 'running', error_message: null });
         expect(updates[0].claim_token).toMatch(/^[0-9a-f-]{36}$/);
         expect(updates.at(-1)).toMatchObject({ status: 'completed', claim_token: null });
+    });
+
+    it('retries a rate-limited conversation read within the batch', async () => {
+        vi.useFakeTimers();
+        try {
+            const { supabase, updates, upload } = createSupabaseMock(baseJob());
+            mocks.getSupabaseAdmin.mockReturnValue(supabase);
+            mocks.getConversationForPsid
+                .mockRejectedValueOnce(new FacebookGraphApiError('(#4) Application request limit reached', { status: 400, code: 4 }))
+                .mockResolvedValueOnce({
+                    id: 'conversation_1',
+                    updated_time: '2026-09-07T00:00:00.000Z',
+                    participants: { data: [
+                        { id: 'fb_page_1', name: 'My Page' },
+                        { id: 'psid_1', name: 'Customer One' }
+                    ] },
+                    messages: { data: [] }
+                });
+
+            const pending = processOneConversationExportBatch('job_1');
+            await vi.advanceTimersByTimeAsync(2_000);
+            const result = await pending;
+
+            expect(result).toMatchObject({ jobId: 'job_1', complete: true });
+            expect(mocks.getConversationForPsid).toHaveBeenCalledTimes(2);
+            expect(upload).toHaveBeenCalledOnce();
+            // The transient throttle never reached the job's attempt counter.
+            expect(updates.at(-1)).toMatchObject({ status: 'completed', attempt_count: 0 });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('requeues the job when rate limits persist past the in-batch retries', async () => {
+        vi.useFakeTimers();
+        try {
+            const { supabase, updates, upload } = createSupabaseMock(baseJob());
+            mocks.getSupabaseAdmin.mockReturnValue(supabase);
+            mocks.getConversationForPsid.mockRejectedValue(
+                new FacebookGraphApiError('(#32) Page level rate limit', { status: 400, code: 32 }));
+
+            const pending = processOneConversationExportBatch('job_1');
+            await vi.advanceTimersByTimeAsync(10_000);
+            const result = await pending;
+
+            expect(result).toMatchObject({ jobId: 'job_1', complete: false, error: '(#32) Page level rate limit' });
+            expect(mocks.getConversationForPsid).toHaveBeenCalledTimes(3);
+            expect(upload).not.toHaveBeenCalled();
+            expect(updates.at(-1)).toMatchObject({
+                status: 'queued', attempt_count: 1, error_message: '(#32) Page level rate limit'
+            });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('does not retry non-rate-limit errors in the batch', async () => {
+        const { supabase, updates, upload } = createSupabaseMock(baseJob());
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        mocks.getConversationForPsid.mockRejectedValue(
+            new FacebookGraphApiError('Permission denied', { status: 400, code: 200 }));
+
+        const result = await processOneConversationExportBatch('job_1');
+
+        expect(result).toMatchObject({ jobId: 'job_1', complete: false });
+        expect(mocks.getConversationForPsid).toHaveBeenCalledTimes(1);
+        expect(upload).not.toHaveBeenCalled();
+    });
+
+    it('does not retry a throttle hint beyond the in-batch cap', async () => {
+        const { supabase, updates, upload } = createSupabaseMock(baseJob());
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        const slowDown = new FacebookGraphApiError('Slow down', { status: 400, code: 4 });
+        slowDown.retryAfterMs = 60_000;
+        mocks.getConversationForPsid.mockRejectedValue(slowDown);
+
+        await processOneConversationExportBatch('job_1');
+
+        expect(mocks.getConversationForPsid).toHaveBeenCalledTimes(1);
+        expect(upload).not.toHaveBeenCalled();
     });
 });

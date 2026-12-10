@@ -83,6 +83,7 @@ function createSupabaseMock(options?: {
         is: vi.fn(() => contactsBuilder),
         not: vi.fn(() => contactsBuilder),
         neq: vi.fn(() => contactsBuilder),
+        gt: vi.fn(() => contactsBuilder),
         gte: vi.fn(() => contactsBuilder),
         lte: vi.fn(() => contactsBuilder),
         or: vi.fn(() => contactsBuilder),
@@ -183,6 +184,7 @@ function createSupabaseMock(options?: {
         userPageSingle,
         contactsRange,
         contactsSelect,
+        contactsGt: contactsBuilder.gt,
         contactsEq: contactsBuilder.eq,
         contactsIn: contactsBuilder.in,
         contactsIs: contactsBuilder.is,
@@ -201,6 +203,19 @@ describe('GET /api/pages/[pageId]/contacts', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         mocks.autoTag.mockResolvedValue({ pages: 0, conversations: 0, tagged: 0 });
+    });
+
+    it('reads the next ID batch without counts or tag hydration', async () => {
+        mocks.getServerSession.mockResolvedValue({ user: { id: 'user_1' } });
+        const db = createSupabaseMock();
+        mocks.getSupabaseAdmin.mockReturnValue(db);
+        const after = '00000000-0000-4000-8000-000000000001';
+        const response = await GET(createRequest('http://localhost/api/pages/page_1/contacts?view=ids&afterId=' + after),
+            { params: Promise.resolve({ pageId: 'page_1' }) });
+        expect((await response.json()).items).toEqual([{ id: 'contact_1' }]);
+        expect(db.contactsSelect).toHaveBeenCalledWith('id');
+        expect(db.contactsGt).toHaveBeenCalledWith('id', after);
+        expect(db.contactTagRowsIn).not.toHaveBeenCalled();
     });
 
     it('reports an account-service outage without asking an authenticated user to sign in again', async () => {
@@ -348,7 +363,12 @@ describe('GET /api/pages/[pageId]/contacts', () => {
         }
         expect(results[0]).toEqual(results[1]);
         expect(results[0]).toMatchObject([{ id: 'shared_contact' }]);
-        expect(supabase.contactsEq.mock.calls).toEqual([['page_id', 'page_1'], ['page_id', 'page_1']]);
+        // One membership-filtered eq per request on the rows query, plus one
+        // on the parallel head-only exact-count query.
+        expect(supabase.contactsEq.mock.calls).toEqual([
+            ['page_id', 'page_1'], ['page_id', 'page_1'],
+            ['page_id', 'page_1'], ['page_id', 'page_1']
+        ]);
     });
 
     it('applies include and exclude tag filters together', async () => {
@@ -371,8 +391,7 @@ describe('GET /api/pages/[pageId]/contacts', () => {
 
         expect(response.status).toBe(200);
         expect(supabase.contactsSelect).toHaveBeenCalledWith(
-            '*,included_tag_filter:contact_tags!inner(),excluded_tag_filter:contact_tags!left()',
-            { count: 'exact' }
+            '*,included_tag_filter:contact_tags!inner(),excluded_tag_filter:contact_tags!left()'
         );
         expect(supabase.contactsIn).toHaveBeenNthCalledWith(1, 'included_tag_filter.tag_id', ['tag_a', 'tag_b']);
         expect(supabase.contactsIn).toHaveBeenNthCalledWith(2, 'excluded_tag_filter.tag_id', ['tag_x']);

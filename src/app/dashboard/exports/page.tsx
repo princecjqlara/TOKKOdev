@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { isExportExpired } from '@/lib/export-retention';
 import {
     AlertCircle,
     CheckCircle2,
@@ -89,7 +90,7 @@ export default function ExportsPage() {
     const activeJobId = useMemo(
         () => [...jobs]
             .reverse()
-            .find((job) => job.status === 'queued' || job.status === 'running')?.id || '',
+            .find((job) => !isExportExpired(job.expires_at) && (job.status === 'queued' || job.status === 'running'))?.id || '',
         [jobs]
     );
 
@@ -104,7 +105,7 @@ export default function ExportsPage() {
             try {
                 const response = await fetch(`/api/exports/${activeJobId}/process`, { method: 'POST' });
                 const data = await response.json().catch(() => ({}));
-                if (!response.ok && response.status !== 409) {
+                if (!response.ok && response.status !== 409 && response.status !== 410) {
                     throw new Error(data.message || 'Could not continue the export.');
                 }
                 retryDelay = data.result ? 100 : 1000;
@@ -148,7 +149,7 @@ export default function ExportsPage() {
                     </div>
                     <p className="text-sm text-gray-600 mt-2">
                         Conversation exports are shared with Page members, continue in the background,
-                        and remain available for 7 days.
+                        and expire 48 hours after creation.
                     </p>
                 </div>
                 <button
@@ -188,7 +189,7 @@ export default function ExportsPage() {
                         const percent = job.status === 'completed'
                             ? 100
                             : total > 0 ? Math.min(99, Math.round((processed / total) * 100)) : 0;
-                        const expired = new Date(job.expires_at).getTime() <= Date.now();
+                        const expired = isExportExpired(job.expires_at);
 
                         return (
                             <article key={job.id} className="wireframe-card p-4 md:p-5">
@@ -226,11 +227,12 @@ export default function ExportsPage() {
                                             <p className="mt-3 text-sm text-red-800 border-l-4 border-red-700 pl-3">{job.error_message}</p>
                                         )}
 
-                                        <dl className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-4 text-sm">
+                                        <dl className="grid grid-cols-2 md:grid-cols-5 gap-3 mt-4 text-sm">
                                             <div><dt className="text-xs uppercase text-gray-500">Conversations</dt><dd className="font-semibold mt-0.5">{numberFormatter.format(job.conversation_count)}</dd></div>
                                             <div><dt className="text-xs uppercase text-gray-500">Messages</dt><dd className="font-semibold mt-0.5">{numberFormatter.format(job.message_count)}</dd></div>
                                             <div><dt className="text-xs uppercase text-gray-500">Created</dt><dd className="font-semibold mt-0.5">{formatDateTime(job.created_at)}</dd></div>
-                                            <div><dt className="text-xs uppercase text-gray-500">{job.completed_at ? 'Completed' : 'Expires'}</dt><dd className="font-semibold mt-0.5">{formatDateTime(job.completed_at || job.expires_at)}</dd></div>
+                                            <div><dt className="text-xs uppercase text-gray-500">Expires</dt><dd className="font-semibold mt-0.5">{formatDateTime(job.expires_at)}</dd></div>
+                                            {job.completed_at && <div><dt className="text-xs uppercase text-gray-500">Completed</dt><dd className="font-semibold mt-0.5">{formatDateTime(job.completed_at)}</dd></div>}
                                         </dl>
                                     </div>
 
@@ -241,7 +243,7 @@ export default function ExportsPage() {
                                                 Download CSV
                                             </a>
                                         )}
-                                        {job.status === 'failed' && (
+                                        {job.status === 'failed' && !expired && (
                                             <button
                                                 type="button"
                                                 className="btn-wireframe"

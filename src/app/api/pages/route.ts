@@ -97,7 +97,8 @@ export async function GET(request: NextRequest) {
         }
 
         const membershipOnly = request.nextUrl?.searchParams.get('membershipOnly') === '1';
-        const checkTokens = !membershipOnly && session.user.provider !== 'credentials';
+        const savedContacts = request.nextUrl?.searchParams.get('savedContacts') === '1';
+        const checkTokens = !savedContacts && !membershipOnly && session.user.provider !== 'credentials';
 
         const supabase = getSupabaseAdmin();
 
