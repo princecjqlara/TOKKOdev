@@ -121,7 +121,7 @@ async function GETImplementation(
 
         // Verify user has access to page. The tag-authorization read has no
         // dependency on the membership row, so both guards run concurrently.
-        const [userPageResult, tagAssertResult] = await Promise.all([
+        const [userPageResult] = await Promise.all([
             databaseRequest(supabase
                 .from('user_pages')
                 .select('page_id')
@@ -159,7 +159,9 @@ async function GETImplementation(
         const columns = idsOnly ? 'id' : selection ? 'id,name,last_inbound_at,updated_at' : '*';
         const contactSelect = [columns, tagFilterSelect].filter(Boolean).join(',') as '*';
         const contactsTable = supabase.from('contacts');
-        let query = contactsTable.select(contactSelect);
+        let query = includeCount
+            ? contactsTable.select(contactSelect, { count: 'exact' })
+            : contactsTable.select(contactSelect);
         query = query.eq('page_id', pageId);
 
         if (humanAgentWindowOnly && !idsOnly) {
@@ -248,25 +250,11 @@ async function GETImplementation(
         const to = from + pageSize - 1;
         query = query.order('id', { ascending: true }).range(from, to);
 
-        // An exact count forces a full scan of the Page's contacts on every
-        // foreground load. Run it as a separate head-only request beside the
-        // rows query instead of dragging it through the same scan.
-        const countQuery = includeCount
-            ? databaseRequest(contactsTable.select('id', { count: 'exact', head: true }).eq('page_id', pageId))
-            : Promise.resolve({ count: null, error: null as unknown });
-        const [{ data: rawContacts, error }, countResult] = await Promise.all([
-            databaseRequest(query),
-            countQuery as Promise<{ count: number | null; error: unknown }>
-        ]);
-        const count = includeCount ? countResult.count : null;
+        const { data: rawContacts, error, count } = await databaseRequest(query);
 
         if (error) {
             logError('Supabase error fetching contacts', databaseErrorDetails(error));
             throw error;
-        }
-
-        if (countResult.error) {
-            logWarn('Exact contact count could not be read', databaseErrorDetails(countResult.error));
         }
 
         if (idsOnly) {

@@ -363,10 +363,7 @@ describe('GET /api/pages/[pageId]/contacts', () => {
         }
         expect(results[0]).toEqual(results[1]);
         expect(results[0]).toMatchObject([{ id: 'shared_contact' }]);
-        // One membership-filtered eq per request on the rows query, plus one
-        // on the parallel head-only exact-count query.
         expect(supabase.contactsEq.mock.calls).toEqual([
-            ['page_id', 'page_1'], ['page_id', 'page_1'],
             ['page_id', 'page_1'], ['page_id', 'page_1']
         ]);
     });
@@ -391,8 +388,10 @@ describe('GET /api/pages/[pageId]/contacts', () => {
 
         expect(response.status).toBe(200);
         expect(supabase.contactsSelect).toHaveBeenCalledWith(
-            '*,included_tag_filter:contact_tags!inner(),excluded_tag_filter:contact_tags!left()'
+            '*,included_tag_filter:contact_tags!inner(),excluded_tag_filter:contact_tags!left()', { count: 'exact' }
         );
+        expect((await response.json()).total).toBe(1);
+        expect(supabase.contactsSelect).toHaveBeenCalledTimes(1);
         expect(supabase.contactsIn).toHaveBeenNthCalledWith(1, 'included_tag_filter.tag_id', ['tag_a', 'tag_b']);
         expect(supabase.contactsIn).toHaveBeenNthCalledWith(2, 'excluded_tag_filter.tag_id', ['tag_x']);
         expect(supabase.contactsIs).toHaveBeenCalledWith('excluded_tag_filter', null);
