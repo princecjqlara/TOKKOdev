@@ -116,6 +116,7 @@ export default function SevenDayContactsPage() {
     const [notice, setNotice] = useState('');
     const [refreshKey, setRefreshKey] = useState(0);
     const selectAllRequestRef = useRef(0);
+    const loadedListKey = useRef<string | null>(null);
 
     useEffect(() => {
         const controller = new AbortController();
@@ -170,6 +171,7 @@ export default function SevenDayContactsPage() {
     }, [pageId, tagsVersion]);
 
     const refreshContacts = useCallback(() => {
+        loadedListKey.current = null;
         if (!pageId || pagesError) setPagesVersion(value => value + 1);
         setRefreshKey(value => value + 1);
     }, [pageId, pagesError]);
@@ -273,21 +275,21 @@ export default function SevenDayContactsPage() {
     useEffect(() => {
         if (!pageId) return;
         const controller = new AbortController();
-        // Timer and focus refreshes are silent: they skip the exact-count scan
-        // and only clear the loading state when something actually changed.
-        const silent = refreshKey > 0;
         const params = new URLSearchParams({
             page: String(listPage), pageSize: '25', humanAgentWindow: 'true', sort,
-            ...(silent ? { includeCount: 'false', includeTags: 'false' } : {}),
             ...(debouncedSearch ? { search: debouncedSearch } : {}),
             ...(includeTagIds.length ? { tagIds: includeTagIds.join(',') } : {}),
             ...(excludeTagIds.length ? { excludeTagIds: excludeTagIds.join(',') } : {})
         });
-        if (!silent) setLoading(true);
+        const listKey = JSON.stringify([pageId, params.toString()]);
+        const silent = loadedListKey.current === listKey;
+        if (silent) params.set('includeCount', 'false');
+        else setLoading(true);
         readJson<PaginatedResponse<Contact>>(`/api/pages/${encodeURIComponent(pageId)}/contacts?${params}`, 'Contacts could not be loaded. Please retry.', controller.signal)
             .then((data) => {
                 if (controller.signal.aborted) return;
                 if (!Array.isArray(data.items)) throw new Error('Invalid contacts response');
+                loadedListKey.current = listKey;
                 const refreshedContacts = data.items || [];
                 setContacts((current) => areContactListsEquivalent(current, refreshedContacts) ? current : refreshedContacts);
                 if (typeof data.total === 'number') setTotal(data.total);

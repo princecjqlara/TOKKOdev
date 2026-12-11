@@ -34,7 +34,7 @@ beforeEach(() => {
         if (failure === 'http') return Response.json({ message: 'Service temporarily unavailable' }, { status: 503 });
         if (failure === 'malformed') return Response.json({});
         if (pages) return Response.json({ pages: pageFailure === 'empty' ? [] : [{ id: 'page', name: 'Assigned Page' }] });
-        if (contacts) return Response.json({ items: [{ id: 'contact', psid: 'test-psid', name: 'Ada Contact', tags: [], last_inbound_at: new Date().toISOString() }], total: 1 });
+        if (contacts) return Response.json({ items: [{ id: 'contact', psid: 'test-psid', name: 'Ada Contact', tags: [], last_inbound_at: new Date().toISOString() }], total: url.includes('includeCount=false') ? null : 1 });
         if (url.startsWith('/api/tags')) return tagFailure ? Response.json({}, { status: 503 }) : Response.json({ items: [] });
         return Response.json({ templates: [], items: [] });
     }));
@@ -111,6 +111,7 @@ describe.each([['Contacts', ContactsPage], ['7-day contacts', SevenDayContactsPa
         contactFailure = '';
         await retry('Retry loading contacts');
         expect(text()).toContain('Ada Contact');
+        if (component === SevenDayContactsPage) expect(button('Select all 1 matching')?.props.disabled).toBe(false);
     });
 
     it('keeps a tag-service failure visible while contacts load and allows retry', async () => {
