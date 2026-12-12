@@ -49,9 +49,9 @@ function createFilterableQuery(rows: Row[]) {
             return builder;
         }),
         order: vi.fn(() => builder),
-        range: vi.fn(() => {
+        range: vi.fn((from: number, to: number) => {
             const data = applyFilters();
-            return Promise.resolve({ data, error: null, count: data.length });
+            return Promise.resolve({ data: data.slice(from, to + 1), error: null, count: data.length });
         }),
         single: vi.fn(() => {
             const data = applyFilters();
@@ -118,6 +118,22 @@ function createSupabaseMockForPost() {
 }
 
 describe('GET /api/tags', () => {
+    it('returns all readable filter options beyond one database page without exposing private tags', async () => {
+        mocks.getServerSession.mockResolvedValue({ user: { id: 'member' } });
+        const tags = Array.from({ length: 1001 }, (_, i) => ({
+            id: String(i), name: String(i), color: '#000', page_id: 'p', owner_type: 'page', owner_id: 'p'
+        }));
+        mocks.getSupabaseAdmin.mockReturnValue(createSupabaseMockForGet({
+            user_pages: [{ user_id: 'member', page_id: 'p' }],
+            tags: [...tags, { ...tags[0], id: 'private', owner_type: 'user', owner_id: 'other' },
+                { ...tags[0], id: 'legacy', page_id: null }]
+        }));
+        const response = await GET(createRequest('http://localhost/api/tags?pageId=p&view=filter-options'));
+        const { items } = await response.json();
+        expect(items).toHaveLength(1002);
+        expect(items).toContainEqual({ id: 'legacy', name: '0', color: '#000' });
+        expect(items).not.toContainEqual(expect.objectContaining({ id: 'private' }));
+    });
     beforeEach(() => {
         vi.clearAllMocks();
     });

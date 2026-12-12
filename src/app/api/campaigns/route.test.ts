@@ -342,6 +342,7 @@ describe('POST /api/campaigns', () => {
             messageText: 'Hello everyone',
             selectAll: true,
             selectedTagId: 'tag_1',
+            excludedContactIds: ['contact_1'],
             contactIds: []
         }));
         const body = await response.json();
@@ -353,6 +354,7 @@ describe('POST /api/campaigns', () => {
             expect.objectContaining({
                 p_page_id: 'page_1',
                 p_include_tag_ids: ['tag_1'],
+                p_excluded_contact_ids: ['contact_1'],
                 p_slice_limit: null
             })
         );

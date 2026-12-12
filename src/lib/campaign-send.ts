@@ -195,7 +195,7 @@ async function sendCampaignByIdImplementation({
         adaptive.intervalMs = Math.max(adaptive.intervalMs, budget.intervalMs);
         adaptive.deferGrowth(budget.growthAfter);
         if (budget.retryAt && Date.parse(budget.retryAt) > Date.now()) {
-            adaptive.pause(Date.parse(budget.retryAt) - Date.now());
+            adaptive.waitForSavedCooldown(Date.parse(budget.retryAt));
             pageRateLimited = true;
         }
     };
@@ -525,7 +525,17 @@ async function sendCampaignByIdImplementation({
         const learned = await reportPageDeliveryFeedback(supabase, pageLease.pageId, pageLease.owner);
         lastFeedbackAt = Date.now();
         adaptive = new AdaptiveDeliveryController(MAX_SEND_BATCH_SIZE, learned.concurrency, learned.intervalMs, learned.growthAfter);
-        if (learned.retryAt && Date.parse(learned.retryAt) > Date.now()) adaptive.pause(Date.parse(learned.retryAt) - Date.now());
+        if (learned.retryAt && Date.parse(learned.retryAt) > Date.now()) {
+            adaptive.waitForSavedCooldown(Date.parse(learned.retryAt));
+            const updated = await updateCampaignState(supabase, campaignId, {
+                status: dueAt ? 'scheduled' : 'sending',
+                next_attempt_at: learned.retryAt, updated_at: new Date().toISOString()
+            }, 'sending');
+            if (!updated) return await resolveStateConflict();
+            return { status: 200, body: { success: true, partial: true, queued: true, retryable: true,
+                processed: 0, nextAttemptAt: learned.retryAt,
+                message: 'Delivery will resume automatically after the saved cooldown.' } };
+        }
         let sendBatchSizeThisRun = adaptive.concurrency;
         const DELAY_BETWEEN_BATCHES = Math.max(0, delayBetweenBatchesMs || 0);
         const MAX_PROCESSING_TIME = Math.max(10000, Math.min(maxProcessingTimeMs || 240000, 270000));
@@ -968,7 +978,7 @@ async function sendCampaignByIdImplementation({
                     : null;
                 if (pageRateLimited && pageLease) {
                     await persistFeedback();
-                    const recovery = await releasePageDelivery(supabase, pageLease.pageId, pageLease.owner, true);
+                    const recovery = await releasePageDelivery(supabase, pageLease.pageId, pageLease.owner, adaptive?.providerLimited ?? true);
                     pageLease = null;
                     if (recovery) nextAttemptAt = recovery;
                 }
@@ -1145,7 +1155,7 @@ async function sendCampaignByIdImplementation({
             if (adaptive?.limited) pageRateLimited = true;
             try { await persistFeedback(); }
             catch (feedbackError) { console.error('Page delivery feedback could not be saved:', feedbackError); }
-            try { await releasePageDelivery(supabase, pageLease.pageId, pageLease.owner, pageRateLimited); }
+            try { await releasePageDelivery(supabase, pageLease.pageId, pageLease.owner, adaptive?.providerLimited ?? pageRateLimited); }
             catch (releaseError) { console.error('Page delivery lease release failed; the lease will expire:', releaseError); }
         }
         if (continuePageId && !pageRateLimited) {

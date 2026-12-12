@@ -54,6 +54,33 @@ it('keeps a foreground contact read active when the window regains focus', async
     expect(text()).toContain('Ada Contact');
 });
 
+it('clears the previous 7-day audience while an exclusion filter loads', async () => {
+    const normalFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, options) => {
+        if (String(url).startsWith('/api/tags?')) return Response.json({ items: [{ id: 'tag', name: 'VIP' }] });
+        if (String(url).includes('excludeTagIds=tag')) return new Promise<Response>(() => {});
+        return normalFetch(url, options);
+    });
+    await render(SevenDayContactsPage);
+    await retry('Select page');
+    expect(button('Clear')?.props.disabled).toBe(false);
+    const filters = screen!.root.findAllByType('input').filter(input => input.props.type === 'checkbox');
+    await act(async () => { filters[1].props.onChange({ target: { checked: true } }); });
+    expect(text()).not.toContain('Ada Contact');
+    expect(button('Clear')?.props.disabled).toBe(true);
+    expect(button('Select page')?.props.disabled).toBe(true);
+});
+
+it('clears selected recipients immediately when editing the 7-day search', async () => {
+    await render(SevenDayContactsPage);
+    await retry('Select page');
+    act(() => screen!.root.findByProps({ placeholder: 'Name' }).props.onChange({ target: { value: 'new' } }));
+    expect(button('Clear')?.props.disabled).toBe(true);
+    expect(button('Select page')?.props.disabled).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('search=new'))).toBe(true);
+});
+
 it('stops a bulk action when a later contact ID batch fails', async () => {
     const normalFetch = vi.mocked(fetch).getMockImplementation()!;
     const alert = vi.fn();

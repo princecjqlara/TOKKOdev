@@ -298,6 +298,8 @@ export async function POST(request: NextRequest) {
             !isLoop &&
             !useAiMessage
         ) {
+            const excludedContactIds = normalizeStringArray(body.excludedContactIds);
+            await assertContactsOnPage(supabase, pageId, excludedContactIds);
             const selectedTagId = typeof rawSelectedTagId === 'string' && rawSelectedTagId.trim()
                 ? rawSelectedTagId.trim()
                 : null;
@@ -313,7 +315,7 @@ export async function POST(request: NextRequest) {
                     p_search: null,
                     p_include_tag_ids: selectedTagId ? [selectedTagId] : [],
                     p_exclude_tag_ids: [],
-                    p_excluded_contact_ids: [],
+                    p_excluded_contact_ids: excludedContactIds,
                     p_date_from: null,
                     p_date_to: null,
                     p_date_filter_mode: 'include',
