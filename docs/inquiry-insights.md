@@ -47,3 +47,10 @@ The standalone SQL verifier uses the optional existing PGlite install under igno
 Vercel runs the complete unit regression gate with production credentials removed from the test subprocess before compiling the production app. `env:check:vercel` also checks the new storage/view columns, so an omitted insight migration blocks future verification instead of being mistaken for an empty report.
 
 API: `GET /api/pages/{pageId}/insights?from=YYYY-MM-DD&to=YYYY-MM-DD&kind=all&horizon=24`. `kind` may be `new_contact` or `returning_contact`; horizon may be 24 or 168 hours. Page managers can PATCH the same endpoint with `returning_after_days` and `response_sla_minutes`. Reports use the versioned `tokko-inquiry-v1` definition and expose their as-of time and filters. Cross-Page access, cross-origin writes and malformed filters are rejected.
+## Inquiry storage after 13 December 2026
+
+Migration `20261213_001` stores the provider message ID once. The unique constraint on `(page_id, message_id)` protects retries, including a saved-history scan that encounters a message already recorded by the webhook. Use these two columns for indexed SQL lookups. Existing PostgREST clients can explicitly select the computed field `event_key`. SQL readers can select `public.event_key(e)` for an inquiry row aliased as `e`.
+
+The migration checks every existing key before changing the schema and stops if a key cannot be reconstructed. The performance SQL suite checks that replay preserves a single inquiry and that existing episode results survive the change.
+
+Run `node --env-file=.env.local scripts/audit-database-usage.mjs --expected-project ucirfbweulbvjxmvtiox` to see remaining bytes to the configured limit and compare table and index sizes across private audit receipts.

@@ -15,6 +15,27 @@ export async function verifyResumableMessagingScan(db, page, owner, contact) {
  UPDATE pages SET messaging_auto_tag_owner='${owner}',messaging_auto_tag_lease_until=now()+interval '1 minute' WHERE id='${page}';
  UPDATE tokko_insight_settings SET started_at=now()-interval '1 day',invalid_events=0,historical_events_ignored=0 WHERE page_id='${page}';`);
  await db.exec(fs.readFileSync('database/migration_resumable_messaging_scan.sql','utf8'));
+ const compactKeys = fs.readFileSync('database/migration_compact_inquiry_keys.sql','utf8');
+ const episodes = () => db.query('SELECT * FROM tokko_inquiry_episode_facts ORDER BY episode_id');
+ const originalEpisodes = (await episodes()).rows;
+ const keys = (await db.query('SELECT id,event_key FROM tokko_inquiry_events ORDER BY id')).rows;
+ assert.ok(keys.length > 0);
+ await db.exec('BEGIN; SAVEPOINT prior_keys');
+ await db.query("UPDATE tokko_inquiry_events SET event_key='legacy-key' WHERE id=$1",[keys[0].id]);
+ const migrationBody = compactKeys.slice(compactKeys.indexOf('SET LOCAL'),compactKeys.lastIndexOf('COMMIT;'));
+ await assert.rejects(() => db.exec(migrationBody),/cannot be reconstructed/);
+ await db.exec('ROLLBACK TO prior_keys; COMMIT');
+ await db.exec(compactKeys);
+ await db.exec(compactKeys);
+ eq((await episodes()).rows,originalEpisodes);
+ eq((await db.query('SELECT id,e.event_key FROM tokko_inquiry_events e ORDER BY id')).rows,keys);
+ eq(await scalar("SELECT has_function_privilege('anon','event_key(tokko_inquiry_events)','EXECUTE') value"),false);
+ const replay = [{message_id:'compact-key-replay',kind:'inbound',source:'messenger',occurred_at:new Date().toISOString()}];
+ for (let attempt=0; attempt<2; attempt++) {
+  const result = await db.query('SELECT public.record_tokko_inquiry_events($1,$2,$3,false) value',[page,contact,JSON.stringify(replay)]);
+  eq(result.rows[0].value.accepted,1);
+ }
+ eq(await scalar("SELECT count(*)::int value FROM tokko_inquiry_events e WHERE e.event_key='message:compact-key-replay'"),1);
  const call = async (action,payload={},claim=owner) => (await db.query('SELECT messaging_scan_checkpoint($1,$2,$3,$4) value',
   [page,claim,action,JSON.stringify(payload)])).rows[0].value;
  for (const role of ['anon','authenticated']) {
