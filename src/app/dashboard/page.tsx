@@ -48,25 +48,38 @@ export default function DashboardPage() {
         if (!selectedPageId || typeof document === 'undefined') return;
         const controller = new AbortController();
         let refreshing = false;
+        let nextPollAt = 0;
         setLatestBulk(null);
         setLatestBulkError(null);
         const refresh = async () => {
-            if (refreshing) return;
+            if (refreshing || document.hidden || controller.signal.aborted) return;
             refreshing = true;
+            const startedAt = Date.now();
             try {
                 const data = await requestWithTimeout(async signal => {
                     const response = await fetch(`/api/campaigns?pageId=${selectedPageId}&pageSize=1&latestBulk=true&includeCount=false`, { signal });
                     if (!response.ok) throw new Error('Latest bulk results could not be refreshed.');
                     return response.json();
                 }, 12_000, 'Latest bulk results timed out.', controller.signal);
-                if (!controller.signal.aborted) { setLatestBulk(data.items?.[0] || null); setLatestBulkError(null); }
+                if (!controller.signal.aborted) {
+                    const latest: Campaign | null = data.items?.[0] || null;
+                    setLatestBulk(latest);
+                    setLatestBulkError(null);
+                    if (latest === null || latest.status === 'completed' || latest.status === 'cancelled') {
+                        nextPollAt = startedAt + 60_000;
+                    } else {
+                        nextPollAt = 0;
+                    }
+                }
             } catch {
+                nextPollAt = 0;
                 if (!controller.signal.aborted) setLatestBulkError('Latest bulk results could not be refreshed. Retrying automatically.');
             } finally { refreshing = false; }
         };
         void refresh();
-        const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 15_000);
-        return () => { controller.abort(); window.clearInterval(timer); };
+        const timer = window.setInterval(() => { if (Date.now() >= nextPollAt) void refresh(); }, 15_000);
+        window.addEventListener('focus', refresh);
+        return () => { controller.abort(); window.clearInterval(timer); window.removeEventListener('focus', refresh); };
     }, [selectedPageId]);
 
     const fetchPages = async () => {

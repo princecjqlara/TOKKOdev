@@ -43,6 +43,25 @@ export async function processResumableMessagingScan(db: ReturnType<typeof getSup
             limit: Math.max(1, Math.min(10, Math.floor(conversationLimit))), after: page.messaging_auto_tag_cursor,
             sinceTimestamp: since, signal
         });
+        if (batch.conversations.length === 0 && !batch.nextCursor && page.messaging_auto_tag_scan_started_at) {
+            signal.throwIfAborted();
+            // There is no saved batch or remaining history. Match the claimed scan before releasing it.
+            const { data, error } = await databaseRequest(db.from('pages').update({
+                messaging_auto_tag_checked_at: page.messaging_auto_tag_scan_started_at,
+                messaging_auto_tag_cursor: null,
+                messaging_auto_tag_scan_started_at: null,
+                messaging_auto_tag_owner: null,
+                messaging_auto_tag_lease_until: null,
+                messaging_auto_tag_last_error: null,
+                messaging_auto_tag_attempted_at: 'now'
+            }).eq('id', page.id).eq('messaging_auto_tag_enabled', true)
+                .eq('messaging_auto_tag_owner', owner).gt('messaging_auto_tag_lease_until', 'now')
+                .eq('messaging_auto_tag_scan_started_at', page.messaging_auto_tag_scan_started_at)
+                .select('id').maybeSingle());
+            if (error) throw error;
+            if (!data) throw new Error('Stale messaging scan lease');
+            return { pages: 1, pageId: page.id, conversations: 0, tagged: 0, more: false };
+        }
         state = await checkpoint('start', { since, next_cursor: batch.nextCursor, conversations: batch.conversations.map(conversation => {
             const participants = conversation.participants?.data?.filter(p => p.id !== page.fb_page_id) || [];
             return { id: conversation.id, psid: participants.length === 1 ? participants[0].id : null, done: participants.length !== 1 };

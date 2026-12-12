@@ -26,6 +26,34 @@ const response = (next?: string) => ({ ok: true, status: 200, json: async () => 
     { id: 'message', created_time: '2026-12-03T00:00:00Z', from: { id: 'customer' }, message: 'private customer text' }
 ], paging: next ? { next: `https://graph.facebook.com/v21.0/thread/messages?after=${next}&access_token=secret` } : undefined }) });
 describe('durable history slices', () => {
+    it.each([true, false])('finishes an empty final page only with the current lease (matched=%s)', async matched => {
+        const f = fixture();
+        mocks.batch.mockResolvedValue({ conversations: [], nextCursor: null });
+        const update = {
+            eq: vi.fn().mockReturnThis(), gt: vi.fn().mockReturnThis(), select: vi.fn().mockReturnThis(),
+            maybeSingle: vi.fn().mockResolvedValue({ data: matched ? { id: page.id } : null, error: null })
+        };
+        const table = { update: vi.fn(() => update) };
+        const result = processResumableMessagingScan({ rpc: f.rpc, from: () => table } as any, page, 'owner',
+            new AbortController().signal, Date.now() + 18000);
+        if (matched) await expect(result).resolves.toMatchObject({ conversations: 0, more: false });
+        else await expect(result).rejects.toThrow('Stale messaging scan lease');
+        expect(table.update).toHaveBeenCalledWith(expect.objectContaining({
+            messaging_auto_tag_checked_at: page.messaging_auto_tag_scan_started_at,
+            messaging_auto_tag_owner: null, messaging_auto_tag_cursor: null
+        }));
+        expect(update.eq).toHaveBeenCalledWith('messaging_auto_tag_owner', 'owner');
+        expect(update.eq).toHaveBeenCalledWith('messaging_auto_tag_enabled', true);
+        expect(update.gt).toHaveBeenCalledWith('messaging_auto_tag_lease_until', 'now');
+        expect(f.rpc.mock.calls.map(([,args]) => args.p_action)).toEqual(['load']);
+    });
+    it('keeps the checkpoint path when an empty provider page has another cursor', async () => {
+        const f = fixture();
+        mocks.batch.mockResolvedValue({ conversations: [], nextCursor: 'next' });
+        await f.run();
+        expect(f.rpc.mock.calls.map(([,args]) => args.p_action)).toEqual(['load', 'start', 'finish']);
+        expect(f.rpc.mock.calls[1][1].p_payload.next_cursor).toBe('next');
+    });
     it('yields beyond ten pages and resumes without refetching the outer conversation batch', async () => {
         const f = fixture();let count = 0;
         f.fetch.mockImplementation(async () => response(++count < 12 ? `cursor-${count}` : undefined));
