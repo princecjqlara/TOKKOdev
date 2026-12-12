@@ -33,12 +33,27 @@ async function main() {
         await db.query('BEGIN READ ONLY');
         await db.query("SET LOCAL statement_timeout='8s'");
         report.stage = 'database_size';
-        report.database = (await db.query('SELECT pg_database_size(current_database()) AS bytes, pg_size_pretty(pg_database_size(current_database())) AS size')).rows[0];
+        report.database = (await db.query('WITH measured AS MATERIALIZED (SELECT pg_database_size(current_database()) AS bytes) SELECT bytes, pg_size_pretty(bytes) AS size FROM measured')).rows[0];
+        const config = await db.query("SELECT to_regclass('app_private.database_maintenance_config') AS table_name");
+        if (config.rows[0].table_name) {
+            const { rows } = await db.query('SELECT warning_database_bytes, critical_database_bytes FROM app_private.database_maintenance_config WHERE id = 1');
+            if (rows.length) {
+                const bytes = Number(report.database.bytes);
+                const warning = Number(rows[0].warning_database_bytes);
+                const critical = Number(rows[0].critical_database_bytes);
+                report.database.capacity = {
+                    status: bytes >= critical ? 'critical' : bytes >= warning ? 'warning' : 'healthy',
+                    warningBytes: warning, criticalBytes: critical,
+                    bytesOverCritical: Math.max(0, bytes - critical),
+                    bytesUntilCritical: Math.max(0, critical - bytes)
+                };
+            }
+        }
         report.stage = 'table_metadata';
         report.largestTables = (await db.query(`SELECT s.schemaname AS schema,s.relname AS table,
             pg_total_relation_size(s.relid) AS total_bytes,pg_relation_size(s.relid) AS heap_bytes,pg_indexes_size(s.relid) AS index_bytes,
             s.n_live_tup AS estimated_rows,s.n_dead_tup AS estimated_dead_rows,s.seq_scan,s.idx_scan,s.n_tup_ins,s.n_tup_upd,s.n_tup_del
-            FROM pg_stat_user_tables s WHERE s.schemaname IN('public','app_private')
+            FROM pg_stat_user_tables s WHERE s.schemaname IN('public','app_private','cron','net')
             ORDER BY pg_total_relation_size(s.relid) DESC LIMIT 30`)).rows;
         report.stage = 'connection_metadata';
         report.connections = (await db.query(`SELECT state,count(*)::int AS count FROM pg_stat_activity
@@ -47,7 +62,7 @@ async function main() {
         const cron = (await db.query("SELECT to_regclass('cron.job') IS NOT NULL AS available")).rows[0].available;
         if (cron) report.schedules = (await db.query('SELECT jobname,schedule,active FROM cron.job ORDER BY jobname LIMIT 50')).rows;
         await db.query('ROLLBACK');
-        report.passed = true;
+        report.passed = report.database.capacity?.status !== 'critical';
         report.stage = 'complete';
     } catch (error) {
         // Closing the client also ends its read-only transaction. Avoid issuing
