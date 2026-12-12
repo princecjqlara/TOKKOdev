@@ -38,6 +38,35 @@ export async function verifyResumableMessagingScan(db, page, owner, contact) {
  eq(await scalar("SELECT count(*)::int value FROM tokko_inquiry_events e WHERE e.event_key='message:compact-key-replay'"),1);
  const call = async (action,payload={},claim=owner) => (await db.query('SELECT messaging_scan_checkpoint($1,$2,$3,$4) value',
   [page,claim,action,JSON.stringify(payload)])).rows[0].value;
+ await db.exec(fs.readFileSync('database/migration_skip_expired_orphan_imports.sql','utf8'));
+ await db.exec('BEGIN');
+ await db.query("UPDATE tokko_insight_settings SET started_at=now()-interval '30 days' WHERE page_id=$1",[page]);
+ const isolated = (await db.query("INSERT INTO contacts(page_id,psid,last_inbound_at) VALUES($1,'old-history',now()) RETURNING id",[page])).rows[0].id;
+ const daysAgo = days => new Date(Date.now()-days*86400000).toISOString();
+ const historical = (message_id,kind,days) => ({message_id,kind,source:'messenger',collector:'saved_history',occurred_at:daysAgo(days)});
+ const record = async events => (await db.query('SELECT record_tokko_inquiry_events($1,$2,$3,false) result',
+  [page,isolated,JSON.stringify(events)])).rows[0].result;
+ const countMessage = async mid => (await db.query('SELECT count(*)::int n FROM tokko_inquiry_events WHERE page_id=$1 AND message_id=$2',[page,mid])).rows[0].n;
+ const orphan = historical('old-orphan','outbound',12);
+ for(let i=0;i<2;i++) eq((await record([orphan])).accepted,0);
+ eq(await countMessage(orphan.message_id),0);
+ eq((await record([historical('recent-orphan','outbound',2)])).accepted,1);
+ eq((await record([{...orphan,message_id:'webhook',collector:undefined}])).accepted,1);
+ eq((await record([{...orphan,message_id:'manual',source:'manual'}])).accepted,1);
+ eq((await record([{...orphan,message_id:'stage',kind:'stage',stage:'converted'}])).accepted,1);
+ eq((await record([historical('later-inbound','inbound',10),orphan])).accepted,1);
+ eq(await countMessage(orphan.message_id),0);
+ // A newer echo can arrive before its older inbound in one batch or on two scan pages.
+ await call('start',{since:daysAgo(20),next_cursor:null,conversations:[{id:'old-thread',psid:'old-history'}]});
+ await call('history',{conversation_id:'old-thread',revision:0,events:[orphan],continuation:'older',done:false});
+ eq(await countMessage(orphan.message_id),0);
+ await call('history',{conversation_id:'old-thread',revision:1,events:[historical('earlier-inbound','inbound',13)],done:true});
+ eq(await countMessage(orphan.message_id),1);
+ const reverse = [historical('reverse-echo','outbound',15),historical('reverse-inbound','inbound',16)];
+ eq((await record(reverse)).accepted,2);
+ eq((await record(reverse)).accepted,2);
+ eq(await countMessage('reverse-echo'),1);
+ await db.exec('ROLLBACK');
  for (const role of ['anon','authenticated']) {
   eq(await scalar(`SELECT has_function_privilege('${role}','messaging_scan_checkpoint(uuid,uuid,text,jsonb)','execute') value`),false);
  }

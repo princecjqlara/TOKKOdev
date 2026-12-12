@@ -53,4 +53,6 @@ Migration `20261213_001` stores the provider message ID once. The unique constra
 
 The migration checks every existing key before changing the schema and stops if a key cannot be reconstructed. The performance SQL suite checks that replay preserves a single inquiry and that existing episode results survive the change.
 
+Migration `20261213_002` applies the existing seven-day orphan rule when importing Messenger history. An old outbound echo qualifies when its contact has an inbound inquiry on the same Page at or before the echo. A resumable scan keeps a skipped echo in its conversation checkpoint so that an older inbound on the next history page can still qualify it. Webhook ingestion, recent echoes, stage events and attributed replies keep their existing behavior.
+
 Run `node --env-file=.env.local scripts/audit-database-usage.mjs --expected-project ucirfbweulbvjxmvtiox` to see remaining bytes to the configured limit and compare table and index sizes across private audit receipts.
