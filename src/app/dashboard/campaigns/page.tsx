@@ -11,9 +11,11 @@ import Modal from '@/components/Modal';
 import { Campaign, Page, Contact, PaginatedResponse } from '@/types';
 import { getCampaignMessagePreview } from '@/lib/campaign-message-sequence';
 import { getCampaignDeliveryState } from '@/lib/campaign-delivery-state';
-import { runCampaignDelivery } from '@/lib/campaign-delivery-client';
+import { formatCampaignRetry, runCampaignDelivery } from '@/lib/campaign-delivery-client';
 import { getCampaignRecoveryUrl } from '@/lib/campaign-recovery';
 import { requestWithTimeout } from '@/lib/request-timeout';
+import { readBulkContactIds } from '@/lib/bulk-contact-ids';
+import { readJson } from '@/lib/read-json';
 import { createRequestGate } from '@/lib/request-gate';
 import {
     UTILITY_TEMPLATES,
@@ -202,6 +204,8 @@ export default function CampaignsPage() {
     const [pages, setPages] = useState<Page[]>([]);
     const [selectedPageId, setSelectedPageId] = useState<string | null>(null);
     const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+    const contactRequests = useRef(createRequestGate());
+    const [contactListError, setContactListError] = useState(false);
     const campaignRequests = useRef(createRequestGate());
     const deliveryController = useRef<AbortController | null>(null);
     const automaticRecoveries = useRef(new Set<string>());
@@ -251,8 +255,13 @@ export default function CampaignsPage() {
     const [contactsPage, setContactsPage] = useState(1);
     const [contactsTotal, setContactsTotal] = useState(0);
     const [tags, setTags] = useState<{ id: string; name: string; color: string }[]>([]);
+    const tagRequests = useRef(createRequestGate());
+    const [tagListError, setTagListError] = useState(false);
     const [selectedTagFilter, setSelectedTagFilter] = useState('');
     const [isSelectAllMode, setIsSelectAllMode] = useState(false);
+    const [excludedContactIds, setExcludedContactIds] = useState<Set<string>>(new Set());
+    const recipientCount = isSelectAllMode ? Math.max(0, contactsTotal - excludedContactIds.size) : selectedContactIds.size;
+    const isRecipientSelected = (id: string) => isSelectAllMode ? !excludedContactIds.has(id) : selectedContactIds.has(id);
     const [deliveryMode, setDeliveryMode] = useState<'now' | 'schedule'>('now');
     const [scheduledAt, setScheduledAt] = useState('');
     const [useBestTimeTomorrow, setUseBestTimeTomorrow] = useState(false);
@@ -431,10 +440,15 @@ export default function CampaignsPage() {
     const fetchContacts = async (tagFilter = selectedTagFilter, targetPage = contactsPage) => {
         if (!selectedPageId) return;
 
+        const token = contactRequests.current.next();
+        setContacts([]);
+        setContactsTotal(0);
+        setContactListError(false);
         try {
             const params = new URLSearchParams({
                 page: targetPage.toString(),
                 pageSize: '50',
+                includeTags: 'false',
                 sendable: 'true'
             });
 
@@ -443,24 +457,29 @@ export default function CampaignsPage() {
                 params.set('tagId', tagFilter);
             }
 
-            const res = await fetch(`/api/pages/${selectedPageId}/contacts?${params}`);
-            const data: PaginatedResponse<Contact> = await res.json();
+            const data = await readJson<PaginatedResponse<Contact>>(
+                `/api/pages/${selectedPageId}/contacts?${params}`, 'Could not load matching recipients.');
+            if (!contactRequests.current.isLatest(token)) return;
+            if (!Array.isArray(data.items)) throw new Error('Invalid contact list');
 
             setContacts(data.items || []);
             setContactsTotal(data.total || 0);
         } catch (error) {
-            console.error('Error fetching contacts:', error);
+            if (contactRequests.current.isLatest(token)) setContactListError(true);
         }
     };
 
     const fetchTags = async () => {
         if (!selectedPageId) return;
+        const token = tagRequests.current.next();
+        setTagListError(false);
         try {
-            const res = await fetch(`/api/tags?pageId=${selectedPageId}`);
-            const data = await res.json();
-            setTags(data.items || data.tags || []);
-        } catch (error) {
-            console.error('Error fetching tags:', error);
+            const data = await readJson<{ items: typeof tags }>(
+                `/api/tags?scope=all&pageId=${selectedPageId}&view=filter-options`, 'Could not load tag filters.');
+            if (!Array.isArray(data.items)) throw new Error('Invalid tag list');
+            if (tagRequests.current.isLatest(token)) setTags(data.items);
+        } catch {
+            if (tagRequests.current.isLatest(token)) setTagListError(true);
         }
     };
 
@@ -710,6 +729,7 @@ export default function CampaignsPage() {
         setAiPrompt('');
         setUseAiMessage(false);
         setSelectedTagFilter('');
+        setExcludedContactIds(new Set());
         setIsSelectAllMode(false);
         setDeliveryMode('now');
         setScheduledAt('');
@@ -729,9 +749,9 @@ export default function CampaignsPage() {
         if (selectedPageId) {
             setCampaignMediaUrl(window.localStorage.getItem(getPageMediaDraftStorageKey(selectedPageId)) || '');
         }
-        await Promise.all([fetchContacts('', 1), fetchTags()]);
-        fetchTemplates();
+        setTags([]);
         setShowCreateModal(true);
+        await Promise.all([fetchContacts('', 1), fetchTags(), fetchTemplates()]);
     };
 
     const handleSubmitTemplates = async () => {
@@ -786,7 +806,7 @@ export default function CampaignsPage() {
         const usesDynamicAudience = !isLoop && audienceMode === 'dynamic';
         const hasRecipients = usesDynamicAudience
             ? true
-            : (isSelectAllMode ? contactsTotal > 0 : selectedContactIds.size > 0);
+            : recipientCount > 0;
         const cleanedMessageParts = messageParts
             .map((part, index) => ({
                 index,
@@ -850,30 +870,9 @@ export default function CampaignsPage() {
                 !resolvedScheduledAt;
 
             if (!usesDynamicAudience && isSelectAllMode && !useDatabaseSelectAll) {
-                // Supabase caps a single query at 1000 rows, so paginate through
-                // every page of contacts to gather all IDs when "Select All" is used.
-                const PAGE_SIZE = 1000;
-                const collected: string[] = [];
-                let currentPage = 1;
-                while (true) {
-                    const params = new URLSearchParams({
-                        page: currentPage.toString(),
-                        pageSize: PAGE_SIZE.toString(),
-                        sendable: 'true'
-                    });
-                    if (selectedTagFilter) {
-                        params.set('tagId', selectedTagFilter);
-                    }
-                    const res = await fetch(`/api/pages/${selectedPageId}/contacts?${params}`);
-                    const data: PaginatedResponse<Contact> = await res.json();
-                    const items = data.items || [];
-                    for (const c of items) collected.push(c.id);
-
-                    const total = data.total ?? collected.length;
-                    if (items.length < PAGE_SIZE || collected.length >= total) break;
-                    currentPage++;
-                }
-                contactIds = collected;
+                const filters = new URLSearchParams({ sendable: 'true' });
+                if (selectedTagFilter) filters.set('tagId', selectedTagFilter);
+                contactIds = await readBulkContactIds(selectedPageId, filters, excludedContactIds);
             }
 
             const useTemplateInPayload = !isLoop && !useAiMessage && messageMode === 'template' && cleanedMessageParts.length > 0;
@@ -940,6 +939,7 @@ export default function CampaignsPage() {
                     messageParts: (isLoop || useAiMessage) ? undefined : payloadMessageParts,
                     contactIds,
                     selectAll: useDatabaseSelectAll,
+                    excludedContactIds: useDatabaseSelectAll ? [...excludedContactIds] : undefined,
                     selectedTagId: useDatabaseSelectAll && selectedTagFilter ? selectedTagFilter : undefined,
                     scheduledAt: resolvedScheduledAt,
                     useBestTime: usesBestTimeTomorrow,
@@ -1040,12 +1040,13 @@ export default function CampaignsPage() {
                 signal: controller.signal,
                 initial: campaign.status === 'sending' ? {
                     queued: true, sent: campaign.sent_count, failed: campaign.failed_count,
+                    nextAttemptAt: campaign.next_attempt_at,
                     remaining: Math.max(0, campaign.total_recipients - campaign.sent_count - campaign.failed_count)
                 } : undefined,
                 expectedUpdatedAt: campaign.updated_at,
                 onProgress: progress => setSendingProgress(
                     `${progress.sent ?? 0} sent, ${progress.failed ?? 0} failed, ${progress.remaining ?? 0} pending.` +
-                    (progress.retryable ? ' Waiting to retry automatically.' : '')
+                    formatCampaignRetry(progress)
                 )
             });
             const sent = data.sent ?? 0;
@@ -1147,25 +1148,13 @@ export default function CampaignsPage() {
     };
 
     const toggleContactSelection = (contactId: string) => {
-        const newSelected = new Set(selectedContactIds);
-        if (newSelected.has(contactId)) {
-            newSelected.delete(contactId);
-        } else {
-            newSelected.add(contactId);
-        }
-        setSelectedContactIds(newSelected);
-    };
-
-    const selectAllContacts = () => {
-        if (contacts.every(c => selectedContactIds.has(c.id))) {
-            const newSelected = new Set(selectedContactIds);
-            contacts.forEach(c => newSelected.delete(c.id));
-            setSelectedContactIds(newSelected);
-        } else {
-            const newSelected = new Set(selectedContactIds);
-            contacts.forEach(c => newSelected.add(c.id));
-            setSelectedContactIds(newSelected);
-        }
+        const update = isSelectAllMode ? setExcludedContactIds : setSelectedContactIds;
+        update(current => {
+            const next = new Set(current);
+            if (next.has(contactId)) next.delete(contactId);
+            else next.add(contactId);
+            return next;
+        });
     };
 
     const getStatusBadge = (campaign: Campaign) => {
@@ -1537,6 +1526,7 @@ export default function CampaignsPage() {
                 title="Create Campaign"
                 size="xl"
             >
+                {tagListError && <p role="alert">Could not load tag filters. <button type="button" onClick={fetchTags}>Retry</button></p>}
                 <div className="space-y-6 mb-6">
                     <div>
                         <label className="label-wireframe">Campaign Name</label>
@@ -2300,7 +2290,7 @@ export default function CampaignsPage() {
                         <div>
                         <div className="flex items-center justify-between mb-3">
                             <label className="label-wireframe mb-0">
-                                Select Recipients ({isSelectAllMode ? contactsTotal : selectedContactIds.size})
+                                Select Recipients ({recipientCount})
                             </label>
                             <div className="flex items-center gap-2">
                                 {/* Tag Filter */}
@@ -2308,6 +2298,7 @@ export default function CampaignsPage() {
                                     value={selectedTagFilter}
                                     onChange={(e) => {
                                         setSelectedTagFilter(e.target.value);
+                                        setExcludedContactIds(new Set());
                                         setContactsPage(1);
                                         setSelectedContactIds(new Set());
                                         setIsSelectAllMode(false);
@@ -2323,17 +2314,11 @@ export default function CampaignsPage() {
                                     ))}
                                 </select>
                                 {/* Select All */}
-                                <button
+                                <button disabled={contactsTotal === 0}
                                     onClick={() => {
-                                        if (isSelectAllMode) {
-                                            setIsSelectAllMode(false);
-                                            setSelectedContactIds(new Set());
-                                        } else {
-                                            setIsSelectAllMode(true);
-                                            // Add all currently visible contacts
-                                            const allIds = new Set(contacts.map(c => c.id));
-                                            setSelectedContactIds(allIds);
-                                        }
+                                        setIsSelectAllMode(!isSelectAllMode);
+                                        setSelectedContactIds(new Set());
+                                        setExcludedContactIds(new Set());
                                     }}
                                     className="text-xs font-bold uppercase underline hover:text-gray-600 whitespace-nowrap"
                                 >
@@ -2341,9 +2326,10 @@ export default function CampaignsPage() {
                                 </button>
                             </div>
                         </div>
+                        {contactListError && <p role="alert">Could not load matching recipients. <button type="button" onClick={() => fetchContacts()}>Retry</button></p>}
                         {isSelectAllMode && (
                             <div className="bg-green-50 border border-green-300 p-2 mb-2 text-xs font-mono text-green-800">
-                                ✓ All {contactsTotal} contacts{selectedTagFilter ? ' with this tag' : ''} will be added to the campaign
+                                ✓ {recipientCount} contacts{selectedTagFilter ? ' with this tag' : ''} will be added to the campaign
                             </div>
                         )}
                         <div className="max-h-64 overflow-y-auto border border-black p-2 space-y-1">
@@ -2351,13 +2337,13 @@ export default function CampaignsPage() {
                                 <button
                                     key={contact.id}
                                     onClick={() => toggleContactSelection(contact.id)}
-                                    className={`w-full flex items-center justify-between p-3 border border-transparent hover:bg-gray-50 transition-colors ${selectedContactIds.has(contact.id)
+                                    className={`w-full flex items-center justify-between p-3 border border-transparent hover:bg-gray-50 transition-colors ${isRecipientSelected(contact.id)
                                         ? 'bg-gray-100 border-black'
                                         : ''
                                         }`}
                                 >
                                     <span className="font-bold uppercase text-sm">{contact.name || 'Unknown'}</span>
-                                    {selectedContactIds.has(contact.id) && (
+                                    {isRecipientSelected(contact.id) && (
                                         <CheckCircle className="w-4 h-4 text-black" />
                                     )}
                                 </button>
@@ -2419,8 +2405,7 @@ export default function CampaignsPage() {
                             (!isLoop && !useAiMessage && campaignMediaEnabled && messageMode === 'freeform' && freeformWrapper === 'none') ||
                             (!isLoop && !useAiMessage && campaignMediaEnabled && messageMode === 'template' && !selectedMessagePartTemplatesCanSend) ||
                             ((isLoop || audienceMode === 'specific') &&
-                                ((!isSelectAllMode && selectedContactIds.size === 0) ||
-                                    (isSelectAllMode && contactsTotal === 0))) ||
+                                recipientCount === 0) ||
                             (scheduleNeedsSpecificTime && (recurrence === 'daily' ? !dailySendTime : !scheduledAt)) ||
                             (!isLoop && audienceMode === 'dynamic' && deliveryMode !== 'schedule')
                         }

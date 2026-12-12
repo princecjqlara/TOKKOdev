@@ -41,6 +41,20 @@ describe('automatic bulk delivery continuation', () => {
         expect(progress).toHaveBeenCalledWith(expect.objectContaining({ retryable: true }));
     });
 
+    it('reopens a saved queue during cooldown and resumes at its retry time', async () => {
+        const nextAttemptAt = new Date(Date.now() + 60_000).toISOString();
+        const fetch = vi.fn().mockResolvedValue(Response.json(done));
+        vi.stubGlobal('fetch', fetch);
+        const onProgress = vi.fn();
+        const pending = runCampaignDelivery('saved', { initial: { queued: true, nextAttemptAt }, onProgress });
+        expect(onProgress).toHaveBeenCalledWith(expect.objectContaining({ retryable: true, nextAttemptAt }));
+        await vi.advanceTimersByTimeAsync(59_999);
+        expect(fetch).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await pending).toMatchObject(done);
+        expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
     it.each(['fetch', 'body'])('bounds a stalled %s and automatically retries the saved queue', async stage => {
         let stalledSignal: AbortSignal | undefined;
         const fetch = vi.fn().mockImplementationOnce((_url, init) => {

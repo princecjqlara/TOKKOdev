@@ -36,6 +36,7 @@ function createSupabaseMock(
         deliveryBatchSize?: number;
         deliveryIntervalMs?: number;
         deliveryGrowthAfter?: string;
+        deliveryRetryAt?: string;
         claimError?: unknown;
         claimStalls?: boolean;
         progressStallsOnce?: boolean;
@@ -128,7 +129,7 @@ function createSupabaseMock(
         if (name === 'release_page_campaign_delivery') return { data: null, error: null };
         if (name === 'report_page_campaign_delivery_feedback') return { data: { owned: true,
             concurrency: args.p_concurrency ?? options.deliveryBatchSize ?? 10,
-            interval_ms: args.p_interval_ms ?? options.deliveryIntervalMs ?? 0, retry_at: null,
+            interval_ms: args.p_interval_ms ?? options.deliveryIntervalMs ?? 0, retry_at: options.deliveryRetryAt || null,
             growth_after: options.deliveryGrowthAfter || null }, error: null };
         if (name === 'claim_campaign_recipients') {
             claimRpc(args);
@@ -595,6 +596,17 @@ describe('sendCampaignById', () => {
         }));
         expect(supabase.campaignRecord.next_attempt_at).toBeNull();
         expect(sendMessage).not.toHaveBeenCalled();
+    });
+
+    it('queues an inherited cooldown without claiming recipients or recording another throttle', async () => {
+        const retryAt = new Date(Date.now() + 90_000).toISOString();
+        const supabase = createSupabaseMock('sending', { deliveryRetryAt: retryAt, remainingPendingCount: 3 });
+        const result = await sendCampaignById({ campaignId: 'campaign_1', supabase: supabase as never, backgroundOnly: true });
+        expect(result.body).toMatchObject({ queued: true, nextAttemptAt: retryAt, processed: 0 });
+        expect(supabase.campaignRecord.next_attempt_at).toBe(retryAt);
+        expect(supabase.claimRpc).not.toHaveBeenCalled();
+        expect(supabase.rpc).toHaveBeenCalledWith('release_page_campaign_delivery', expect.objectContaining({ p_rate_limited: false }));
+        expect(supabase.rpc).not.toHaveBeenCalledWith('report_page_campaign_delivery_feedback', expect.objectContaining({ p_rate_limited: true }));
     });
 
     it('does not erase a concurrent provider cooldown while waiting for a busy Page', async () => {

@@ -305,28 +305,6 @@ async function getBulkScheduleStatus(
     };
 }
 
-async function getTaggedContactIdSet(
-    supabase: ReturnType<typeof getSupabaseAdmin>,
-    pageId: string,
-    tagIds: string[]
-) {
-    if (tagIds.length === 0) return null;
-
-    const rows = await fetchAllSupabaseRows<{ contact_id?: string | null }>(
-        supabase
-            .from('contact_tags')
-            .select('contact_id, contacts!inner(page_id)')
-            .in('tag_id', tagIds)
-            .eq('contacts.page_id', pageId)
-    );
-
-    return new Set(
-        rows
-            .map((row) => row.contact_id)
-            .filter((contactId): contactId is string => typeof contactId === 'string' && contactId.trim() !== '')
-    );
-}
-
 async function resolveAllMatchingContactIds({
     supabase,
     pageId,
@@ -345,13 +323,18 @@ async function resolveAllMatchingContactIds({
     const dateTo = normalizeDateFilter(filters.dateTo);
     const dateFilterMode = normalizeDateFilterMode(filters.dateFilterMode);
 
+    const columns = ['id', includeTagIds.length && 'included_tag_filter:contact_tags!inner()',
+        excludeTagIds.length && 'excluded_tag_filter:contact_tags!left()'].filter(Boolean).join(',');
     let query = supabase
         .from('contacts')
-        .select('id')
+        .select(columns as 'id')
         .eq('page_id', pageId)
         .not('psid', 'is', null)
         .neq('psid', '')
-        .order('last_interaction_at', { ascending: false, nullsFirst: false });
+        .order('last_interaction_at', { ascending: false, nullsFirst: false }).order('id');
+
+    if (includeTagIds.length) query = query.in('included_tag_filter.tag_id', includeTagIds);
+    if (excludeTagIds.length) query = query.in('excluded_tag_filter.tag_id', excludeTagIds).is('excluded_tag_filter', null);
 
     if (search) {
         query = query.ilike('name', `%${search}%`);
@@ -386,12 +369,7 @@ async function resolveAllMatchingContactIds({
         }
     }
 
-    const [contactRows, includeTagSet, excludeTagSet] = await Promise.all([
-        fetchAllSupabaseRows<{ id?: string | null }>(query),
-        getTaggedContactIdSet(supabase, pageId, includeTagIds),
-        getTaggedContactIdSet(supabase, pageId, excludeTagIds)
-    ]);
-
+    const contactRows = await fetchAllSupabaseRows<{ id: string }>(query);
     const excludedSet = new Set(excludedContactIds);
     return [
         ...new Set(
@@ -399,8 +377,6 @@ async function resolveAllMatchingContactIds({
                 .map((row) => row.id)
                 .filter((contactId): contactId is string => {
                     if (typeof contactId !== 'string' || contactId.trim() === '') return false;
-                    if (includeTagSet && !includeTagSet.has(contactId)) return false;
-                    if (excludeTagSet && excludeTagSet.has(contactId)) return false;
                     if (excludedSet.has(contactId)) return false;
                     return true;
                 })

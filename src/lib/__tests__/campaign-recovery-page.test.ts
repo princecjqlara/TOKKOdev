@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ session: vi.fn(), delivery: vi.fn() }));
 vi.mock('next-auth/react', () => ({ useSession: mocks.session }));
 vi.mock('@/lib/campaign-delivery-client', () => ({ runCampaignDelivery: mocks.delivery }));
-vi.mock('@/components/Modal', () => ({ default: () => null }));
+vi.mock('@/components/Modal', () => ({ default: ({ isOpen, children }: { isOpen: boolean; children: React.ReactNode }) => isOpen ? children : null }));
 vi.mock('@/components/Pagination', () => ({ default: () => null }));
 import CampaignsPage from '../../app/dashboard/campaigns/page';
 
@@ -37,6 +37,54 @@ beforeEach(() => {
 afterEach(() => { act(() => screen?.unmount()); screen = undefined; vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('finding and recovering a saved campaign', () => {
+    it.each(['immediate', 'scheduled'])('keeps the latest filtered audience and select-all exclusions for %s campaigns', async mode => {
+        const baseFetch = vi.mocked(fetch).getMockImplementation()!;
+        let finishOlder!: (response: Response) => void;
+        let posted: unknown;
+        vi.mocked(fetch).mockImplementation(async (url, options) => {
+            const path = String(url);
+            if (path.includes('/contacts?')) {
+                if (path.includes('view=ids')) {
+                    expect(path).toContain('tagId=latest');
+                    return Response.json({ items: path.includes('afterId=skip') ? [] : [{ id: 'keep' }, { id: 'skip' }] });
+                }
+                if (path.includes('tagId=old')) return new Promise(resolve => { finishOlder = resolve; });
+                return Response.json({ items: [{ id: 'skip', name: 'Skip me' }, { id: 'keep', name: 'Keep me' }], total: 9 });
+            }
+            if (path.startsWith('/api/tags?')) return Response.json({ items: [{ id: 'old', name: 'Old' }, { id: 'latest', name: 'Latest' }] });
+            if (path.includes('templates')) return Response.json({ templates: [] });
+            if (path === '/api/campaigns') {
+                posted = JSON.parse(String(options?.body));
+                return Response.json({ campaign: { id: 'created' } });
+            }
+            return baseFetch(url, options);
+        });
+        await render();
+        const root = screen!.root;
+        const button = (label: string) => root.findAllByType('button').find(b => b.children.includes(label))!;
+        await act(async () => { root.findAllByType('select')[0].props.onChange({ target: { value: 'first' } }); });
+        await act(async () => { await button('Create').props.onClick(); });
+        const filter = root.findAllByType('select').find(s => s.findAllByType('option').some(o => o.children.includes('ALL TAGS')))!;
+        act(() => filter.props.onChange({ target: { value: 'old' } }));
+        await act(async () => { filter.props.onChange({ target: { value: 'latest' } }); });
+        await act(async () => { finishOlder(Response.json({ items: [{ id: 'stale', name: 'Old result' }], total: 1 })); });
+        expect(text()).not.toContain('Old result');
+        act(() => button('Select All (9)').props.onClick());
+        act(() => root.findAllByType('span').find(span => span.children.includes('Skip me'))!.parent!.props.onClick());
+        act(() => {
+            root.findByProps({ placeholder: 'E.G. SUMMER PROMO' }).props.onChange({ target: { value: 'Test campaign' } });
+            root.findByProps({ placeholder: 'TYPE MESSAGE #1 HERE...' }).props.onChange({ target: { value: 'Hello' } });
+        });
+        if (mode === 'scheduled') {
+            act(() => root.findAllByType('p').find(p => p.children.includes('Schedule'))!.parent!.props.onClick());
+            act(() => root.findByProps({ type: 'datetime-local' }).props.onChange({ target: { value: '2030-01-01T10:30' } }));
+            await act(async () => { await button('Create Scheduled Campaign').props.onClick(); });
+            expect(posted).toMatchObject({ selectAll: false, contactIds: ['keep'], scheduledAt: new Date('2030-01-01T10:30').toISOString() });
+        } else {
+            await act(async () => { await button('Create Campaign').props.onClick(); });
+            expect(posted).toMatchObject({ selectAll: true, selectedTagId: 'latest', excludedContactIds: ['skip'], contactIds: [] });
+        }
+    });
     it('opens all assigned Pages instead of hiding sends behind the first Page', async () => {
         await render();
         const listing = vi.mocked(fetch).mock.calls.find(([url]) => String(url).startsWith('/api/campaigns?'))!;

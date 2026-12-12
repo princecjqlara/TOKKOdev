@@ -160,7 +160,7 @@ export default function SevenDayContactsPage() {
     useEffect(() => {
         if (!pageId) return;
         const controller = new AbortController();
-        readJson<{ items: Tag[] }>(`/api/tags?scope=all&pageId=${encodeURIComponent(pageId)}&page=1&pageSize=1000`, 'Tags could not be loaded. Please retry.', controller.signal)
+        readJson<{ items: Tag[] }>(`/api/tags?scope=all&pageId=${encodeURIComponent(pageId)}&view=filter-options`, 'Tags could not be loaded. Please retry.', controller.signal)
             .then((data) => {
                 if (controller.signal.aborted) return;
                 if (!Array.isArray(data.items)) throw new Error('Invalid tags response');
@@ -207,6 +207,17 @@ export default function SevenDayContactsPage() {
         setSelectedContacts({});
         setAllMatchingSelected(false);
     }, []);
+
+    function resetFilteredAudience() {
+        selectAllRequestRef.current += 1;
+        setSelectingAll(false);
+        clearSelection();
+        setContacts([]);
+        setTotal(0);
+        setListPage(1);
+        loadedListKey.current = null;
+        setNotice('');
+    }
 
     useEffect(() => {
         selectAllRequestRef.current += 1;
@@ -273,7 +284,7 @@ export default function SevenDayContactsPage() {
     }, [allMatchingSelected, clearSelection, debouncedSearch, excludeTagIds, includeTagIds, pageId, selectingAll, sending, sort]);
 
     useEffect(() => {
-        if (!pageId) return;
+        if (!pageId || search !== debouncedSearch) return;
         const controller = new AbortController();
         const params = new URLSearchParams({
             page: String(listPage), pageSize: '25', humanAgentWindow: 'true', sort,
@@ -309,7 +320,7 @@ export default function SevenDayContactsPage() {
             .catch(() => { if (!controller.signal.aborted) setContactsError('Contacts could not be loaded. Please retry.'); })
             .finally(() => { if (!controller.signal.aborted) setLoading(false); });
         return () => controller.abort();
-    }, [pageId, listPage, debouncedSearch, includeTagIds, excludeTagIds, sort, refreshKey]);
+    }, [pageId, listPage, search, debouncedSearch, includeTagIds, excludeTagIds, sort, refreshKey]);
 
     useEffect(() => {
         const next = Object.fromEntries(Object.entries(selectedContacts).filter(([, contact]) => {
@@ -491,7 +502,7 @@ export default function SevenDayContactsPage() {
                 <label className="text-xs font-semibold">Search contact
                     <span className="flex items-center gap-2 mt-1 border border-black px-2 bg-white">
                         <Search className="w-4 h-4" />
-                        <input value={search} onChange={(event) => { setSearch(event.target.value); setListPage(1); }} placeholder="Name" className="w-full py-2 outline-none text-sm font-normal" />
+                        <input value={search} onChange={(event) => { setSearch(event.target.value); resetFilteredAudience(); }} placeholder="Name" className="w-full py-2 outline-none text-sm font-normal" />
                     </span>
                 </label>
                 <label className="text-xs font-semibold">Sort contacts
@@ -502,8 +513,8 @@ export default function SevenDayContactsPage() {
                         <option value="name_desc">Name Z–A</option>
                     </select>
                 </label>
-                <TagFilter label="Has any of these tags" tags={tags} selected={includeTagIds} onChange={(ids) => { setIncludeTagIds(ids); setListPage(1); }} />
-                <TagFilter label="Exclude any of these tags" tags={tags} selected={excludeTagIds} onChange={(ids) => { setExcludeTagIds(ids); setListPage(1); }} />
+                <TagFilter label="Has any of these tags" tags={tags} selected={includeTagIds} onChange={(ids) => { setIncludeTagIds(ids); setExcludeTagIds(current => current.filter(id => !ids.includes(id))); resetFilteredAudience(); }} />
+                <TagFilter label="Exclude any of these tags" tags={tags} selected={excludeTagIds} onChange={(ids) => { setExcludeTagIds(ids); setIncludeTagIds(current => current.filter(id => !ids.includes(id))); resetFilteredAudience(); }} />
             </div>
 
             {pagesError && <div role="alert" className="border border-red-600 bg-red-50 p-3 text-sm">

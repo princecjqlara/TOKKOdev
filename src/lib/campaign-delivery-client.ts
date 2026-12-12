@@ -19,6 +19,14 @@ export const CAMPAIGN_DELIVERY_REQUEST_TIMEOUT_MS = 90_000;
 const RETRY_DELAY_MS = 2_000;
 const MAX_RETRY_DELAY_MS = 60_000;
 
+export function formatCampaignRetry(progress: CampaignDeliveryResponse): string {
+    if (!progress.retryable) return '';
+    const retryAt = Date.parse(progress.nextAttemptAt || '');
+    return retryAt > Date.now()
+        ? ` Automatic retry after ${new Date(retryAt).toLocaleTimeString()}.`
+        : ' Retrying automatically.';
+}
+
 /** Keep driving the saved queue through temporary failures and Page cooldowns. */
 export async function runCampaignDelivery(
     campaignId: string,
@@ -33,7 +41,9 @@ export async function runCampaignDelivery(
     let progress: CampaignDeliveryResponse = { ...options.initial };
     let backgroundOnly = options.initial?.queued === true;
     let failures = 0;
-    let delayMs = 0;
+    const savedRetryAt = Date.parse(progress.nextAttemptAt || '');
+    let delayMs = backgroundOnly && savedRetryAt > Date.now() ? savedRetryAt - Date.now() : 0;
+    if (delayMs > 0) options.onProgress?.({ ...progress, retryable: true });
     const abortError = () => options.signal?.reason || new DOMException('Campaign delivery stopped.', 'AbortError');
 
     for (;;) {

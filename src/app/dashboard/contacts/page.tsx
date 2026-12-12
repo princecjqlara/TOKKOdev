@@ -30,13 +30,14 @@ import {
     summarizeSendErrors
 } from '@/lib/send-errors';
 import { createRequestGate } from '@/lib/request-gate';
-import { runCampaignDelivery } from '@/lib/campaign-delivery-client';
+import { formatCampaignRetry, runCampaignDelivery } from '@/lib/campaign-delivery-client';
 import { getCampaignRecoveryUrl, getLastBulkCampaignKey } from '@/lib/campaign-recovery';
 import { UTILITY_TEMPLATES, getBaseTemplateName, getMediaTemplateName } from '@/lib/facebook-templates';
 import type { TemplateMediaType } from '@/lib/facebook-templates';
 import { runContactSyncToCompletion } from '@/lib/contact-sync-client';
 import { ensureSendableImageHeaderUrl, uploadImageHeader } from '@/lib/media-upload-client';
 import { compareTemplates, getTemplateOptionLabel, isRetiredTemplate } from '@/lib/facebook-template-order';
+import { readBulkContactIds } from '@/lib/bulk-contact-ids';
 import { readJson } from '@/lib/read-json';
 
 // Map envelope wrapper values to template names
@@ -544,6 +545,8 @@ export default function ContactsPage() {
 
         if (!silent) {
             foregroundContactRequest.current = requestToken;
+            setContacts([]);
+            setTotal(0);
             setLoading(true);
         }
         try {
@@ -616,7 +619,7 @@ export default function ContactsPage() {
         const requestToken = tagsRequestGateRef.current.next();
 
         try {
-            const data = await readJson<{ items: TagType[] }>(`/api/tags?scope=all&pageId=${selectedPageId}&pageSize=100`, 'Tags could not be loaded. Please retry.');
+            const data = await readJson<{ items: TagType[] }>(`/api/tags?scope=all&pageId=${selectedPageId}&view=filter-options`, 'Tags could not be loaded. Please retry.');
             if (!Array.isArray(data.items)) throw new Error('Invalid tags response');
             if (!tagsRequestGateRef.current.isLatest(requestToken)) return;
             setTags(data.items || []);
@@ -634,11 +637,7 @@ export default function ContactsPage() {
 
     const fetchAllContactIds = async (sendableOnly: boolean): Promise<string[]> => {
         if (!selectedPageId) return [];
-        const ids = new Set<string>();
-        const pageSize = 1000;
         const params = new URLSearchParams({
-            view: 'ids',
-            pageSize: String(pageSize),
             ...(sendableOnly && { sendable: 'true' }),
             ...(search && { search }),
             ...(selectedTagFilters.size > 0 && { tagIds: [...selectedTagFilters].join(',') }),
@@ -647,20 +646,7 @@ export default function ContactsPage() {
             ...(dateTo && { dateTo }),
             ...((dateFrom || dateTo) && { dateFilterMode })
         });
-        const message = 'Could not load the full contact selection. Please retry.';
-        while (true) {
-            const data = await readJson<{ items: { id: string }[] }>(
-                `/api/pages/${selectedPageId}/contacts?${params}`, message);
-            if (!Array.isArray(data.items)) throw new Error(message);
-            for (const item of data.items) {
-                if (!item || typeof item.id !== 'string' || !item.id) throw new Error(message);
-                if (!excludedIds.has(item.id)) ids.add(item.id);
-            }
-            if (!data.items.length) return Array.from(ids);
-            const lastId = data.items[data.items.length - 1].id;
-            if (lastId <= (params.get('afterId') || '')) throw new Error(message);
-            params.set('afterId', lastId);
-        }
+        return readBulkContactIds(selectedPageId, params, excludedIds);
     };
 
     const handleSync = async () => {
@@ -1162,7 +1148,7 @@ export default function ContactsPage() {
                     failed = Number(progress.failed ?? failed);
                     remaining = Number(progress.remaining ?? remaining);
                     setBulkSendProgress(`${batchLabel}Campaign ${campaignId.slice(0, 8)}: ${sent} sent, ${failed} failed, ${remaining} pending` +
-                        (progress.retryable ? ' — waiting to retry automatically' : ''));
+                        formatCampaignRetry(progress));
                 }
             });
 
@@ -2018,6 +2004,8 @@ export default function ContactsPage() {
                             value={selectedPageId || ''}
                             onChange={(e) => {
                                 setSelectedPageId(e.target.value);
+                                setSelectedTagFilters(new Set());
+                                setExcludedTagFilters(new Set());
                                 setPage(1);
                                 clearSelection();
                             }}
@@ -2330,6 +2318,7 @@ export default function ContactsPage() {
                                 <input
                                     type="checkbox"
                                     checked={allOnPageSelected}
+                                    disabled={loading || pagesLoading || contacts.length === 0}
                                     onChange={handleSelectAllOnPage}
                                     className="w-4 h-4 border border-black rounded-none focus:ring-0 text-black"
                                 />

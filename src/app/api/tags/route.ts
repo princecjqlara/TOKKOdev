@@ -3,6 +3,8 @@ import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { PaginatedResponse, Tag } from '@/types';
+import { canReadPageTag } from '@/lib/tag-access';
+import { fetchAllSupabaseRows } from '@/lib/supabase-pagination';
 
 function normalizeUserIdList(value: unknown): string[] {
     if (!Array.isArray(value)) {
@@ -72,6 +74,22 @@ export async function GET(request: NextRequest) {
                     { status: 403 }
                 );
             }
+        }
+
+        if (scope === 'all' && pageId && searchParams.get('view') === 'filter-options') {
+            const columns = 'id,name,color,owner_type,owner_id,page_id,is_shared,tag_shares(shared_with_user_id)';
+            const [bound, pageOwned] = await Promise.all([
+                fetchAllSupabaseRows(supabase.from('tags').select(columns).eq('page_id', pageId).order('id')),
+                fetchAllSupabaseRows(supabase.from('tags').select(columns).eq('owner_type', 'page').eq('owner_id', pageId).order('id'))
+            ]);
+            const options = new Map<string, Pick<Tag, 'id' | 'name' | 'color'>>();
+            for (const tag of [...bound, ...pageOwned]) {
+                if (canReadPageTag(tag, currentUserId, pageId)) {
+                    options.set(tag.id, { id: tag.id, name: tag.name, color: tag.color });
+                }
+            }
+            const items = Array.from(options.values()).sort((a, b) => a.name.localeCompare(b.name));
+            return NextResponse.json({ items }, { headers: { 'Cache-Control': 'private, no-store' } });
         }
 
         // Build query based on scope

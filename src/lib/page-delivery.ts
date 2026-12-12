@@ -9,14 +9,14 @@ export function waitForPageDeliveryBatch(milliseconds: number): Promise<void> {
 }
 
 export async function reportPageDeliveryFeedback(supabase: ReturnType<typeof getSupabaseAdmin>, pageId: string, owner: string,
-    state?: { concurrency: number; intervalMs: number; limited: boolean; providerRetryAt: number;
+    state?: { concurrency: number; intervalMs: number; limited: boolean; providerLimited?: boolean; providerRetryAt: number;
         scope: MetaQuotaScope; scopeKey?: string; businessKeys?: Iterable<string>;
         quotaTargets?: ReadonlyMap<string, { scope: MetaQuotaScope; key?: string; providerRetryAt: number }> }) {
     const keys = [...(state?.businessKeys || [])].filter(key => /^\d+:(messenger|pages)$/.test(key));
     const { data, error } = await databaseRequest(supabase.rpc('report_page_campaign_delivery_feedback', {
         p_page_id: pageId, p_owner: owner,
         p_concurrency: state?.concurrency ?? null, p_interval_ms: state?.intervalMs ?? null,
-        p_rate_limited: state?.limited ?? false,
+        p_rate_limited: state?.providerLimited ?? state?.limited ?? false,
         p_retry_after_ms: state ? Math.ceil(Math.max(0, state.providerRetryAt - Date.now())) : 0,
         p_scope: keys.length || state?.scope === 'business' || (state?.quotaTargets?.size || 0) > 1
             ? JSON.stringify({ scope: state?.scope || 'page', key: state?.scopeKey, businessKeys: keys,

@@ -118,6 +118,16 @@ export class AdaptiveDeliveryController {
         this.pump();
     }
 
+    get providerLimited() {
+        return this.quotaTargets.size > 0;
+    }
+
+    waitForSavedCooldown(until: number) {
+        this.limited = true;
+        this.retryAt = Math.max(this.retryAt, until);
+        this.pump();
+    }
+
     run<T>(operation: () => Promise<T>, allowed?: () => boolean): Promise<T> {
         return new Promise<T>((resolve, reject) => {
             this.queue.push({ reject, allowed, start: () => {
