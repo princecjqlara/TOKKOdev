@@ -24,6 +24,25 @@ function fixture() {
 }
 
 describe('Page-scoped contact reuse', () => {
+    it('keeps at most ten tag writes in flight and isolates a failed assignment', async () => {
+        const f = fixture();
+        const original = f.db.from.getMockImplementation();
+        let active = 0, peak = 0, calls = 0;
+        f.db.from.mockImplementation((table: string) => table !== 'contact_tags' ? original(table) : {
+            upsert: async () => {
+                const ordinal = ++calls;
+                peak = Math.max(peak, ++active);
+                await new Promise(resolve => setImmediate(resolve));
+                active--;
+                if (ordinal === 3) throw new Error('assignment failed');
+                return { error: null };
+            }
+        });
+        const outcomes = await Promise.allSettled(Array.from({ length: 40 }, (_, i) => f.tagger(String(i), f.messages)));
+        expect(peak).toBe(10);
+        expect(calls).toBe(40);
+        expect(outcomes.filter(row => row.status === 'rejected')).toHaveLength(1);
+    });
     it('shares one contact lookup between inquiry capture and stage tagging', async () => {
         const f = fixture();
         expect(await f.tagger('person', f.messages)).toBe(true);

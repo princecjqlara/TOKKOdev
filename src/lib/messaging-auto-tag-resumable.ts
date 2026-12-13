@@ -8,7 +8,7 @@ import { requestWithTimeout } from './request-timeout';
 import type { getSupabaseAdmin } from './supabase';
 
 type Page = { id: string; fb_page_id: string; access_token: string; messaging_auto_tag_checked_at: string;
-    messaging_auto_tag_cursor: string | null; messaging_auto_tag_scan_started_at: string | null };
+    messaging_auto_tag_cursor: string | null; messaging_auto_tag_scan_started_at: string | null; checkpoint?: State };
 type Conversation = { conversation_id: string; psid: string | null; continuation: string | null; done: boolean; revision: number };
 type State = { batch: { since_at: string; next_cursor: string | null } | null; conversations: Conversation[]; tagged?: number; more?: boolean };
 type Message = { id: string; created_time: string; from?: { id?: string }; message?: string };
@@ -34,7 +34,7 @@ export async function processResumableMessagingScan(db: ReturnType<typeof getSup
         if (result.error) throw result.error;
         return result.data as State;
     };
-    let state = await checkpoint('load');
+    let state = page.checkpoint ?? await checkpoint('load');
     let tagsReady = false;
     if (!state.batch) {
         const since = new Date(Math.max(Date.parse(page.messaging_auto_tag_checked_at) || 0,

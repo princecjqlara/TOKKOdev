@@ -52,6 +52,17 @@ function workerFixture(options: {
 }
 
 describe('bounded Messenger lead-stage polling', () => {
+    it('resumes a saved batch in the claim response without another load request', async () => {
+        vi.stubEnv('MESSAGING_RESUMABLE_SCAN_ENABLED', 'true');
+        const { rpc } = workerFixture();
+        rpc.mockResolvedValueOnce({ data: { id: 'page-1', checkpoint: {
+            batch: { since_at: '2026-10-12T00:00:00Z' }, conversations: []
+        } }, error: null }).mockResolvedValueOnce({ data: { more: false }, error: null });
+        await expect(processOneMessagingAutoTagPage()).resolves.toMatchObject({ pages: 1, conversations: 0 });
+        expect(rpc.mock.calls.map(([name]) => name)).toEqual(['tokko_claim_messaging_scan', 'messaging_scan_checkpoint']);
+        expect(rpc).toHaveBeenLastCalledWith('messaging_scan_checkpoint', expect.objectContaining({ p_action: 'finish' }));
+        expect(mocks.getPageConversationsBatch).not.toHaveBeenCalled();
+    });
     it.each([['Qualified', 'qualified'], ['Converted', 'converted'], ['Unqualified', 'negative'],
         ['Not Qualified', 'negative'], ['Lost', 'lost']])('maps %s to its own Page tag', async (stage, tagId) => {
         const fixture = workerFixture({ messages: [{ id: 'event', from: { id: 'fb-page' },

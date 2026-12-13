@@ -42,6 +42,8 @@ export function createContactMessagingAutoTagger(db: Database, page: {
     // This cache belongs to one Page and one worker invocation. Never retain
     // contacts or authorization decisions across requests.
     const contacts = new Map<string, Promise<PageContact | null>>();
+    // Larger inquiry groups must not fan out into forty simultaneous writes.
+    const tagWrites = new Set<Promise<void>>();
     const resolveContact = (psid: string): Promise<PageContact | null> => {
         let pending = contacts.get(psid);
         if (!pending) {
@@ -80,10 +82,15 @@ export function createContactMessagingAutoTagger(db: Database, page: {
         const targetIds = new Set<string>();
         for (const signal of signals) targetIds.add(ids[signal === 'order_created' ? 'converted' : signal]);
         if (!contact?.id) throw new Error('Could not resolve contact for Messenger tags');
-        const assigned = await databaseRequest(db.from('contact_tags').upsert(
+        while (tagWrites.size >= 10) await Promise.race(tagWrites);
+        const write = databaseRequest(db.from('contact_tags').upsert(
             [...targetIds].map(tagId => ({ contact_id: contact.id, tag_id: tagId })),
             { onConflict: 'contact_id,tag_id', ignoreDuplicates: true }
         ));
+        // A failed contact releases its slot without rejecting other waiters.
+        const slot = write.then(() => {}, () => {}).finally(() => tagWrites.delete(slot));
+        tagWrites.add(slot);
+        const assigned = await write;
         if (assigned.error) throw assigned.error;
         return true;
     };

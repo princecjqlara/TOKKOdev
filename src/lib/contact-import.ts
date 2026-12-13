@@ -6,7 +6,7 @@ import { getPageConversationsBatch, isFacebookReauthRequired } from './facebook'
 import { normalizeContactName, pickPreferredContactName } from './contact-names';
 import { getPhilippinesHour } from './philippines-time';
 import { createContactMessagingAutoTagger } from './messaging-auto-tag-sync';
-import { createImportInquiryWriter } from './import-inquiry-batch';
+import { createImportInquiryWriter, INQUIRY_GROUP_LIMIT } from './import-inquiry-batch';
 import { AccessError } from './account-security';
 
 export const CONTACT_IMPORT_FOLDERS = ['inbox', 'other', 'page_done', 'spam'] as const;
@@ -121,9 +121,9 @@ async function processContactImportImplementation(options: {
             // atomic checkpoint. A failed optional lookup cannot undo the import.
             try { await tagger.primeContacts(pending.filter(([, messages]) => messages.length > 0).map(([psid]) => psid)); }
             catch { return progress(checkpoint, { synced: contacts.size, tagged: 0, tagFailures: pending.length }); }
-            for (let i = 0; i < pending.length; i += 10) {
+            for (let i = 0; i < pending.length; i += INQUIRY_GROUP_LIMIT) {
                 if (Date.now() - tagStartedAt > 5000) { tagFailures += pending.length - i; break; }
-                const results = await Promise.allSettled(pending.slice(i,i + 10).map(async ([psid,messages]) => tagger(psid, messages)));
+                const results = await Promise.allSettled(pending.slice(i,i + INQUIRY_GROUP_LIMIT).map(async ([psid,messages]) => tagger(psid, messages)));
                 tagged += results.filter(result => result.status === 'fulfilled' && result.value).length;
                 tagFailures += results.filter(result => result.status === 'rejected').length;
             }

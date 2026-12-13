@@ -60,7 +60,9 @@ export async function processOneMessagingAutoTagPage(options: {
 } = {}) {
     const db = getSupabaseAdmin();
     const owner = randomUUID();
-    const { data: claimed, error: pageError } = await databaseRequest(db.rpc('claim_messaging_auto_tag_page', {
+    const resumable = process.env.MESSAGING_RESUMABLE_SCAN_ENABLED === 'true';
+    const { data: claimed, error: pageError } = await databaseRequest(db.rpc(
+        resumable ? 'tokko_claim_messaging_scan' : 'claim_messaging_auto_tag_page', {
         p_owner: owner, p_page_id: options.pageId || null
     }));
     if (pageError) throw pageError;
@@ -73,7 +75,7 @@ export async function processOneMessagingAutoTagPage(options: {
 
     try {
         // Enable only after migration 20261204_007 and replay/rollback verification.
-        if (process.env.MESSAGING_RESUMABLE_SCAN_ENABLED === 'true') {
+        if (resumable) {
             return await processResumableMessagingScan(db, current, owner, controller.signal,
                 Date.now() + Math.max(1000, Math.min(20000, options.maxProcessingTimeMs || 18000)), options.conversationLimit);
         }
