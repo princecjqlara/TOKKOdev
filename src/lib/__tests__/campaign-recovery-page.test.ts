@@ -102,6 +102,27 @@ describe('finding and recovering a saved campaign', () => {
         expect(screen!.root.findAllByType('select')[0].props.value).toBe('other');
     });
 
+    it('backs off unchanged campaign lists and resumes fast refresh on progress', async () => {
+        saved = [{ id: 'saved', page_id: 'first', name: 'Active', status: 'sending',
+            total_recipients: 100, sent_count: 1, failed_count: 0 }];
+        await render();
+        const listings = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).startsWith('/api/campaigns?')).length;
+        const tick = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+        const start = listings();
+        await tick(5_000);
+        expect(listings()).toBe(start + 1);
+        await tick(5_000);
+        expect(listings()).toBe(start + 1);
+        saved[0].sent_count = 10;
+        await tick(5_000);
+        expect(listings()).toBe(start + 2);
+        await tick(5_000);
+        expect(listings()).toBe(start + 3);
+        Object.assign(document, { hidden: true });
+        await tick(60_000);
+        expect(listings()).toBe(start + 3);
+    });
+
     it('shows a retryable loading error without claiming there are no campaigns', async () => {
         failListing = true;
         await render();

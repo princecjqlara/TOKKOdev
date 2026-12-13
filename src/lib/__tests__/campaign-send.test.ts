@@ -245,6 +245,34 @@ describe('sendCampaignById', () => {
         ]);
     });
 
+    it('waits on a leased Page without acquiring a second lease or writing campaign state', async () => {
+        vi.useFakeTimers();
+        const db = createSupabaseMock('sending', { remainingPendingCount: 12 });
+        Object.assign(db.campaignRecord.pages, { campaign_delivery_lease_until: new Date(Date.now() + 90_000).toISOString() });
+        const options = { campaignId: 'campaign_1', userId: 'actor', supabase: db as never, backgroundOnly: true };
+        const result = await sendCampaignById(options);
+        expect(result.body).toMatchObject({ queued: true, remaining: 12, processed: 0,
+            nextAttemptAt: new Date(Date.now() + 12_000).toISOString() });
+        expect(db.userPageSingle).toHaveBeenCalledOnce();
+        expect(db.rpc).not.toHaveBeenCalled();
+        expect(db.campaignUpdate).not.toHaveBeenCalled();
+        expect(sendMessage).not.toHaveBeenCalled();
+        Object.assign(db.campaignRecord, { status: 'draft', background_delivery_enabled: false });
+        expect((await sendCampaignById(options)).body).toMatchObject({ paused: true, queued: false });
+        expect(db.rpc).not.toHaveBeenCalled();
+    });
+
+    it('keeps Page authorization and the first durable handoff when a lease exists', async () => {
+        const db = createSupabaseMock('draft', { deliveryBusy: true, backgroundDeliveryEnabled: false });
+        Object.assign(db.campaignRecord.pages, { campaign_delivery_lease_until: new Date(Date.now() + 90_000).toISOString() });
+        const options = { campaignId: 'campaign_1', userId: 'actor', supabase: db as never };
+        db.userPageSingle.mockResolvedValueOnce({ data: null, error: null });
+        expect((await sendCampaignById(options)).status).toBe(403);
+        expect(db.rpc).not.toHaveBeenCalled();
+        expect((await sendCampaignById(options)).body).toMatchObject({ queued: true });
+        expect(db.campaignRecord).toMatchObject({ status: 'sending', background_delivery_enabled: true, next_attempt_at: null });
+    });
+
     it('does not restart a stopped draft when a lost first response is retried', async () => {
         const supabase = createSupabaseMock('draft');
         const result = await sendCampaignById({ campaignId: 'campaign_1', supabase: supabase as never,

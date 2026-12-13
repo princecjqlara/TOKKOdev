@@ -207,6 +207,7 @@ export default function CampaignsPage() {
     const contactRequests = useRef(createRequestGate());
     const [contactListError, setContactListError] = useState(false);
     const campaignRequests = useRef(createRequestGate());
+    const campaignPoll = useRef({ fingerprint: '', interval: 5_000, next: 0 });
     const deliveryController = useRef<AbortController | null>(null);
     const automaticRecoveries = useRef(new Set<string>());
     const [contacts, setContacts] = useState<Contact[]>([]);
@@ -303,6 +304,7 @@ export default function CampaignsPage() {
     const fetchCampaigns = useCallback(async (quiet = false) => {
         if (selectedPageId === null) return;
         const token = campaignRequests.current.next();
+        const startedAt = Date.now();
         if (!quiet) setLoading(true);
         try {
             const params = new URLSearchParams({
@@ -318,6 +320,14 @@ export default function CampaignsPage() {
             }, 30_000, 'Campaign status lookup timed out.');
             if (!campaignRequests.current.isLatest(token)) return;
             setCampaignFetchError(null);
+            const fingerprint = JSON.stringify([data.total, data.items?.map(item => [
+                item.id, item.status, item.sent_count, item.failed_count, item.total_recipients,
+                item.next_attempt_at, item.background_delivery_enabled
+            ])]);
+            const previous = campaignPoll.current;
+            const interval = quiet && previous.fingerprint === fingerprint
+                ? Math.min(30_000, previous.interval * 2) : 5_000;
+            campaignPoll.current = { fingerprint, interval, next: startedAt + interval };
             if (!focusedCampaignId && page > 1 && (data.total || 0) <= (page - 1) * pageSize) {
                 setPage(1);
                 return;
@@ -327,7 +337,11 @@ export default function CampaignsPage() {
             if (focusedCampaignId && data.items?.[0]) setSelectedPageId(data.items[0].page_id);
         } catch (error) {
             console.error('Error fetching campaigns:', error);
-            if (campaignRequests.current.isLatest(token)) setCampaignFetchError('Campaigns could not be loaded. Your saved sends may still be running. Retry loading their status.');
+            if (campaignRequests.current.isLatest(token)) {
+                const interval = quiet ? Math.min(30_000, campaignPoll.current.interval * 2) : 5_000;
+                campaignPoll.current = { fingerprint: '', interval, next: startedAt + interval };
+                setCampaignFetchError('Campaigns could not be loaded. Your saved sends may still be running. Retry loading their status.');
+            }
         } finally {
             if (campaignRequests.current.isLatest(token)) setLoading(false);
         }
@@ -350,7 +364,7 @@ export default function CampaignsPage() {
         if (selectedPageId === null || (!hasActiveCampaigns && !sendingCampaignId && !campaignFetchError)) return;
         let refreshing = false;
         const timer = window.setInterval(async () => {
-            if (refreshing || document.hidden) return;
+            if (refreshing || document.hidden || Date.now() < campaignPoll.current.next) return;
             refreshing = true;
             try { await fetchCampaigns(true); }
             finally { refreshing = false; }

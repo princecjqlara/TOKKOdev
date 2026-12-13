@@ -31,6 +31,9 @@ import { diagnoseDeliveryError, type DeliveryDiagnostic } from './delivery-diagn
 
 type SupabaseLike = ReturnType<typeof getSupabaseAdmin>;
 
+// Only applies to browser follow-ups. Never persist this as a Page cooldown.
+const BUSY_BROWSER_RECHECK_MS = 12_000;
+
 type SendCampaignByIdOptions = {
     campaignId: string;
     supabase?: SupabaseLike;
@@ -217,7 +220,7 @@ async function sendCampaignByIdImplementation({
     try {
         const { data: campaign, error: campaignError } = await databaseRequest(supabase
             .from('campaigns')
-            .select('*, pages(fb_page_id, access_token, id)')
+            .select('*, pages(fb_page_id, access_token, id, campaign_delivery_lease_until)')
             .eq('id', campaignId)
             .single());
         if (campaignError && campaignError.code !== 'PGRST116') throw campaignError;
@@ -338,7 +341,9 @@ async function sendCampaignByIdImplementation({
         }
 
         const pagesData = campaign.pages;
-        const page = (Array.isArray(pagesData) ? pagesData[0] : pagesData) as { fb_page_id: string; access_token: string } | null;
+        const page = (Array.isArray(pagesData) ? pagesData[0] : pagesData) as {
+            fb_page_id: string; access_token: string; campaign_delivery_lease_until?: string | null;
+        } | null;
 
         if (!page?.fb_page_id || !page?.access_token) {
             return {
@@ -350,6 +355,21 @@ async function sendCampaignByIdImplementation({
             };
         }
 
+        // The same authorized read already saw an active Page lease. A browser
+        // checking a durable queue can wait without trying to acquire that lease
+        // or rewriting updated_at. A free Page still requires the atomic RPC.
+        const leaseUntil = Date.parse(page.campaign_delivery_lease_until || '');
+        if (userId && backgroundOnly && !dueAt && !campaign.is_loop && campaign.status === 'sending'
+            && campaign.background_delivery_enabled && leaseUntil > Date.now()) {
+            const sent = Number(campaign.sent_count || 0);
+            const failed = Number(campaign.failed_count || 0);
+            return { status: 200, body: {
+                success: true, partial: true, queued: true, retryable: true, processed: 0,
+                sent, failed, remaining: Math.max(0, Number(campaign.total_recipients || 0) - sent - failed),
+                nextAttemptAt: new Date(Math.min(leaseUntil, Date.now() + BUSY_BROWSER_RECHECK_MS)).toISOString(),
+                message: 'A worker is delivering for this Page. Your recipients remain queued.'
+            } };
+        }
         const delivery = await acquirePageDelivery(supabase, campaign.page_id);
         if (!delivery.acquired) {
             // A first send can encounter a busy Page while still a draft.
@@ -367,7 +387,9 @@ async function sendCampaignByIdImplementation({
             return { status: 200, body: {
                 success: true, partial: true, queued: true, retryable: true,
                 processed: 0,
-                nextAttemptAt: delivery.retryAt,
+                nextAttemptAt: userId && delivery.reason === 'busy' && !campaign.is_loop && !dueAt
+                    ? new Date(Math.max(Date.now() + BUSY_BROWSER_RECHECK_MS, Date.parse(delivery.retryAt || '') || 0)).toISOString()
+                    : delivery.retryAt,
                 sent: Number(campaign.sent_count || 0), failed: Number(campaign.failed_count || 0),
                 remaining: Math.max(0, Number(campaign.total_recipients || 0) - Number(campaign.sent_count || 0) - Number(campaign.failed_count || 0)),
                 message: 'Another campaign is delivering for this Page, or Meta recovery is in progress. Your recipients remain queued.'
