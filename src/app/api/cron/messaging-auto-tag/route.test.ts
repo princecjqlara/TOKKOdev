@@ -13,7 +13,7 @@ describe('public messaging auto-tag worker', () => {
         if (secret === undefined) delete process.env.CRON_SECRET;
         mocks.process.mockResolvedValue({ pages: 1, conversations: 10, tagged: 2 });
 
-        const response = await GET();
+        const response = await GET(new Request('https://example.test/cron'));
 
         expect(response.status).toBe(200);
         expect(await response.json()).toEqual({ success: true, pages: 1, conversations: 10, tagged: 2 });
@@ -23,7 +23,7 @@ describe('public messaging auto-tag worker', () => {
     it('still reports worker failures after accepting an unauthenticated invocation', async () => {
         mocks.process.mockRejectedValue(new Error('Database unavailable'));
 
-        const response = await GET();
+        const response = await GET(new Request('https://example.test/cron'));
 
         expect(response.status).toBe(500);
         expect(await response.json()).toEqual({ error: 'Messaging auto-tag sync failed' });

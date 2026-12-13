@@ -4,9 +4,9 @@ import { processOneMessagingAutoTagPage } from '@/lib/messaging-auto-tag-worker'
 export const dynamic = 'force-dynamic';
 export const maxDuration = 30;
 
-export async function GET(request?: Request) {
+export async function GET(request: Request) {
     try {
-        const requested = request && new URL(request.url).searchParams.get('pages');
+        const requested = new URL(request.url).searchParams.get('pages');
         if (requested !== '2' && requested !== '3') {
             return NextResponse.json({ success: true, ...await processOneMessagingAutoTagPage() });
         }
