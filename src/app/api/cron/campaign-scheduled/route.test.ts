@@ -226,6 +226,12 @@ describe('GET /api/cron/campaign-scheduled', () => {
 
         const response = await GET(createRequest());
 
+        const discovery = supabase.campaignRecipientsSelect.mock.results[0].value;
+        expect(discovery.or).toHaveBeenCalledWith(
+            expect.stringContaining('and(status.eq.sending,updated_at.lte.'),
+            { referencedTable: 'campaigns' }
+        );
+        expect(discovery.or.mock.calls[0][0]).toContain('and(status.eq.scheduled,or(next_attempt_at.is.null,next_attempt_at.lte.');
         expect(response.status).toBe(200);
         expect(supabase.materializeAudienceRpc).toHaveBeenCalledWith({
             p_campaign_id: 'campaign_1'

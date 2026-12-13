@@ -8,6 +8,20 @@ describe('automatic bulk delivery continuation', () => {
     beforeEach(() => { vi.useFakeTimers(); });
     afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
+    it('uses the latest slice to decide completion and clears stale pending counts', async () => {
+        const fetch = vi.fn().mockResolvedValueOnce(Response.json({ success: true, partial: true, processed: 1 }))
+            .mockResolvedValueOnce(Response.json(slice))
+            .mockResolvedValueOnce(Response.json({ success: true, sent: 3, failed: 1 }));
+        vi.stubGlobal('fetch', fetch);
+        expect(await runCampaignDelivery('saved', { initial: { remaining: 0 } })).toMatchObject(done);
+        expect(fetch).toHaveBeenCalledTimes(3);
+    });
+
+    it('surfaces an unsuccessful delivery returned with HTTP 200', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ success: false, message: 'Delivery failed' })));
+        await expect(runCampaignDelivery('saved')).rejects.toThrow('Delivery failed');
+    });
+
     it('continues through repeated network failures without resetting the saved campaign', async () => {
         const fetch = vi.fn().mockResolvedValueOnce(Response.json(slice));
         for (let failure = 0; failure < 8; failure++) fetch.mockRejectedValueOnce(new TypeError('fetch failed'));

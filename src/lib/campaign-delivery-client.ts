@@ -79,15 +79,19 @@ export async function runCampaignDelivery(
             if (!temporary && (!response.ok || !data || typeof data !== 'object' || typeof data.success !== 'boolean')) {
                 throw Object.assign(new Error(data?.message || `Campaign delivery failed (HTTP ${response.status}).`), { permanent: true });
             }
+            if (!temporary && data?.success === false && !data.paused && !data.cancelled && !data.queued) {
+                throw Object.assign(new Error(data.message || 'Campaign delivery failed.'), { permanent: true });
+            }
 
             if (data && typeof data === 'object') progress = {
                 ...progress, partial: false, paused: false, cancelled: false,
                 queued: false, retryable: false, nextAttemptAt: null, ...data
             };
-            if (!temporary && !data?.queued && (progress.cancelled || progress.paused || progress.partial !== true || progress.remaining === 0)) {
+            if (!temporary && !data?.queued && (progress.cancelled || progress.paused || progress.partial !== true || data?.remaining === 0)) {
                 // A final result must not inherit retry/partial flags from an
                 // earlier slice whose response did not include terminal fields.
                 progress = { ...progress, partial: false, queued: false, retryable: false };
+                if (!progress.paused && !progress.cancelled) progress.remaining = data?.remaining ?? 0;
                 options.onProgress?.(progress);
                 return progress;
             }

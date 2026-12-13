@@ -110,13 +110,17 @@ async function getDueRecipientLevelCampaigns(
     now: string,
     staleSendingCutoff: string
 ) {
+    const retryIsDue = `or(next_attempt_at.is.null,next_attempt_at.lte.${now})`;
     const { data: dueRecipients, error } = await databaseRequest(supabase
         .from('campaign_recipients')
         .select(`campaign_id, campaigns!inner(${SCHEDULED_CAMPAIGN_SELECT}, is_loop)`)
         .in('status', ['pending', 'processing'])
         .lte('scheduled_at', now)
         .eq('campaigns.is_loop', false)
-        .in('campaigns.status', ['scheduled', 'sending'])
+        // Exclude active and cooling campaigns before the 500-row limit. One
+        // large paused queue could otherwise hide every eligible recipient.
+        .or(`and(status.eq.scheduled,${retryIsDue}),and(status.eq.sending,updated_at.lte.${staleSendingCutoff},${retryIsDue})`,
+            { referencedTable: 'campaigns' })
         .order('scheduled_at', { ascending: true, nullsFirst: true })
         .limit(MAX_DUE_RECIPIENT_ROWS_TO_SCAN));
 
