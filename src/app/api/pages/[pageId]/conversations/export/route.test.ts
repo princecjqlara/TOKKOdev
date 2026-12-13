@@ -85,9 +85,7 @@ function createSupabaseMock(options: { hasAccess?: boolean; hasPage?: boolean } 
     const contactsEq = vi.fn().mockReturnValue({ in: contactsIn });
     const contactsSelect = vi.fn().mockReturnValue({ eq: contactsEq });
 
-    const outboundIn = vi.fn().mockResolvedValue({ data: [], error: null });
-    const outboundEq = vi.fn().mockReturnValue({ in: outboundIn });
-    const outboundSelect = vi.fn().mockReturnValue({ eq: outboundEq });
+    const rpc = vi.fn().mockResolvedValue({ data: [], error: null });
 
     const from = vi.fn((table: string) => {
         if (table === 'user_pages') {
@@ -102,14 +100,10 @@ function createSupabaseMock(options: { hasAccess?: boolean; hasPage?: boolean } 
             return { select: contactsSelect };
         }
 
-        if (table === 'outbound_message_events') {
-            return { select: outboundSelect };
-        }
-
         throw new Error(`Unexpected table: ${table}`);
     });
 
-    return { from, contactsIn, outboundIn };
+    return { from, contactsIn, rpc };
 }
 
 describe('GET /api/pages/[pageId]/conversations/export', () => {
@@ -220,7 +214,7 @@ describe('GET /api/pages/[pageId]/conversations/export', () => {
 
     it('adds exact app and automation attribution when a send event was recorded', async () => {
         const supabase = createSupabaseMock();
-        supabase.outboundIn.mockResolvedValue({
+        supabase.rpc.mockResolvedValue({
             data: [{
                 message_id: 'message_2',
                 source_type: 'automation',
@@ -239,6 +233,9 @@ describe('GET /api/pages/[pageId]/conversations/export', () => {
         });
         const body = await response.json();
 
+        expect(supabase.rpc).toHaveBeenCalledWith('tokko_export_attribution', {
+            p_page: 'page_1', p_ids: ['message_2']
+        });
         expect(body.messages[1]).toEqual(expect.objectContaining({
             sentBy: 'Study Page',
             direction: 'outgoing',

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionFromRequest } from '@/lib/get-session';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { lookupExportAttribution, type ExportAttribution } from '@/lib/export-attribution';
 import {
     getConversationIdForPsid,
     getConversationMessages,
@@ -53,16 +54,6 @@ type ExportedMessage = {
     message: string;
     sentAt: string;
     createdTime: string;
-};
-
-type OutboundMessageEventRecord = {
-    message_id: string;
-    source_type: 'manual' | 'campaign' | 'automation' | 'welcome';
-    source_id: string | null;
-    source_name: string | null;
-    actor_user_id: string | null;
-    actor_name: string | null;
-    message_kind: string | null;
 };
 
 const FACEBOOK_EXPORT_CONCURRENCY = 16;
@@ -235,22 +226,13 @@ async function addOutboundAttribution(
     )];
     if (pageMessageIds.length === 0) return rows;
 
-    const events = new Map<string, OutboundMessageEventRecord>();
+    const events = new Map<string, ExportAttribution>();
 
     try {
         const eventGroups = await mapWithConcurrency(
             chunkArray(pageMessageIds, SUPABASE_IN_FILTER_BATCH_SIZE),
             ATTRIBUTION_LOOKUP_CONCURRENCY,
-            async (batch) => {
-                const { data, error } = await supabase
-                    .from('outbound_message_events')
-                    .select('message_id, source_type, source_id, source_name, actor_user_id, actor_name, message_kind')
-                    .eq('page_id', pageId)
-                    .in('message_id', batch);
-
-                if (error) throw error;
-                return (data || []) as OutboundMessageEventRecord[];
-            }
+            (batch) => lookupExportAttribution(supabase, pageId, batch)
         );
         for (const event of eventGroups.flat()) events.set(event.message_id, event);
     } catch (error) {

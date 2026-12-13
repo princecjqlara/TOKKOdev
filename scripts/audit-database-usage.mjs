@@ -30,7 +30,8 @@ async function main() {
         await db.connect();
         report.connected = true;
         report.stage = 'begin_read_only';
-        await db.query('BEGIN READ ONLY');
+        // Count both sides of an hourly move against the same snapshot.
+        await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
         await db.query("SET LOCAL statement_timeout='8s'");
         report.stage = 'database_size';
         report.database = (await db.query('WITH measured AS MATERIALIZED (SELECT pg_database_size(current_database()) AS bytes) SELECT bytes, pg_size_pretty(bytes) AS size FROM measured')).rows[0];
@@ -55,6 +56,23 @@ async function main() {
             s.n_live_tup AS estimated_rows,s.n_dead_tup AS estimated_dead_rows,s.seq_scan,s.idx_scan,s.n_tup_ins,s.n_tup_upd,s.n_tup_del
             FROM pg_stat_user_tables s WHERE s.schemaname IN('public','app_private','cron','net')
             ORDER BY pg_total_relation_size(s.relid) DESC LIMIT 30`)).rows;
+        // Optional counts scan storage, so keep the normal inventory cheap.
+        if (process.argv.includes('--message-history')) {
+            report.stage = 'message_history';
+            const { rows: [state] } = await db.query(`SELECT
+                to_regclass('app_private.campaign_message_blocks') IS NOT NULL AS blocks_available,
+                EXISTS(SELECT FROM app_private.schema_migrations WHERE version='20261214_002') AS packing_enabled`);
+            const { rows: [raw] } = await db.query(`SELECT
+                count(*)::int AS raw_campaign_messages,
+                count(*) FILTER (WHERE created_at < now()-interval '1 hour')::int AS eligible_to_pack,
+                count(*) FILTER (WHERE created_at >= now()-interval '24 hours')::int AS raw_last_day
+                FROM public.outbound_message_events WHERE source_type='campaign'`);
+            const packed = state.blocks_available ? (await db.query(`SELECT count(*)::int AS blocks,
+                coalesce(sum(cardinality(message_keys)),0)::int AS packed_messages
+                FROM app_private.campaign_message_blocks`)).rows[0] : { blocks: 0, packed_messages: 0 };
+            report.messageHistory = { ...state, ...raw, ...packed,
+                campaign_entries: raw.raw_campaign_messages + packed.packed_messages };
+        }
         report.stage = 'connection_metadata';
         report.connections = (await db.query(`SELECT state,count(*)::int AS count FROM pg_stat_activity
             WHERE datname=current_database() AND backend_type='client backend' GROUP BY state`)).rows;

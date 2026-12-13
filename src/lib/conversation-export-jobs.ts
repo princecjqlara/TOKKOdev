@@ -1,6 +1,7 @@
 import { traceFunction, traceProgress, traceOutcome } from '@/lib/operation-telemetry';
 import { randomUUID } from 'crypto';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { lookupExportAttribution, type ExportAttribution } from '@/lib/export-attribution';
 import {
     FacebookGraphApiError,
     getConversationForPsid,
@@ -121,16 +122,6 @@ type ExportedMessage = {
     createdTime: string;
 };
 
-type OutboundEvent = {
-    message_id: string;
-    source_type: 'manual' | 'campaign' | 'automation' | 'welcome';
-    source_id: string | null;
-    source_name: string | null;
-    actor_user_id: string | null;
-    actor_name: string | null;
-    message_kind: string | null;
-};
-
 function normalizeContactIds(value: unknown): string[] {
     if (!Array.isArray(value)) return [];
     return value.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()));
@@ -210,19 +201,11 @@ async function addOutboundAttribution(pageId: string, rows: ExportedMessage[]) {
     if (messageIds.length === 0) return rows;
 
     const supabase = getSupabaseAdmin();
-    const events = new Map<string, OutboundEvent>();
+    const events = new Map<string, ExportAttribution>();
     try {
         const eventGroups = await mapWithConcurrency(
             chunkArray(messageIds, SUPABASE_IN_FILTER_BATCH_SIZE),
-            async (ids) => {
-                const { data, error } = await supabase
-                    .from('outbound_message_events')
-                    .select('message_id, source_type, source_id, source_name, actor_user_id, actor_name, message_kind')
-                    .eq('page_id', pageId)
-                    .in('message_id', ids);
-                if (error) throw error;
-                return (data || []) as OutboundEvent[];
-            },
+            (ids) => lookupExportAttribution(supabase, pageId, ids),
             ATTRIBUTION_LOOKUP_CONCURRENCY
         );
         for (const event of eventGroups.flat()) events.set(event.message_id, event);

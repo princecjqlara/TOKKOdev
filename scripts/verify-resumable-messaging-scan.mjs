@@ -67,6 +67,61 @@ export async function verifyResumableMessagingScan(db, page, owner, contact) {
  eq((await record(reverse)).accepted,2);
  eq(await countMessage('reverse-echo'),1);
  await db.exec('ROLLBACK');
+ await db.exec('RESET enable_seqscan');
+ // Match the observed 89-byte average provider identifier. Use outbound
+ // fixtures so this does not change any episode or scan expectations.
+ await db.query(`INSERT INTO tokko_inquiry_events(page_id,contact_id,message_id,kind,source,occurred_at,returning_after_days,time_basis)
+   SELECT $1,$2,md5(i::text)||md5((i+1)::text)||left(md5((i+2)::text),24),
+     'outbound','messenger',now()-i*interval '1 second',30,'provider' FROM generate_series(1,10000) i`,[page,contact]);
+ await db.exec('VACUUM FULL tokko_inquiry_events');
+ const size = table => scalar(`SELECT pg_total_relation_size('${table}')::int value`);
+ const inquiryBefore = await size('tokko_inquiry_events');
+ const beforeDigest = (await episodes()).rows;
+ await db.exec(`ALTER TABLE outbound_message_events ADD COLUMN source_id uuid, ADD COLUMN source_name text,
+   ADD COLUMN actor_name text, ADD COLUMN message_kind text, ADD COLUMN created_at timestamptz DEFAULT now();`);
+ const compactHistory = fs.readFileSync('database/migration_compact_message_history.sql','utf8');
+ await db.exec(compactHistory.replace(/COMMIT;\s*$/, 'ROLLBACK;'));
+ eq(await scalar("SELECT to_regclass('app_private.campaign_message_blocks') IS NULL value"),true);
+ eq(await scalar("SELECT count(*)::int value FROM tokko_inquiry_events WHERE message_id='compact-key-replay'"),1);
+ await db.exec(compactHistory);
+ const inquiryAfter = await size('tokko_inquiry_events');
+ eq(inquiryAfter < inquiryBefore,true);
+ eq((await episodes()).rows,beforeDigest);
+ await db.query('SELECT record_tokko_inquiry_events($1,$2,$3,false)',[page,contact,JSON.stringify(replay)]);
+ eq(await scalar("SELECT count(*)::int value FROM tokko_inquiry_events e WHERE e.event_key='sha256:'||encode(sha256(convert_to('compact-key-replay','UTF8')),'hex')"),1);
+ for (const role of ['anon','authenticated']) {
+  eq(await scalar(`SELECT has_function_privilege('${role}','tokko_export_attribution(uuid,text[])','EXECUTE') value`),false);
+  eq(await scalar(`SELECT has_function_privilege('${role}','app_private.pack_campaign_messages(integer)','EXECUTE') value`),false);
+ }
+ await assert.rejects(()=>db.query("SELECT * FROM tokko_export_attribution($1,array_fill('test'::text,ARRAY[101]))",[page])); checks++;
+ // A mix of large and small groups exercises partial blocks. The read-only
+ // production sample averaged about twelve messages per projected block.
+ await db.exec(`UPDATE outbound_message_events SET created_at=now()-interval '2 hours', source_name='Bulk',
+     source_id=CASE WHEN substring(message_id FROM 11)::int<=5000 THEN '${owner}'::uuid
+          ELSE md5((substring(message_id FROM 11)::int % 11)::text)::uuid END,
+     message_kind='MESSAGE',contact_id='${contact}',
+     message_id=CASE WHEN substring(message_id FROM 11)::int>100 THEN rpad(message_id,88,'x') ELSE message_id END
+     WHERE message_id LIKE 'synthetic-%';
+   INSERT INTO outbound_message_events(page_id,message_id,source_type,created_at)
+     VALUES ('${page}','manual-stays','manual',now()-interval '2 days');`);
+ await db.exec('VACUUM FULL outbound_message_events');
+ const campaignBefore = await size('outbound_message_events');
+ await db.exec('BEGIN');
+ eq(await scalar('SELECT app_private.pack_campaign_messages(37) value'),37);
+ await db.exec('ROLLBACK');
+ eq(await scalar("SELECT count(*)::int value FROM outbound_message_events WHERE source_type='campaign' AND message_id LIKE 'synthetic-%'"),10000);
+ eq(await scalar('SELECT app_private.pack_campaign_messages(10000) value'),10000);
+ await db.exec('VACUUM FULL outbound_message_events');
+ const campaignAfter = await size('outbound_message_events') + await size('app_private.campaign_message_blocks');
+ eq(campaignAfter < campaignBefore,true);
+ const blocks = await scalar('SELECT count(*)::int value FROM app_private.campaign_message_blocks');
+ console.log(JSON.stringify({syntheticMessages:10000,blocks,inquiryBefore,inquiryAfter,campaignBefore,campaignAfter}));
+ eq(await scalar("SELECT max(cardinality(message_keys)) value FROM app_private.campaign_message_blocks"),40);
+ eq(await scalar("SELECT count(*)::int value FROM outbound_message_events WHERE message_id='manual-stays'"),1);
+ await db.exec('SET ROLE service_role');
+ eq(await scalar(`SELECT count(*)::int value FROM tokko_export_attribution('${page}',ARRAY(SELECT 'synthetic-'||i FROM generate_series(1,100) i)) WHERE source_name='Bulk'`),100);
+ eq(await scalar(`SELECT count(*)::int value FROM tokko_export_attribution('10000000-0000-4000-8000-000000000002',ARRAY['synthetic-1'])`),0);
+ await db.exec('RESET ROLE');
  for (const role of ['anon','authenticated']) {
   eq(await scalar(`SELECT has_function_privilege('${role}','messaging_scan_checkpoint(uuid,uuid,text,jsonb)','execute') value`),false);
  }
@@ -112,10 +167,15 @@ export async function verifyResumableMessagingScan(db, page, owner, contact) {
  const second=await scalar(`SELECT id value FROM contacts WHERE page_id='${page}' AND psid='person-1'`);
  const sent=new Date(Date.now()-2000).toISOString();
  await db.query(`INSERT INTO outbound_message_events(page_id,contact_id,message_id,source_type,sent_at) VALUES($1,$2,'newer-echo','campaign',$3)`,[page,second,sent]);
+ eq(await scalar('SELECT app_private.pack_campaign_messages(100) value'),0);
+ await db.exec("UPDATE outbound_message_events SET created_at=now()-interval '3 hours' WHERE message_id='newer-echo'");
+ eq(await scalar('SELECT app_private.pack_campaign_messages(100) value'),1);
+ eq(await scalar(`SELECT count(*)::int value FROM app_private.campaign_message('${page}','newer-echo','${contact}')`),0);
+ eq(await scalar(`SELECT count(*)::int value FROM app_private.campaign_message('${page}','newer-echo','${second}')`),1);
  await call('history',{conversation_id:'later',revision:0,events:[{message_id:'newer-echo',kind:'outbound',occurred_at:sent}],continuation:'older',done:false});
- eq(await scalar("SELECT count(*)::int value FROM tokko_inquiry_events WHERE message_id='newer-echo'"),0);
+ eq(await scalar("SELECT count(*)::int value FROM tokko_inquiry_events WHERE message_digest=sha256(convert_to('newer-echo','UTF8'))"),0);
  await call('history',{conversation_id:'later',revision:1,events:[{message_id:'older-inbound',kind:'inbound',occurred_at:new Date(Date.now()-4000).toISOString()}],done:true});
- eq(await scalar("SELECT source value FROM tokko_inquiry_events WHERE message_id='newer-echo'"),'campaign');
+ eq(await scalar("SELECT source value FROM tokko_inquiry_events WHERE message_digest=sha256(convert_to('newer-echo','UTF8'))"),'campaign');
  eq((await call('finish')).more,true);
  eq(await scalar(`SELECT messaging_auto_tag_cursor value FROM pages WHERE id='${page}'`),'outer-next');
  eq(await scalar('SELECT count(*)::int value FROM app_private.messaging_scan_batches'),0);
@@ -125,5 +185,46 @@ export async function verifyResumableMessagingScan(db, page, owner, contact) {
  await call('start',{since,next_cursor:null,conversations:[]});
  eq((await call('finish')).more,false);
  eq(await scalar(`SELECT messaging_auto_tag_checked_at::text value FROM pages WHERE id='${page}'`),boundary);
+ // Match the installed retention body exactly. A modified baseline must
+ // fail the version guard instead of replacing a newer cleanup function.
+ await db.exec(`CREATE FUNCTION public.cleanup_outbound_message_events(retention interval DEFAULT '30 days',batch_size integer DEFAULT 20000)
+ RETURNS integer LANGUAGE plpgsql AS $$
+DECLARE
+    deleted_count INTEGER;
+BEGIN
+    IF retention < INTERVAL '7 days' THEN
+        RAISE EXCEPTION 'retention must be at least 7 days';
+    END IF;
+    IF batch_size < 1000 OR batch_size > 100000 THEN
+        RAISE EXCEPTION 'batch_size must be between 1000 and 100000';
+    END IF;
+
+    WITH doomed AS (
+        SELECT id FROM public.outbound_message_events
+        WHERE created_at < NOW() - retention
+        LIMIT batch_size
+    )
+    DELETE FROM public.outbound_message_events
+    WHERE id IN (SELECT id FROM doomed);
+
+    GET DIAGNOSTICS deleted_count = ROW_COUNT;
+    RETURN deleted_count;
+END;
+$$`);
+ await db.exec(fs.readFileSync('database/migration_enable_campaign_packing.sql','utf8'));
+ await assert.rejects(()=>db.query("SELECT cleanup_outbound_message_events('6 days',1000)")); checks++;
+ await db.exec(`INSERT INTO outbound_message_events(page_id,message_id,source_type,source_name,created_at)
+    VALUES ('${page}','synthetic-1','campaign','Updated',now()-interval '2 hours'),
+           ('${page}','expires','manual','Expired',now()-interval '31 days'),
+           ('${page}','fresh','campaign','Recent',now())`);
+ const attribution = () => scalar(`SELECT source_name value FROM tokko_export_attribution('${page}',ARRAY['synthetic-1'])`);
+ eq(await attribution(),'Updated');
+ await db.exec("UPDATE app_private.campaign_message_blocks SET latest_created_at=now()-interval '31 days' WHERE message_keys @> ARRAY[app_private.message_key('newer-echo')]");
+ eq(await scalar('SELECT cleanup_outbound_message_events() value'),2);
+ eq(await scalar("SELECT count(*)::int value FROM outbound_message_events WHERE message_id='fresh'"),1);
+ eq(await scalar("SELECT count(*)::int value FROM outbound_message_events WHERE message_id='synthetic-1'"),0);
+ eq(await scalar('SELECT cleanup_outbound_message_events() value'),0);
+ eq(await scalar(`SELECT count(*)::int value FROM tokko_export_attribution('${page}',ARRAY['newer-echo'])`),0);
+ eq(await attribution(),'Updated');
  return checks;
 }

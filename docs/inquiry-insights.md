@@ -25,7 +25,9 @@ The signed Facebook webhook captures inbound messages and Page reply/stage echoe
 
 The Meta app's callback currently targets the shared Veo partner route, which returned HTTP 410 during activation checks. Its routing was not changed by this feature. Saved-history collection can advance through the existing enabled scans; webhook latency/freshness still depends on repairing that shared integration separately. Reports disclose captured-event coverage and do not claim complete history. No callback used by another app is overwritten.
 
-The event store keeps Page/contact IDs, provider message IDs, source type, actor ID when known, stage and timestamps. It does not store message text, attachments, PSIDs in event rows, inferred demographics or financial claims. Contact/Page deletion cascades to these events. New tables/views and RPCs are unavailable to anonymous and ordinary authenticated database roles; the server uses service access and the report function checks the actor's active Page membership. Settings additionally require existing Page-manager authority.
+The event store keeps Page/contact IDs, a provider message key, source type, actor ID when known, stage and timestamps. It does not store message text, attachments, PSIDs in event rows, inferred demographics or financial claims. Contact/Page deletion cascades to these events. New tables/views and RPCs are unavailable to anonymous and ordinary authenticated database roles. The server uses service access and the report function checks the actor's active Page membership. Settings additionally require existing Page-manager authority.
+
+After [the message history upgrade](message-history-storage.md), the inquiry key is a SHA-256 digest of the exact UTF-8 provider ID. The raw ID remains an input to the same ingestion RPCs. Duplicate checks still include the Page. Report episode IDs, timestamps, attribution, return policies and inbound counts are unchanged.
 
 Last event time is an observation, not proof of collector health: a quiet Page can legitimately have no new events. The existing first-interaction field coverage describes legacy records separately from tracked inquiry cohorts. No verified revenue, profit, cash or purchase forecast is inferred from these events.
 
@@ -47,9 +49,10 @@ The standalone SQL verifier uses the optional existing PGlite install under igno
 Vercel runs the complete unit regression gate with production credentials removed from the test subprocess before compiling the production app. `env:check:vercel` also checks the new storage/view columns, so an omitted insight migration blocks future verification instead of being mistaken for an empty report.
 
 API: `GET /api/pages/{pageId}/insights?from=YYYY-MM-DD&to=YYYY-MM-DD&kind=all&horizon=24`. `kind` may be `new_contact` or `returning_contact`; horizon may be 24 or 168 hours. Page managers can PATCH the same endpoint with `returning_after_days` and `response_sla_minutes`. Reports use the versioned `tokko-inquiry-v1` definition and expose their as-of time and filters. Cross-Page access, cross-origin writes and malformed filters are rejected.
-## Inquiry storage after 13 December 2026
 
-Migration `20261213_001` stores the provider message ID once. The unique constraint on `(page_id, message_id)` protects retries, including a saved-history scan that encounters a message already recorded by the webhook. Use these two columns for indexed SQL lookups. Existing PostgREST clients can explicitly select the computed field `event_key`. SQL readers can select `public.event_key(e)` for an inquiry row aliased as `e`.
+## Earlier inquiry migrations
+
+Migration `20261213_001` stores the provider message ID once. The unique constraint on `(page_id, message_id)` protects retries, including a saved-history scan that encounters a message already recorded by the webhook. After the 14 December upgrade use page_id and message_digest for indexed SQL lookups. Existing PostgREST clients can explicitly select the computed field `event_key`. SQL readers can select `public.event_key(e)` for an inquiry row aliased as `e`.
 
 The migration checks every existing key before changing the schema and stops if a key cannot be reconstructed. The performance SQL suite checks that replay preserves a single inquiry and that existing episode results survive the change.
 

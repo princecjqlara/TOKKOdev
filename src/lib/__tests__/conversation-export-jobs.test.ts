@@ -77,7 +77,9 @@ function createSupabaseMock(job: Record<string, unknown>) {
     const updates: Record<string, unknown>[] = [];
     const upload = vi.fn().mockResolvedValue({ data: { path: 'chunk.csv' }, error: null });
     const supabase = {
-        rpc: vi.fn().mockResolvedValue({ data: [job], error: null }),
+        rpc: vi.fn(async (name: string): Promise<Result> => name === 'tokko_export_attribution'
+            ? { data: [{ message_id: 'outgoing_1', source_type: 'campaign', source_name: 'Promo' }], error: null }
+            : { data: [job], error: null }),
         from: vi.fn((table: string) => {
             if (table === 'pages') {
                 return queryBuilder({
@@ -90,9 +92,6 @@ function createSupabaseMock(job: Record<string, unknown>) {
                     data: [{ id: 'contact_1', psid: 'psid_1', name: 'Customer One' }],
                     error: null
                 });
-            }
-            if (table === 'outbound_message_events') {
-                return queryBuilder({ data: [], error: null });
             }
             if (table === 'conversation_export_jobs') {
                 return {
@@ -159,6 +158,20 @@ describe('conversation export background worker', () => {
             status: 'completed', processed_items: 1, conversation_count: 1,
             message_count: 1, chunk_count: 1, claim_token: null
         });
+    });
+
+    it('matches grouped campaign metadata for the authorized Page when generating CSV', async () => {
+        const { supabase, upload } = createSupabaseMock(baseJob());
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        mocks.getConversationMessages.mockResolvedValue([{
+            id: 'outgoing_1', message: 'Hello', created_time: '2026-09-07T00:00:00.000Z',
+            from: { id: 'fb_page_1', name: 'My Page' }
+        }]);
+        await processOneConversationExportBatch('job_1');
+        expect(supabase.rpc).toHaveBeenCalledWith('tokko_export_attribution', {
+            p_page: 'page_1', p_ids: ['outgoing_1']
+        });
+        expect(upload.mock.calls[0][1].toString()).toContain('"campaign","Promo"');
     });
 
     it('resumes an all-conversation job without adding a second CSV header', async () => {
