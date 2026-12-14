@@ -5,7 +5,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
     status, headers: { 'Content-Type': 'application/json' }
 });
 const page = { id: 'page_1', access_token: 'test-page-token' };
-const mockTransport = () => vi.fn<Parameters<typeof fetch>, ReturnType<typeof fetch>>();
+const mockTransport = () => vi.fn<typeof fetch>();
 
 async function admin(transport: typeof fetch) {
     vi.stubGlobal('fetch', transport);
