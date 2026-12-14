@@ -22,7 +22,17 @@ export function validateUsageAuditTarget(env, expectedProject) {
 
 // The hourly snapshots only retain the eight largest relations. A table
 // entering or leaving that list must not be counted as growing from zero.
-export function compareHealthSnapshots([latest, prior]) {
+/**
+ * @param {Array<{
+ *   captured_at: string | Date,
+ *   database_bytes: string | number,
+ *   pending_recipient_count: string | number,
+ *   largest_relations: Array<{schemaname: string, relname: string,
+ *     total_bytes: string | number, live_tuple_estimate: string | number}>
+ * }>} snapshots Newest first. A new installation may have fewer than two.
+ */
+export function compareHealthSnapshots(snapshots) {
+    const [latest, prior] = snapshots;
     if (!latest || !prior) return null;
     const relations = [];
     for (const current of latest.largest_relations) {
