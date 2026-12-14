@@ -26,6 +26,26 @@ export type CampaignRecipientResult = {
     diagnostic?: DeliveryDiagnostic;
 };
 
+function validBatch(data: unknown, batchSize: number): ClaimedCampaignRecipient[] {
+    if (!Array.isArray(data) || data.length > batchSize || data.some(row =>
+        typeof row?.contact_id !== 'string' || !row.contact_id || typeof row?.claim_token !== 'string' || !row.claim_token)) {
+        throw new Error('Database did not return a valid campaign recipient batch.');
+    }
+    return data as ClaimedCampaignRecipient[];
+}
+
+export async function claimCampaignSlice({ supabase, campaignId, batchSize, dueAt, includeUnscheduledRecipients = false }: {
+    supabase: SupabaseAdmin; campaignId: string; batchSize: number; dueAt?: string; includeUnscheduledRecipients?: boolean;
+}) {
+    const { data, error } = await databaseRequest(supabase.rpc('tokko_claim_campaign_slice', {
+        p_campaign_id: campaignId, p_batch_size: batchSize, p_due_at: dueAt || null,
+        p_include_unscheduled: includeUnscheduledRecipients
+    }));
+    if (error) throw error;
+    if (typeof data?.status !== 'string' || !data.status) throw new Error('Database did not return a campaign state.');
+    return { status: data.status as string, batch: validBatch(data.batch, batchSize) };
+}
+
 export async function claimCampaignRecipients({
     supabase,
     campaignId,
@@ -47,11 +67,7 @@ export async function claimCampaignRecipients({
     }));
 
     if (error) throw error;
-    if (!Array.isArray(data) || data.length > batchSize || data.some(row =>
-        typeof row?.contact_id !== 'string' || !row.contact_id || typeof row?.claim_token !== 'string' || !row.claim_token)) {
-        throw new Error('Database did not return a valid campaign recipient batch.');
-    }
-    return data as ClaimedCampaignRecipient[];
+    return validBatch(data, batchSize);
 }
 
 export async function finishCampaignRecipient({
@@ -96,13 +112,15 @@ export async function finishCampaignRecipientBatch({
 
     for (let attempt = 0; attempt < 3; attempt++) {
         try {
-            const { data, error } = await databaseRequest(supabase.rpc('finish_campaign_recipient_batch', {
+            const { data, error } = await databaseRequest(supabase.rpc('tokko_save_campaign_checkpoint', {
                 p_campaign_id: campaignId,
                 p_claim_token: claimToken,
                 p_results: results
             }));
 
-            if (!error && Number(data) === results.length) return;
+            if (!error && data?.completed === results.length && typeof data.status === 'string' && data.status) {
+                return data.status as string;
+            }
             lastError = error || new Error('Not every recipient claim was completed');
         } catch (error) {
             // Transport failures and database deadlines throw instead of

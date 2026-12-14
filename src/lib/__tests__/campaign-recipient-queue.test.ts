@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DATABASE_REQUEST_TIMEOUT_MS } from '../database-request';
-import { claimCampaignRecipients, finishCampaignRecipientBatch, getCampaignDeliveryProgress } from '../campaign-recipient-queue';
+import { claimCampaignSlice, claimCampaignRecipients, finishCampaignRecipientBatch, getCampaignDeliveryProgress } from '../campaign-recipient-queue';
 
 vi.mock('../supabase', () => ({ getSupabaseAdmin: vi.fn() }));
 
@@ -24,10 +24,24 @@ describe('saving campaign delivery results', () => {
         await expect(claimCampaignRecipients({ supabase: { rpc } as never, campaignId: 'campaign', batchSize: 25 }))
             .rejects.toThrow('valid campaign recipient batch');
     });
+    it('rejects a missing status or malformed combined batch', async () => {
+        for (const data of [null, {}, { batch: [] }, { status: 'sending' }, { status: 'sending', batch: [{}] }]) {
+            const rpc = vi.fn().mockResolvedValue({ data, error: null });
+            await expect(claimCampaignSlice({ supabase: { rpc } as never, campaignId: 'campaign', batchSize: 1 })).rejects.toThrow();
+        }
+    });
+
+    it('saves accepted receipts and observes a manual Stop in one request', async () => {
+        const rpc = vi.fn().mockResolvedValue({ data: { completed: 1, status: 'draft' }, error: null });
+        await expect(finishCampaignRecipientBatch({ supabase: { rpc } as never,
+            campaignId: 'campaign', claimToken: 'claim', results })).resolves.toBe('draft');
+        expect(rpc).toHaveBeenCalledTimes(1);
+    });
+
     it('retries a thrown database deadline with the same claim and delivery results', async () => {
         vi.useFakeTimers();
         const rpc = vi.fn().mockImplementationOnce(() => new Promise(() => {}))
-            .mockResolvedValue({ data: 1, error: null });
+            .mockResolvedValue({ data: { completed: 1, status: 'sending' }, error: null });
         const pending = finishCampaignRecipientBatch({ supabase: { rpc } as never,
             campaignId: 'campaign', claimToken: 'claim', results });
         await vi.advanceTimersByTimeAsync(DATABASE_REQUEST_TIMEOUT_MS + 250);
@@ -40,7 +54,7 @@ describe('saving campaign delivery results', () => {
     it('retries both incomplete results and transport errors before the third save succeeds', async () => {
         vi.useFakeTimers();
         const rpc = vi.fn().mockResolvedValueOnce({ data: 0, error: null })
-            .mockRejectedValueOnce(new Error('fetch failed')).mockResolvedValue({ data: 1, error: null });
+            .mockRejectedValueOnce(new Error('fetch failed')).mockResolvedValue({ data: { completed: 1, status: 'sending' }, error: null });
         const pending = finishCampaignRecipientBatch({ supabase: { rpc } as never,
             campaignId: 'campaign', claimToken: 'claim', results });
         await vi.advanceTimersByTimeAsync(750);

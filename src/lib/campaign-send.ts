@@ -13,7 +13,7 @@ import {
 } from './send-errors';
 import { getSupabaseAdmin } from './supabase';
 import {
-    claimCampaignRecipients,
+    claimCampaignSlice,
     finishCampaignRecipientBatch,
     getCampaignDeliveryProgress,
     releaseCampaignRecipientBatch
@@ -579,15 +579,13 @@ async function sendCampaignByIdImplementation({
         while (processedThisRun < MAX_RECIPIENTS &&
             Date.now() - startTime + estimatedRecipientDurationMs + DATABASE_REQUEST_TIMEOUT_MS < MAX_PROCESSING_TIME) {
             const batchStartedAt = Date.now();
-            const { data: currentCampaign, error: currentCampaignError } = await databaseRequest(supabase
-                .from('campaigns')
-                .select('status')
-                .eq('id', campaignId)
-                .single());
-
-            if (currentCampaignError) throw currentCampaignError;
-
-            if (currentCampaign?.status !== 'sending') {
+            // The database checks Stop under a row lock in the same call as the claim.
+            const claimSize = MAX_SEND_BATCH_SIZE === 1 ? 1 : Math.min(500, sendBatchSizeThisRun * 5);
+            const currentCampaign = await claimCampaignSlice({
+                supabase, campaignId, batchSize: Math.min(claimSize, MAX_RECIPIENTS - processedThisRun),
+                dueAt, includeUnscheduledRecipients
+            });
+            if (currentCampaign.status !== 'sending') {
                 const progress = await getCampaignDeliveryProgress(supabase, campaignId);
                 return {
                     status: 200,
@@ -609,17 +607,7 @@ async function sendCampaignByIdImplementation({
                 };
             }
 
-            // Prefetch work while learning speed too. The adaptive gate still
-            // controls actual message starts; fetching need not idle the workers.
-            const claimSize = MAX_SEND_BATCH_SIZE === 1 ? 1 : Math.min(500, sendBatchSizeThisRun * 5);
-            const batch = await claimCampaignRecipients({
-                supabase,
-                campaignId,
-                batchSize: Math.min(claimSize, MAX_RECIPIENTS - processedThisRun),
-                dueAt,
-                includeUnscheduledRecipients
-            });
-
+            const { batch } = currentCampaign;
             if (batch.length === 0) break;
 
             const outboundEvents: OutboundMessageEventInput[] = [];
@@ -876,14 +864,9 @@ async function sendCampaignByIdImplementation({
                 saveChain = saveChain.then(async () => {
                     if (saveFailed) return;
                     try {
-                        await finishCampaignRecipientBatch({ supabase, campaignId, claimToken: batch[0].claim_token, results: receipts });
+                        const checkpointStatus = await finishCampaignRecipientBatch({ supabase, campaignId, claimToken: batch[0].claim_token, results: receipts });
                         for (const receipt of receipts) checkpointed.add(receipt.contact_id);
-                        // Check Stop while refilling a large claim instead of
-                        // waiting for every slow recipient in the claim.
-                        const { data: current, error } = await databaseRequest(supabase.from('campaigns')
-                            .select('status').eq('id', campaignId).single());
-                        if (error) { batchPause = { error: error.message, retryable: isRetryableInfrastructureError(error) }; }
-                        else if (current?.status !== 'sending') batchPause = { error: 'Campaign stopped. Unsent recipients remain saved.', retryable: false };
+                        if (checkpointStatus !== 'sending') batchPause = { error: 'Campaign stopped. Unsent recipients remain saved.', retryable: false };
                         // Small time-based checkpoints already save receipts
                         // and check Stop. Avoid a third database round trip on
                         // each one while the Page is sending slowly.
@@ -1115,6 +1098,10 @@ async function sendCampaignByIdImplementation({
             failed: progress.failed
         };
     } catch (error) {
+        if ((error as { code?: string })?.code === 'TK409') {
+            return { status: 409, body: { success: false, retryable: false,
+                message: 'Another campaign is already sending this message to overlapping contacts. Review the active campaign before starting this draft.' } };
+        }
         if (categorizeSendError(error) === 'rate_limited') {
             pageRateLimited = true;
             const meta = error as MetaDeliveryFeedback & { code?: number };

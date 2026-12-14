@@ -433,6 +433,20 @@ describe('POST /api/pages/[pageId]/contacts/tracked-bulk-message', () => {
         expect(supabase.campaignRecipientsInsert).not.toHaveBeenCalled();
     });
 
+    it('keeps a matching new draft out of background delivery', async () => {
+        const supabase = createSupabaseMock();
+        const query: any = { then: (resolve: (value: unknown) => unknown) =>
+            Promise.resolve({ error: { code: 'TK409', message: 'Duplicate' } }).then(resolve) };
+        query.eq = () => query;
+        supabase.campaignsUpdate.mockReturnValueOnce(query);
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        const response = await POST(createRequest({ messagePart1: 'Fixture', envelopeWrapper: 'none', selection: { mode: 'all' } }),
+            { params: Promise.resolve({ pageId: 'page_1' }) });
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({ campaignId: 'campaign_atomic_1', duplicate: true, campaignReady: false });
+        expect(supabase.rpc).toHaveBeenCalledOnce();
+    });
+
     it('returns the real saved campaign when queue activation fails after creation', async () => {
         const supabase = createSupabaseMock();
         const query: any = { then: (resolve: (value: unknown) => unknown) => Promise.resolve({ error: { message: 'Connection failed' } }).then(resolve) };

@@ -131,7 +131,8 @@ function createSupabaseMock(
             concurrency: args.p_concurrency ?? options.deliveryBatchSize ?? 10,
             interval_ms: args.p_interval_ms ?? options.deliveryIntervalMs ?? 0, retry_at: options.deliveryRetryAt || null,
             growth_after: options.deliveryGrowthAfter || null }, error: null };
-        if (name === 'claim_campaign_recipients') {
+        if (name === 'tokko_claim_campaign_slice') {
+            if (campaignRecord.status !== 'sending') return { data: { status: campaignRecord.status, batch: [] }, error: null };
             claimRpc(args);
             if (options.claimStalls) return new Promise<never>(() => {});
             if (options.claimError) return { data: null, error: options.claimError };
@@ -144,10 +145,10 @@ function createSupabaseMock(
                 contact_best_hour: null,
                 claim_token: 'claim_token_1'
             }));
-            return { data: claimed, error: null };
+            return { data: { status: campaignRecord.status, batch: claimed }, error: null };
         }
 
-        if (name === 'finish_campaign_recipient_batch') {
+        if (name === 'tokko_save_campaign_checkpoint') {
             finishBatchRpc(args);
             for (const result of args.p_results) {
                 claimedRecipients.delete(result.contact_id);
@@ -155,7 +156,7 @@ function createSupabaseMock(
                 else failedCount += 1;
             }
             if (options.stopAfterFirstBatch) campaignRecord.status = 'draft';
-            return { data: args.p_results.length, error: null };
+            return { data: { completed: args.p_results.length, status: campaignRecord.status }, error: null };
         }
 
         if (name === 'get_campaign_delivery_progress') {
@@ -304,8 +305,8 @@ describe('sendCampaignById', () => {
                 advanced = true;
                 // Another worker completes a recipient after this request's
                 // campaign read and before its conditional activation write.
-                await rpc('claim_campaign_recipients', { p_batch_size: 1 });
-                await rpc('finish_campaign_recipient_batch', {
+                await rpc('tokko_claim_campaign_slice', { p_batch_size: 1 });
+                await rpc('tokko_save_campaign_checkpoint', {
                     p_results: [{ contact_id: 'done', success: true }]
                 });
                 Object.assign(supabase.campaignRecord, {
@@ -947,7 +948,7 @@ describe('sendCampaignById', () => {
             const rpc = supabase.rpc.getMockImplementation()!;
             supabase.rpc.mockImplementation(async (name, args) => {
                 await wait(20);
-                return rpc(name, name === 'claim_campaign_recipients'
+                return rpc(name, name === 'tokko_claim_campaign_slice'
                     ? { ...args, p_batch_size: Math.min(args.p_batch_size, settings.fetchedBatchSize) }
                     : args);
             });
@@ -977,9 +978,9 @@ describe('sendCampaignById', () => {
         console.info('Synthetic sender benchmark (200ms Meta latency, 20ms database latency; no real sends):', JSON.stringify(metrics));
     }, 30_000); // Allow CPU time for 5,000 simulated sends; virtual-time assertions above measure throughput.
 
-    it('reduces slow-database waits without exceeding a recovering Page message rate', async () => {
+    it.each([2000, 3000])('reduces gateway calls at %ims latency without exceeding the recovering Page rate', async latency => {
         vi.useFakeTimers();
-        const metrics: Array<{ prefetch: boolean; elapsedMs: number; claims: number }> = [];
+        const metrics: Array<{ prefetch: boolean; elapsedMs: number; claims: number; requests: number }> = [];
         for (const prefetch of [false, true]) {
             const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
             const supabase = createSupabaseMock('sending', {
@@ -990,9 +991,9 @@ describe('sendCampaignById', () => {
                 }))
             });
             const rpc = supabase.rpc.getMockImplementation()!;
-            supabase.rpc.mockImplementation(async (name, args) => { await wait(2000); return rpc(name, args); });
+            supabase.rpc.mockImplementation(async (name, args) => { await wait(latency); return rpc(name, args); });
             const read = supabase.campaignSingle.getMockImplementation()!;
-            supabase.campaignSingle.mockImplementation(async () => { await wait(2000); return read(); });
+            supabase.campaignSingle.mockImplementation(async () => { await wait(latency); return read(); });
             const starts: number[] = [];
             vi.mocked(sendMessage).mockImplementation(async () => {
                 starts.push(Date.now()); await wait(200); return { message_id: 'accepted' };
@@ -1003,11 +1004,15 @@ describe('sendCampaignById', () => {
             await vi.runAllTimersAsync();
             expect((await pending).body).toMatchObject({ success: true, sent: 20 });
             expect(starts.slice(1).every((time, i) => time - starts[i] >= 5000)).toBe(true);
-            metrics.push({ prefetch, elapsedMs: Date.now() - started, claims: supabase.claimRpc.mock.calls.length });
+            metrics.push({ prefetch, elapsedMs: Date.now() - started, claims: supabase.claimRpc.mock.calls.length,
+                requests: supabase.rpc.mock.calls.length + supabase.campaignSingle.mock.calls.length });
         }
         expect(metrics[1].claims).toBe(metrics[0].claims / 5);
-        expect(metrics[1].elapsedMs).toBeLessThan(metrics[0].elapsedMs);
-        console.info('Recovery benchmark (2s database latency, 5s message spacing; no real sends):', JSON.stringify(metrics));
+        expect(metrics[1].requests).toBeLessThan(metrics[0].requests);
+        // At 2s the combined calls already fit inside the 5s pacing window.
+        expect(metrics[1].elapsedMs).toBeLessThanOrEqual(metrics[0].elapsedMs);
+        if (latency === 3000) expect(metrics[1].elapsedMs).toBeLessThan(metrics[0].elapsedMs);
+        console.info('Recovery benchmark (5s message spacing, simulated sends)', JSON.stringify(metrics));
     });
 
     it('blocks an incompletely materialized campaign before any recipient is sent', async () => {
@@ -1389,7 +1394,7 @@ describe('sendCampaignById', () => {
         const rpc = supabase.rpc.getMockImplementation()!;
         let saves = 0;
         supabase.rpc.mockImplementation(async (name, args) => {
-            if (name === 'finish_campaign_recipient_batch' && ++saves < 3) throw new Error('fetch failed');
+            if (name === 'tokko_save_campaign_checkpoint' && ++saves < 3) throw new Error('fetch failed');
             return rpc(name, args);
         });
         vi.mocked(sendMessage).mockResolvedValue({ message_id: 'accepted' });
@@ -1413,7 +1418,7 @@ describe('sendCampaignById', () => {
         supabase.rpc.mockImplementation(async (name, args) => {
             const shouldFail = failedWrite === 'feedback'
                 ? name === 'report_page_campaign_delivery_feedback' && args.p_concurrency != null && failures < 1
-                : name === 'finish_campaign_recipient_batch' && failures < 3;
+                : name === 'tokko_save_campaign_checkpoint' && failures < 3;
             if (shouldFail) {
                 failures++;
                 return { data: null, error: { code: '08000', message: 'Checkpoint service unavailable' } };
@@ -1460,7 +1465,7 @@ describe('sendCampaignById', () => {
         ] });
         const read = supabase.campaignSingle.getMockImplementation()!;
         let reads = 0;
-        supabase.campaignSingle.mockImplementation(async () => ++reads === 3
+        supabase.campaignSingle.mockImplementation(async () => ++reads === 2
             ? { data: null, error: { code: '08006', message: 'Connection failed' } } as any
             : read());
         vi.mocked(sendMessage).mockRejectedValueOnce(new Error('fetch failed')).mockResolvedValue({ message_id: 'accepted' });
@@ -1478,7 +1483,7 @@ describe('sendCampaignById', () => {
         const rpc = supabase.rpc.getMockImplementation()!;
         let saves = 0;
         supabase.rpc.mockImplementation(async (name, args) => {
-            if (name === 'finish_campaign_recipient_batch') {
+            if (name === 'tokko_save_campaign_checkpoint') {
                 if (++saves === 1) {
                     await rpc(name, args); // Commit succeeded, but its response was lost.
                     throw new Error('fetch failed');
@@ -1902,7 +1907,7 @@ describe('sendCampaignById', () => {
         const supabase = createSupabaseMock('sending');
         const rpc = supabase.rpc.getMockImplementation()!;
         supabase.rpc.mockImplementation(async (name, args) => {
-            if (name === 'claim_campaign_recipients') {
+            if (name === 'tokko_claim_campaign_slice') {
                 supabase.campaignRecord.status = 'draft';
                 supabase.campaignRecord.background_delivery_enabled = false;
                 throw new Error('Network timeout');

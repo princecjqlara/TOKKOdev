@@ -655,6 +655,14 @@ export async function POST(
                 })
                 .eq('id', atomicCampaign.campaign_id)
                 .eq('status', 'draft'));
+            if (queueError?.code === 'TK409' && templateMediaHeader) {
+                // The blocked activation rolled back the header in the same update.
+                const { error: saveError } = await databaseRequest(supabase.from('campaigns')
+                    .update({ template_media_header: templateMediaHeader })
+                    .eq('id', atomicCampaign.campaign_id).eq('status', 'draft'));
+                if (saveError) return NextResponse.json({ duplicate: true, campaignId: savedCampaignId,
+                    campaignReady: false, message: 'Duplicate send blocked. Review the draft and reselect its media before sending.' }, { status: 409 });
+            }
             if (queueError) throw queueError;
 
             const recipientCount = Number(atomicCampaign.recipient_count || 0);
@@ -932,7 +940,13 @@ export async function POST(
             }
         });
     } catch (error) {
-        console.error('Error creating tracked bulk message:', error);
+        if ((error as { code?: string })?.code === 'TK409') {
+            return NextResponse.json({ error: 'Duplicate bulk send', campaignId: savedCampaignId,
+                campaignReady: false, duplicate: true,
+                message: 'An active campaign already queues this message for overlapping contacts. No new send started. Review the existing campaign and saved draft before retrying.' },
+                { status: 409 });
+        }
+        console.error('Error creating tracked bulk message.');
         return NextResponse.json(
             { error: 'Failed to create tracked bulk message', message: (error as Error).message,
                 ...(savedCampaignId ? { campaignId: savedCampaignId, campaignReady: savedAudienceReady,

@@ -41,6 +41,14 @@ Migration `20261214_008` requires ledger entry `20261214_007`. Before deploying 
 
 Migration `20261214_009` gives campaigns priority over automatic scans and imports during active leases and for the first two minutes after Page cooldown. The same backup and rollback checks apply. To revert, restore the previous application first, then the captured definitions in reverse migration order. Preserve campaign state, grants, job schedules and leases. Never replay historical queue setup scripts on production.
 
+### Campaign gateway requests
+
+Migration `20261214_010` requires `20261214_009` and checks the exact installed claim and receipt definitions. Back up functions, grants, triggers, schedules and the migration ledger. Verify a transactional rollback before applying once. Verify both service-only RPCs in the API schema before deploying the client. Run `node scripts/verify-campaign-gateway.mjs` against the disposable PGlite tooling. Set `TOKKO_TEST_TOOLS` to the tooling package.json if it is outside the current checkout.
+
+The sender checks Stop and claims work in one request. Each checkpoint returns the status alongside its receipt count. Leave the original queue procedures in place. The first activation of an immediate draft with overlapping unsent recipients and identical content on the same active Page returns HTTP 409. The draft stays saved. Review it alongside the active campaign. No existing queues are automatically merged. To roll back, revert the client first, wait for existing workers to exit, then remove only the new trigger and three functions in a transaction with the corresponding ledger entry.
+
+Log ingestion accumulates over the billing cycle. Check gateway request counts and the project-filtered usage chart separately. The configured `cron.log_statement=false` override requires a restart. Confirm `pending_restart=false` and the effective value afterward. Keep cron results, errors and manual Stop checks enabled.
+
 ## Check before using or deploying
 
 ```powershell

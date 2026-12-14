@@ -1077,6 +1077,10 @@ export default function ContactsPage() {
                 try { window.localStorage.setItem(getLastBulkCampaignKey(selectedPageId), savedCampaignId); }
                 catch { /* The saved server queue does not depend on browser storage. */ }
             }
+            if (!createResponse.ok && createResponse.status === 409 && createData.duplicate === true) {
+                alert(createData.message);
+                return;
+            }
             if (!createResponse.ok) {
                 campaignReadyToSend = createData.campaignReady === true;
                 throw new Error(createData.message || 'Failed to create tracked bulk send');
