@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-export function middleware(request: NextRequest) {
+export function proxy(request: NextRequest) {
     const path = request.nextUrl.pathname;
-    // Cron endpoints are intentionally public so schedulers need only the URL.
+    // Worker routes authenticate inside the handler.
     if (path.startsWith('/api/cron/')) {
         return NextResponse.next();
     }
@@ -12,5 +12,5 @@ export function middleware(request: NextRequest) {
     }
     return NextResponse.next();
 }
-// Cron routes always pass through. Skip the Vercel middleware invocation entirely.
+// Skip the extra proxy invocation for authenticated workers.
 export const config = { matcher: ['/api/((?!cron/).*)'] };

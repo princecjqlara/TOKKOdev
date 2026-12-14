@@ -1,3 +1,4 @@
+vi.mock('@/lib/worker-auth', () => ({ workerAuthorized: () => true }));
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DATABASE_REQUEST_TIMEOUT_MS } from '@/lib/database-request';
 import type { NextRequest } from 'next/server';
@@ -21,7 +22,7 @@ vi.mock('@/lib/campaign-send', () => ({
 it('identifies the deployed worker through a read-only preflight', () => {
     const response=OPTIONS();
     expect(response.status).toBe(204);
-    expect(response.headers.get('X-Tokko-Campaign-Worker-Version')).toBe('2026-11-11-shared-quotas');
+    expect(response.headers.get('X-Tokko-Campaign-Worker-Version')).toBe('2026-12-14-signed');
 });
 
 type CampaignRow = {
@@ -556,6 +557,19 @@ describe('GET /api/cron/campaign-scheduled', () => {
         mocks.sendCampaignById.mockResolvedValue({ success: true, body: { partial: true } });
         await GET(createRequest());
         expect(mocks.sendCampaignById).toHaveBeenCalledTimes(1);
+    });
+
+    it('reserves all four dispatch slots for ready Pages', async () => {
+        const { GET } = await loadRoute();
+        const campaigns = Array.from({ length: 8 }, (_, i) => ({
+            ...createCampaign({ id: 'c' + i, page_id: 'p' + i, status: 'sending', scheduled_at: null }),
+            pages: { campaign_delivery_lease_until: i < 3 ? '2099-01-01T00:00:00Z' : null,
+                campaign_delivery_cooldown_until: i === 3 ? '2099-01-01T00:00:00Z' : null }
+        }));
+        mocks.getSupabaseAdmin.mockReturnValue(createSupabaseMock({ campaignLevelCampaigns: [], immediateCampaigns: campaigns }));
+        mocks.sendCampaignById.mockResolvedValue({ success: true, body: { partial: true } });
+        await GET(createRequest());
+        expect(mocks.sendCampaignById.mock.calls.map(([options]) => options.campaignId)).toEqual(['c4','c5','c6','c7']);
     });
 
     it('finds another Page behind several immediate campaigns for one Page', async () => {

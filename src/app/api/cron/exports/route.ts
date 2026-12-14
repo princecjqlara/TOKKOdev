@@ -1,3 +1,4 @@
+import { workerAuthorized } from '@/lib/worker-auth';
 import { NextResponse } from 'next/server';
 import { processConversationExportQueue } from '@/lib/conversation-export-jobs';
 import { removeExpiredConversationExports } from '@/lib/conversation-export-cleanup';
@@ -5,7 +6,8 @@ import { removeExpiredConversationExports } from '@/lib/conversation-export-clea
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
 
-export async function GET() {
+export async function GET(request: Request) {
+    if (!workerAuthorized(request)) return Response.json({ error: 'Unauthorized' }, { status: 401 });
     try {
         const [cleanup, work] = await Promise.allSettled([
             removeExpiredConversationExports(),

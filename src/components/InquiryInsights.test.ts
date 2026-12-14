@@ -1,5 +1,5 @@
 import React from 'react';
-import TestRenderer from 'react-test-renderer';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it } from 'vitest';
 import InquiryInsights from './InquiryInsights';
 import type { InquiryReport } from '@/lib/inquiry-insights';
@@ -13,12 +13,12 @@ const empty: InquiryReport = {
     contact_coverage: { total: 100, first_interaction_known: 40, last_inbound_known: 80, first_interaction_fraction: 0.4 }, items: []
 };
 it('explains the forward-only empty state and does not report unavailable rates as zero', () => {
-    const text = JSON.stringify(TestRenderer.create(React.createElement(InquiryInsights, { report: empty })).toJSON());
+    const text = renderToStaticMarkup(React.createElement(InquiryInsights, { report: empty }));
     expect(text).toContain('Waiting for new or returning inquiries');expect(text).toContain('Unavailable');expect(text).toContain('not added as new inquiries');
     expect(text).toContain('40%');expect(text).toContain('do not verify payments');
 });
 it('keeps incomplete windows and observed CRM outcomes distinct', () => {
     const report = { ...empty, episodes: { total: 2, unique_contacts: 1, new_contacts: 1, returning_contacts: 1, mature: 0, provisional: 2, censored: 0 }, funnel: { ...empty.funnel, converted: 1 } };
-    const text = JSON.stringify(TestRenderer.create(React.createElement(InquiryInsights, { report })).toJSON());
+    const text = renderToStaticMarkup(React.createElement(InquiryInsights, { report }));
     expect(text).not.toContain('Waiting for new or returning inquiries');expect(text).toContain('CRM Converted');expect(text).toContain('still provisional');expect(text).toContain('Unavailable');
 });

@@ -22,6 +22,7 @@ let localOrigin=false;try{const u=new URL(env.NEXTAUTH_URL);localOrigin=env.NEXT
 check('authentication_origin',localOrigin);
 check('facebook_webhook_origin',env.FACEBOOK_WEBHOOK_URL===expected.productionOrigin+'/api/facebook/webhook');
 check('facebook_secret_aliases_match',!!env.FACEBOOK_APP_SECRET&&env.FACEBOOK_APP_SECRET===env.FACEBOOK_CLIENT_SECRET);
+check('scheduler_credential', (env.CRON_SECRET?.length || 0) >= 32);
 check('production_debug_disabled',env.NEXTAUTH_DEBUG!=='true');
 check('administrator_uses_protected_database',!env.SYSTEM_ADMIN_EMAIL&&!env.SYSTEM_ADMIN_PASSWORD_HASH);
 const report={project:expected.projectName,production:expected.productionOrigin,database:expected.databaseProject,read_only:true};
@@ -32,6 +33,7 @@ try{
   const project=await api('/v9/projects/'+expected.projectId);check('remote_project_name',project.name===expected.projectName);
   const rows=(await api('/v10/projects/'+expected.projectId+'/env')).envs;
   const production=rows.filter(r=>r.target?.includes('production')&&!r.gitBranch);
+  check('scheduler_production_scope', production.some(row=>row.key==='CRON_SECRET'));
   report.production_variables_checked=production.length;
   for(const row of production){const actual=await api('/v1/projects/'+expected.projectId+'/env/'+row.id);const urlKey=['NEXTAUTH_URL','FACEBOOK_WEBHOOK_URL'].includes(row.key);check('production_match:'+row.key,urlKey?actual.value===expected.productionOrigin+(row.key==='FACEBOOK_WEBHOOK_URL'?'/api/facebook/webhook':''):actual.value===env[row.key]);}
   for(const key of databaseKeys)for(const scope of ['production','preview','development']){const matching=rows.filter(r=>r.key===key&&r.target?.includes(scope));check('database_scope:'+scope+':'+key,matching.length>0);for(const row of matching){const actual=await api('/v1/projects/'+expected.projectId+'/env/'+row.id);check('database_scope_value:'+scope+':'+key,actual.value===env[key]);}}

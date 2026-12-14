@@ -20,7 +20,13 @@ const MAX_CRON_SEND_MS = 15000;
 const MAX_BACKGROUND_SEND_MS = 210_000;
 const WORKER_RETRY_DELAY_MS = 60_000;
 
+type PageAvailability = {
+    campaign_delivery_lease_until: string | null;
+    campaign_delivery_cooldown_until: string | null;
+};
+
 type ScheduledCampaign = {
+    pages?: PageAvailability | PageAvailability[] | null;
     id: string;
     page_id: string;
     audience_mode: string | null;
@@ -38,7 +44,7 @@ type ScheduledCampaign = {
 };
 
 const SCHEDULED_CAMPAIGN_SELECT =
-    'id, page_id, audience_mode, audience_start_date, audience_include_tag_ids, audience_exclude_tag_ids, audience_materialized_at, recurrence, recurrence_end_at, scheduled_at, next_attempt_at, background_delivery_enabled, status, updated_at';
+    'id, page_id, audience_mode, audience_start_date, audience_include_tag_ids, audience_exclude_tag_ids, audience_materialized_at, recurrence, recurrence_end_at, scheduled_at, next_attempt_at, background_delivery_enabled, status, updated_at, pages(campaign_delivery_lease_until, campaign_delivery_cooldown_until)';
 
 async function claimCampaign(
     supabase: ReturnType<typeof getSupabaseAdmin>,
@@ -197,6 +203,11 @@ async function processCampaignQueueImplementation({ extendedRun = false }: { ext
                 .map((campaign) => [campaign.id, campaign])
         ).values()
     ).filter(campaign => {
+        // A busy Page must not consume a dispatch slot or move its waiting
+        // campaigns to the back of the queue. The atomic lease still decides races.
+        const page = Array.isArray(campaign.pages) ? campaign.pages[0] : campaign.pages;
+        if (Date.parse(page?.campaign_delivery_lease_until || '') > Date.parse(now) ||
+            Date.parse(page?.campaign_delivery_cooldown_until || '') > Date.parse(now)) return false;
         if (seenPages.has(campaign.page_id)) return false;
         seenPages.add(campaign.page_id); return true;
     }).slice(0, MAX_CAMPAIGNS_PER_CRON_RUN);
@@ -317,7 +328,7 @@ async function processCampaignQueueImplementation({ extendedRun = false }: { ext
             } catch (recoveryError) {
                 // The saved campaign and expiring claims remain discoverable.
                 // A stalled recovery write must not block the whole cron run.
-                console.error('Campaign worker could not save retry state:', recoveryError);
+                console.error('Campaign worker could not save retry state.');
             }
 
             return {

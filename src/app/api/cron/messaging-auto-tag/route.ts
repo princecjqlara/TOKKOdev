@@ -1,3 +1,4 @@
+import { workerAuthorized } from '@/lib/worker-auth';
 import { NextResponse } from 'next/server';
 import { processOneMessagingAutoTagPage } from '@/lib/messaging-auto-tag-worker';
 
@@ -5,6 +6,7 @@ export const dynamic = 'force-dynamic';
 export const maxDuration = 30;
 
 export async function GET(request: Request) {
+    if (!workerAuthorized(request)) return Response.json({ error: 'Unauthorized' }, { status: 401 });
     try {
         const requested = new URL(request.url).searchParams.get('pages');
         if (requested !== '2' && requested !== '3') {
@@ -31,7 +33,7 @@ export async function GET(request: Request) {
         if (failedPages === results.length) throw new Error('All scheduled auto-tag claims failed');
         return NextResponse.json({ success: true, pages, conversations, tagged, more, failedPages });
     } catch (error) {
-        console.error('[MESSAGING_AUTO_TAG] Failed:', error);
+        console.error('[MESSAGING_AUTO_TAG] Failed.');
         return NextResponse.json({ error: 'Messaging auto-tag sync failed' }, { status: 500 });
     }
 }

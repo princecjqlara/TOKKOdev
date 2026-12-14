@@ -20,14 +20,14 @@ export function shouldContinueCampaignDelivery(slice: DeliverySlice, now = Date.
 }
 
 export function getCampaignDeliveryState(campaign: Pick<Campaign,
-    'status' | 'is_loop' | 'background_delivery_enabled' | 'next_attempt_at' | 'last_error' | 'scheduled_at'
+    'status' | 'is_loop' | 'background_delivery_enabled' | 'next_attempt_at' | 'last_error' | 'last_error_diagnostic' | 'scheduled_at'
 > & { use_best_time?: boolean }, now = Date.now()) {
     if (campaign.status === 'draft' && /^Stopped manually\./i.test(campaign.last_error || '')) return 'paused';
     if (campaign.status !== 'sending' && campaign.status !== 'scheduled') return campaign.status;
     if (campaign.status === 'sending' && !campaign.is_loop && !campaign.use_best_time && !campaign.scheduled_at &&
         campaign.background_delivery_enabled === false) return 'paused';
     if (campaign.next_attempt_at && Date.parse(campaign.next_attempt_at) > now) {
-        return /rate limit|too many calls|\(#613\)/i.test(campaign.last_error || '')
+        return campaign.last_error_diagnostic?.kind === 'rate_limited' || /rate limit|too many calls|\(#613\)/i.test(campaign.last_error || '')
             ? 'rate_limited' : 'retrying';
     }
     return campaign.status;

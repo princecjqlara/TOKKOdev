@@ -1,3 +1,4 @@
+vi.mock('@/lib/worker-auth', () => ({ workerAuthorized: () => true }));
 import { createClient } from '@supabase/supabase-js';
 import { NextRequest } from 'next/server';
 import { expect, it, vi, beforeEach } from 'vitest';

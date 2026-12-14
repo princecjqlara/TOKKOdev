@@ -90,7 +90,7 @@ For large campaigns, deploy the compact delivery queue in this exact order:
 6. Run `database/migration_campaign_delivery_throughput.sql` with the faster sender to raise healthy Page capacity to 25 parallel recipients. Pages recovering from throttles retain their smaller shared budgets and cooldowns.
 7. Run `database/migration_campaign_delivery_parallel.sql` for the rolling sender. Healthy Pages can use up to 100 active recipient workers, while the application claims at most 500 rows at a time and saves completed results in groups of 50. Older senders retain their lower application limit.
 8. Run `database/migration_campaign_delivery_adaptive.sql` before deploying the quota-aware sender. It persists learned concurrency and message spacing, shares application-wide cooldowns, and starts unknown Pages conservatively without resetting existing recipients or recovery windows.
-9. After deploying the public campaign worker, run `database/migration_campaign_worker_schedule.sql` to continue saved campaigns automatically through the existing database scheduler. It installs `pg_net` and one minute job, dispatches only eligible queues on idle Pages, and needs no scheduler account or credentials. The migration targets the canonical `tokkosystem.vercel.app` deployment; update its URL before using it for a different installation. `node --env-file=.env.local scripts/configure-campaign-scheduler.mjs --preflight` verifies 24 dispatch and recovery checks with rolled-back fixtures; `--apply` backs up the previous named job and installs the verified schedule.
+9. Review [production scheduler setup](docs/environment.md) and the migration ledger before updating workers.
 10. Run `database/migration_campaign_delivery_recovery_pace.sql` before deploying the recovery-aware sender. It retains conservative Page budgets for ten minutes after a saved cooldown, shares recovery pacing after app throttles, and returns the same absolute recovery deadline to later workers. It adds no tables or columns and preserves existing recipients, retry windows, and active leases. Verify its SQL locally with `node scripts/verify-campaign-recovery-pacing.mjs` using the optional PGlite tooling installed below.
 11. Run `database/migration_campaign_delivery_idle_probe.sql` to let slow Pages probe from five workers and 100ms spacing when their feedback, last throttle, and cooldown have all been stale for thirty minutes. Active leases, provider cooldowns, and fresh recovery budgets remain enforced. Healthy learned speeds remain unchanged. Verify locally with `node scripts/verify-campaign-idle-probe.mjs`; `node --env-file=.env.local scripts/configure-campaign-idle-probe.mjs --preflight` checks the live function with rolled-back fixtures, and `--apply` backs up the existing definition before installing it.
 12. Before deploying the shared-quota sender, run `node scripts/verify-campaign-shared-quotas.mjs`, then `node --env-file=.env.local scripts/configure-campaign-shared-quotas.mjs --preflight --refresh-identities` and the corresponding `--apply --refresh-identities` command. It installs `migration_campaign_shared_quotas.sql` and `migration_campaign_continuous_handoff.sql`, verifies token ownership through Meta, and keeps prior pacing definitions behind service-only wrappers. User and business cooldowns affect verified related Pages, while unrelated Pages continue independently. Productive slices queue a successor without waiting for the minute cron. Do not reapply older acquisition/feedback migrations over these wrappers. The worker URL defaults to the canonical `tokkosystem.vercel.app` deployment; configure `app_private.campaign_worker_configuration` for a different installation.
@@ -189,13 +189,13 @@ For original Facebook parent users and their email/password team subaccounts, fo
 
 ### Manual cron setup for production
 
-Configure these three GET requests on cron-job.org with the URL alone.
+External GET schedules require a protected `Authorization: Bearer <CRON_SECRET>` header. Keep the secret out of URLs. Supabase signs its own requests.
 
 | Purpose | Frequency | Production URL |
 | --- | --- | --- |
-| Due follow-up steps | Every minute | https://tokkosystem.vercel.app/api/cron/follow-up-automations |
-| Active loop campaigns | Every minute | https://tokkosystem.vercel.app/api/cron/campaign-loop |
-| Start periodic contact refresh and advance a saved import | Every 30 minutes | https://tokkosystem.vercel.app/api/cron/sync |
+| Due follow-up steps | Every minute | https://tokkomessenger.vercel.app/api/cron/follow-up-automations |
+| Active loop campaigns | Every minute | https://tokkomessenger.vercel.app/api/cron/campaign-loop |
+| Start periodic contact refresh and advance a saved import | Every 30 minutes | https://tokkomessenger.vercel.app/api/cron/sync |
 
 Production Supabase checks saved campaign delivery, Messenger tag scans, and saved import/export queues every minute. It dispatches eligible work under existing leases, retry windows and cooldowns. Subaccount expiry and database maintenance also run in Supabase. Schedule account email separately once its sender is configured.
 
@@ -209,12 +209,7 @@ campaign calls can coexist through the same delivery leases, but are optional
 for campaign continuation once the database job is enabled.
 
 Enabled Messenger lead tags are polled by Supabase.
-After worker coordination and shared quotas, install
-`database/migration_messaging_auto_tag_schedule.sql` using
-`node --env-file=.env.local scripts/configure-messaging-auto-tag-scheduler.mjs --preflight`
-and then `--apply`. The database fallback queues at most three standalone tag
-workers per minute for Pages with no attempt for five minutes, respecting
-leases, cooldowns, and the recent inbound window. It sends no Facebook messages.
+Production groups up to three eligible Pages per request. Completed scans can rest for 30 minutes unless new inbound activity arrives. Automatic imports and scans yield to active delivery and Page recovery.
 See [Messenger auto-tag behavior](docs/messaging-auto-tag.md) for verification.
 
 Saved contact imports and conversation exports also have a database fallback in

@@ -55,6 +55,22 @@ export async function runCampaignDelivery(
             options.signal?.addEventListener('abort', cancel, { once: true });
             if (options.signal?.aborted) cancel();
         });
+        // After handoff the scheduler owns delivery while this tab is hidden.
+        if (backgroundOnly && typeof document !== 'undefined' && document.hidden) {
+            await new Promise<void>((resolve, reject) => {
+                const cleanup = () => {
+                    document.removeEventListener('visibilitychange', resume);
+                    options.signal?.removeEventListener('abort', cancel);
+                };
+                const resume = () => { if (!document.hidden) { cleanup(); resolve(); } };
+                const cancel = () => { cleanup(); reject(abortError()); };
+                document.addEventListener('visibilitychange', resume);
+                options.signal?.addEventListener('abort', cancel, { once: true });
+                if (options.signal?.aborted) cancel();
+                else resume();
+            });
+        }
+        if (options.signal?.aborted) throw abortError();
         try {
             const { response, data } = await requestWithTimeout(async signal => {
                 const response = await fetch(`/api/campaigns/${campaignId}/send`, {
@@ -101,7 +117,7 @@ export async function runCampaignDelivery(
                 // coordination, not a sequence of service failures.
                 failures = 0;
                 const retryAt = Date.parse(data.nextAttemptAt || '');
-                delayMs = Math.max(RETRY_DELAY_MS, Number.isFinite(retryAt) ? retryAt - Date.now() : 0);
+                delayMs = Number.isFinite(retryAt) ? Math.max(RETRY_DELAY_MS, retryAt - Date.now()) : 30_000;
                 progress = { ...progress, retryable: true };
             } else if (temporary || data?.queued) {
                 failures++;

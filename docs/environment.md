@@ -33,7 +33,13 @@ The approved eight-variable database export in `.vercel/database-switch-ucir/ver
 
 The server-only URL takes priority in current server clients. Updating only the public URL is insufficient. Public values are compiled into browser JavaScript, so changed hosted environment settings require a redeploy.
 
-Existing OAuth, NVIDIA and webhook settings remain in place. Worker routes in the current application are intentionally public; the retained `CRON_SECRET` is not an authentication requirement for these workers. See [worker behavior](sync-and-signin-troubleshooting.md).
+Existing OAuth, NVIDIA and webhook settings remain in place. Scheduled GET handlers require authentication. Keep `CRON_SECRET` server-only and aligned with production. See [worker behavior](sync-and-signin-troubleshooting.md).
+
+### Scheduled delivery changes on 14 December 2026
+
+Migration `20261214_008` requires ledger entry `20261214_007`. Before deploying handlers, back up the affected functions, grants, ledger and job definitions. Begin a transaction and bind the lowercase SHA-256 hex digest of the production scheduler credential as parameter $1 to `select set_config('tokko.worker_key',$1,true)`. Run the migration body in that same transaction. Compare signatures on a fixed test timestamp without dispatching, check privileges, then roll back and verify the backup matches. Repeat with commit only for a missing migration. The signing key lives in Vault under `tokko_vercel_worker_v1`. Rotate it in coordination with the application credential. Never log headers or the derived key.
+
+Migration `20261214_009` gives campaigns priority over automatic scans and imports during active leases and for the first two minutes after Page cooldown. The same backup and rollback checks apply. To revert, restore the previous application first, then the captured definitions in reverse migration order. Preserve campaign state, grants, job schedules and leases. Never replay historical queue setup scripts on production.
 
 ## Check before using or deploying
 

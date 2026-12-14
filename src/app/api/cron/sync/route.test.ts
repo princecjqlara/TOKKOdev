@@ -1,3 +1,4 @@
+vi.mock('@/lib/worker-auth', () => ({ workerAuthorized: () => true }));
 import { beforeEach,describe,expect,it,vi } from 'vitest';
 import type { NextRequest } from 'next/server';
 import { AccessError } from '@/lib/account-security';

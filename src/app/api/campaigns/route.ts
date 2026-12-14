@@ -141,7 +141,7 @@ export async function GET(request: NextRequest) {
             total: includeCount ? count || 0 : null
         } as PaginatedResponse<Campaign>);
     } catch (error) {
-        console.error('Error fetching campaigns:', error);
+        console.error('Error fetching campaigns.');
         return NextResponse.json(
             { error: 'Failed to fetch campaigns', message: (error as Error).message },
             { status: error instanceof AccessError ? error.status : 500 }
@@ -398,7 +398,6 @@ export async function POST(request: NextRequest) {
         // Add recipients if provided - batch inserts to avoid Supabase payload limits
         if (shouldMaterializeRecipientsNow && normalizedContactIds.length > 0) {
             const BATCH_SIZE = 500; // Supabase recommends batching large inserts
-            console.log(`📤 Adding ${normalizedContactIds.length} recipients to campaign ${campaign.id}`);
 
             // If using best time, we need to fetch contacts' best_contact_hour
             let contactBestTimes: Map<string, number | null> = new Map();
@@ -422,7 +421,6 @@ export async function POST(request: NextRequest) {
                         }
                     }
                 }
-                console.log(`📤 Fetched best times for ${contactBestTimes.size} contacts`);
             }
 
             for (let i = 0; i < normalizedContactIds.length; i += BATCH_SIZE) {
@@ -462,17 +460,15 @@ export async function POST(request: NextRequest) {
                 if (insertError) {
                     throw insertError;
                 } else {
-                    console.log(`✅ Inserted batch ${Math.floor(i / BATCH_SIZE) + 1} (${batchIds.length} recipients)`);
                 }
             }
 
-            console.log(`📤 Finished adding recipients to campaign`);
         }
 
         return NextResponse.json({ campaign });
     } catch (error) {
         if (error instanceof AccessError) return NextResponse.json({ message: error.message }, { status: error.status });
-        console.error('Error creating campaign:', error);
+        console.error('Error creating campaign.');
         return NextResponse.json(
             { error: 'Failed to create campaign', message: (error as Error).message },
             { status: 500 }
@@ -550,7 +546,7 @@ export async function PUT(request: NextRequest) {
 
         return NextResponse.json({ campaign: updatedCampaign });
     } catch (error) {
-        console.error('Error updating campaign:', error);
+        console.error('Error updating campaign.');
         return NextResponse.json(
             { error: 'Failed to update campaign', message: (error as Error).message },
             { status: error instanceof AccessError ? error.status : 500 }
@@ -647,7 +643,7 @@ export async function DELETE(request: NextRequest) {
 
         return NextResponse.json({ success: true });
     } catch (error) {
-        console.error('Error deleting campaign:', error);
+        console.error('Error deleting campaign.');
         return NextResponse.json(
             { error: 'Failed to delete campaign', message: (error as Error).message },
             { status: error instanceof AccessError ? error.status : 500 }

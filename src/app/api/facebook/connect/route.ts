@@ -30,17 +30,13 @@ export async function POST(request: NextRequest) {
 
         const userId = session.user?.id;
         if (!userId) {
-            console.error('🔴 No user ID in session:', session.user);
+            console.error('🔴 No user ID in session.');
             return NextResponse.json(
                 { error: 'Unauthorized', message: 'User not found. Please sign in again.' },
                 { status: 401 }
             );
         }
 
-        console.log('🔵 Session found:', { 
-            email: session.user?.email, 
-            userId 
-        });
 
         const body = await request.json();
         const fbPageId = typeof body?.fbPageId === 'string' ? body.fbPageId.trim() : '';
@@ -159,7 +155,7 @@ export async function POST(request: NextRequest) {
         try {
             await subscribePageToAppWebhook(fbPageId, accessToken, ['messages', 'messaging_postbacks', 'message_echoes']);
         } catch (subscriptionError) {
-            console.error('🔴 Failed to subscribe page to webhook events:', subscriptionError);
+            console.error('🔴 Failed to subscribe page to webhook events.');
             warning = {
                 code: 'WEBHOOK_SUBSCRIPTION_FAILED',
                 message: `Page token was refreshed, but webhook subscription could not be refreshed. ${(subscriptionError as Error).message}`
@@ -181,7 +177,7 @@ export async function POST(request: NextRequest) {
     } catch (error) {
         if (error instanceof AccessError) return NextResponse.json({ message: error.message,
             ...(error.status === 409 ? { code: 'FACEBOOK_REAUTH_REQUIRED', requiresReauth: true } : {}) }, { status: error.status });
-        console.error('Error connecting Facebook page:', error);
+        console.error('Error connecting Facebook page.');
         return NextResponse.json(
             { error: 'Failed to connect page', message: (error as Error).message },
             { status: 500 }
@@ -194,7 +190,6 @@ export async function POST(request: NextRequest) {
 //  Skips templates that already exist on the page.
 // ---------------------------------------------------------------------------
 async function autoSubmitTemplates(fbPageId: string, accessToken: string, pageName: string) {
-    console.log(`[AUTO_SUBMIT] Starting template submission for page "${pageName}" (${fbPageId})...`);
 
     let existingNames: Set<string>;
     try {
@@ -235,7 +230,4 @@ async function autoSubmitTemplates(fbPageId: string, accessToken: string, pageNa
         }
     }
 
-    console.log(
-        `[AUTO_SUBMIT] Done for "${pageName}": ${submitted} submitted, ${skipped} already existed, ${failed} failed`
-    );
 }

@@ -1,3 +1,4 @@
+import { workerAuthorized } from '@/lib/worker-auth';
 import { NextRequest, NextResponse } from 'next/server';
 import { processContactImport } from '@/lib/contact-import';
 import { AccessError } from '@/lib/account-security';
@@ -6,7 +7,8 @@ export const dynamic = 'force-dynamic';
 
 // One bounded slice per invocation; the database retains the folder/cursor.
 // Subsequent invocations continue instead of rereading the latest five threads.
-export async function GET(_request: NextRequest) {
+export async function GET(request: NextRequest) {
+    if (!workerAuthorized(request)) return Response.json({ error: 'Unauthorized' }, { status: 401 });
     try {
         return NextResponse.json({ success: true, timestamp: new Date().toISOString(), results: [await processContactImport()] });
     } catch (error) {

@@ -1,23 +1,8 @@
 # Sync and sign-in recovery
 
-Periodic sync triggers depend on the external scheduler. The [production cron table](../README.md#manual-cron-setup-for-production) lists the three manual GET requests. Worker endpoints are intentionally public and
-require no sign-in, Authorization header, random key, or `CRON_SECRET` environment
-variable. Existing scheduler headers and an old environment value are ignored.
-Deploy this version to activate public workers; an older deployment may still
-reject requests with `401`. Verify the deployment without running a worker by
-sending `OPTIONS /api/cron/campaign-scheduled`, which should return `204` without
-credentials. Check job execution history and re-enable jobs disabled after
-repeated failures. Supabase dispatches eligible Messenger tag and campaign work independently.
+Production Supabase signs scheduled GET requests with a timestamp and an HMAC over the exact path and query. The validity window is two minutes. External schedulers need a protected `Authorization: Bearer <CRON_SECRET>` header. Use the [production table](../README.md#manual-cron-setup-for-production). Never put credentials in a URL. Check the deployment with `OPTIONS /api/cron/campaign-scheduled` (204) and verify actual work through normal scheduled runs. Investigate a 401 by checking the deployment credential and signing key together.
 
-Enabled Messenger tag scans also have a database fallback after applying
-`database/migration_messaging_auto_tag_schedule.sql` (after worker coordination
-and shared quotas). `tokko-messaging-auto-tag` checks every minute and queues
-at most three standalone tag workers for Pages without an attempt for five
-minutes. It respects leases, cooldowns, enabled settings, and recent inbound
-contacts. Run `scripts/configure-messaging-auto-tag-scheduler.mjs --preflight`
-with the database environment loaded before `--apply`; both modes verify
-dispatch rules with rolled-back fixtures and no real HTTP calls. The deployed
-standalone worker must be available first. Tag polling never sends messages.
+The tag job checks every minute and can group up to three Pages into one request. A completed scan can rest for 30 minutes. New inbound activity, retries and saved checkpoints stay eligible on the normal schedule. Automatic imports and tag scans yield to active delivery and the first two minutes of Page recovery.
 
 Saved imports and conversation exports can continue through
 `database/migration_saved_data_worker_schedule.sql` after durable imports,
@@ -40,11 +25,10 @@ fixtures and a stub HTTP function. Neither mode invokes a worker. Inspect HTTP
 responses and saved import/export counters as well as the cron execution status.
 
 Campaign delivery can continue independently through the existing database
-scheduler. Apply `database/migration_campaign_worker_schedule.sql` after deploying
-the public worker. The `tokko-campaign-delivery` job checks every minute and
+scheduler. The `tokko-campaign-delivery` job checks every minute and
 dispatches the campaign worker only when eligible work has an idle Page. It
 respects manual Stop, recipient schedules, retry windows, and shared Meta
-cooldowns. This requires no extra account connection or worker credentials.
+cooldowns.
 External campaign scheduler calls are optional once this job is enabled; their
 Page leases still prevent overlapping delivery if both schedulers run.
 

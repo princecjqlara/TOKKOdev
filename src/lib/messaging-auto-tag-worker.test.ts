@@ -24,7 +24,7 @@ function workerFixture(options: {
     const page = { id: 'page-1', fb_page_id: 'fb-page', access_token: 'token',
         messaging_auto_tag_checked_at: '2026-10-01T00:00:00Z', messaging_auto_tag_cursor: 'continuation',
         messaging_auto_tag_scan_started_at: '2026-10-10T00:00:00Z' };
-    const rpc = vi.fn(async (name: string) => name === 'claim_messaging_auto_tag_page'
+    const rpc = vi.fn(async (name: string): Promise<{ data: unknown; error: unknown }> => name === 'claim_messaging_auto_tag_page'
         ? { data: [page], error: null }
         : { data: options.restored ?? defaultTags, error: options.restoreError || null });
     const db = { rpc, from: vi.fn((table: string) => {

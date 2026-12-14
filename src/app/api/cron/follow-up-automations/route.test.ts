@@ -1,3 +1,4 @@
+vi.mock('@/lib/worker-auth', () => ({ workerAuthorized: () => true }));
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({ followUps: vi.fn(), importContacts: vi.fn(), scan: vi.fn(), campaigns: vi.fn() }));
@@ -12,7 +13,7 @@ describe('follow-up scheduler', () => {
     beforeEach(() => { vi.clearAllMocks(); });
     it('reports only the due follow-up batch', async () => {
         mocks.followUps.mockResolvedValueOnce({ checked: 3, sent: 2, errors: 1 });
-        const response = await GET();
+        const response = await GET(new Request('http://localhost/api/cron/follow-up-automations'));
         expect(response.status).toBe(200);
         expect(await response.json()).toMatchObject({ success: true, checked: 3, sent: 2, errors: 1 });
         expect(mocks.followUps).toHaveBeenCalledWith({ supabase: 'db', limit: 10 });
@@ -22,7 +23,7 @@ describe('follow-up scheduler', () => {
     });
     it('reports a failed lookup without exposing database details', async () => {
         mocks.followUps.mockRejectedValueOnce(new Error('private detail'));
-        const response = await GET();
+        const response = await GET(new Request('http://localhost/api/cron/follow-up-automations'));
         expect(response.status).toBe(500);
         expect(await response.text()).not.toContain('private detail');
     });

@@ -10,7 +10,7 @@ import { GET } from './route';
 import { POST } from './[userId]/password/route';
 import { PATCH, DELETE } from './[userId]/route';
 const userId = '22222222-2222-4222-8222-222222222222';
-const context = { params: { userId } };
+const context = { params: Promise.resolve({ userId }) };
 function reset(body: unknown = { password: 'new-test-password' }, origin = 'https://tokko.example') {
     return new NextRequest(`https://tokko.example/api/admin/accounts/${userId}/password`, { method: 'POST',
         headers: { origin, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -70,7 +70,7 @@ describe('private admin account endpoints', () => {
     it('rejects cross-origin reset, invalid accounts, and empty passwords before writes', async () => {
         expect((await POST(reset(undefined, 'https://elsewhere.example'), context)).status).toBe(403);
         expect(mocks.require).not.toHaveBeenCalled();
-        expect((await POST(reset(), { params: { userId: 'invalid' } })).status).toBe(400);
+        expect((await POST(reset(), { params: Promise.resolve({ userId: 'invalid' }) })).status).toBe(400);
         expect((await POST(reset({ password: '' }), context)).status).toBe(400);
         expect(mocks.db).not.toHaveBeenCalled();
     });
@@ -84,7 +84,7 @@ describe('private admin account endpoints', () => {
         expect(mocks.require).not.toHaveBeenCalled();
         expect((await DELETE(manage('DELETE', { confirmation: '' }), context)).status).toBe(400);
         expect((await DELETE(manage('DELETE', {}), context)).status).toBe(400);
-        expect((await DELETE(manage('DELETE', { confirmation: 'member@example.test' }), { params: { userId: 'bad' } })).status).toBe(400);
+        expect((await DELETE(manage('DELETE', { confirmation: 'member@example.test' }), { params: Promise.resolve({ userId: 'bad' }) })).status).toBe(400);
         expect(mocks.db).not.toHaveBeenCalled();
     });
     it('sends deletion through the audited database function and reports preservation', async () => {

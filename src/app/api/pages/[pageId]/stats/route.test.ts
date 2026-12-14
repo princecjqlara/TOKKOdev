@@ -6,7 +6,7 @@ const mocks = vi.hoisted(() => ({ session: vi.fn(), access: vi.fn(), from: vi.fn
 vi.mock('@/lib/get-session', () => ({ getSessionFromRequest: mocks.session }));
 vi.mock('@/lib/page-access', () => ({ userHasPageAccess: mocks.access }));
 vi.mock('@/lib/supabase', () => ({ getSupabaseAdmin: () => ({ from: mocks.from }) }));
-const read = () => GET(new NextRequest('http://localhost/api/pages/page/stats'), { params: { pageId: 'page' } });
+const read = () => GET(new NextRequest('http://localhost/api/pages/page/stats'), { params: Promise.resolve({ pageId: 'page' }) });
 beforeEach(() => {
     vi.resetAllMocks();
     mocks.session.mockResolvedValue({ user: { id: 'member' } });

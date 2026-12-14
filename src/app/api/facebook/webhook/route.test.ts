@@ -556,8 +556,9 @@ describe('POST /api/facebook/webhook', () => {
         expect(response.headers.get('Retry-After')).toBe('5');
         expect((await POST(createWebhookRequest())).status).toBe(503);
         expect(supabase.pageSingle).toHaveBeenCalledOnce();
+        expect(JSON.stringify(logged.mock.calls)).not.toContain('fb_page_1');
         expect(logged).toHaveBeenCalledWith(expect.stringContaining('Failed to fetch page by fb_page_id'), expect.objectContaining({
-            pageId: 'fb_page_1', status: 521, error: 'Database service is unavailable (HTTP 521).'
+            status: 521
         }));
         expect(supabase.contactsUpsert).not.toHaveBeenCalled();
         expect(mocks.sendMessage).not.toHaveBeenCalled();
@@ -575,8 +576,9 @@ describe('POST /api/facebook/webhook', () => {
         const response = await pending;
         expect(response.status).toBe(503);
         expect(response.headers.get('Retry-After')).toBe('5');
+        expect(JSON.stringify(logged.mock.calls)).not.toContain('fb_page_1');
         expect(logged).toHaveBeenCalledWith(expect.stringContaining('Failed to fetch page by fb_page_id'), expect.objectContaining({
-            code: 'DATABASE_TIMEOUT', error: 'Database request timed out.'
+            code: 'DATABASE_TIMEOUT'
         }));
         expect(supabase.contactsUpsert).not.toHaveBeenCalled();
         const deferred = await POST(createWebhookRequest());

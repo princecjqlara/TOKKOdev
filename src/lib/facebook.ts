@@ -185,7 +185,7 @@ export async function getFacebookPages(userAccessToken: string): Promise<Faceboo
         console.log(`Fetched ${pages.length} Facebook pages (including business pages if available)`);
         return pages;
     } catch (error) {
-        console.error('Error fetching Facebook pages:', error);
+        console.error('Error fetching Facebook pages.');
         throw error;
     }
 }
@@ -605,22 +605,9 @@ export async function sendMessage(
 
     if (!response.ok) {
         const facebookError = await readFacebookError(response, '/me/messages', result);
-        console.error('🔴 Facebook send message error:', {
-            pageId,
-            recipientPsid,
-            status: response.status,
-            error: facebookError.message,
-            code: facebookError.code,
-            subcode: facebookError.subcode
-        });
         throw facebookError;
     }
 
-    console.log('✅ Message sent successfully:', {
-        pageId,
-        recipientPsid,
-        messageId: result.message_id
-    });
     const deliveryFeedback = readMetaDeliveryFeedback(response.headers);
     return deliveryFeedback ? { ...result, deliveryFeedback } : result;
 }
@@ -663,13 +650,6 @@ export async function sendMessengerMediaAttachment(
     if (!response.ok) {
         const errorData = result;
         const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
-        console.error('🔴 Facebook send media attachment error:', {
-            pageId,
-            recipientPsid,
-            status: response.status,
-            error: errorMessage,
-            fullError: errorData
-        });
         throw new Error(errorMessage);
     }
 
@@ -718,7 +698,6 @@ export async function getConversationMessages(
                     `Facebook returned a repeated message-history cursor for conversation ${conversationId}`
                 );
                 if (options.throwOnError) throw paginationError;
-                console.warn('⚠️ Stopping repeated conversation message pagination:', conversationId);
                 break;
             }
             seenPageUrls.add(nextUrl);
@@ -728,7 +707,6 @@ export async function getConversationMessages(
             if (!fetchResponse.ok) {
                 const graphError = await readFacebookError(fetchResponse, `/${conversationId}/messages`, body);
                 if (options.throwOnError) throw graphError;
-                console.warn('⚠️ Failed to fetch conversation messages:', graphError.message);
                 break;
             }
 
@@ -744,11 +722,9 @@ export async function getConversationMessages(
             // have a next page, so stopping based on row count can lose messages.
         }
 
-        console.log(`📨 Fetched ${allMessages.length} total messages for conversation ${conversationId}`);
         return allMessages;
     } catch (error) {
         if (options.throwOnError) throw error;
-        console.warn('⚠️ Error fetching conversation messages:', error);
         return allMessages; // Return what we have so far
     }
 }
@@ -770,7 +746,6 @@ export async function getConversationIdForPsid(
         if (!response.ok) {
             const graphError = await readFacebookError(response, `/${pageId}/conversations`, body);
             if (options.throwOnError && !isMissingConversationParticipant(graphError)) throw graphError;
-            console.warn('⚠️ Failed to find conversation for PSID:', psid);
             return null;
         }
 
@@ -781,7 +756,6 @@ export async function getConversationIdForPsid(
         return null;
     } catch (error) {
         if (options.throwOnError) throw error;
-        console.warn('⚠️ Error finding conversation ID:', error);
         return null;
     }
 }
@@ -808,7 +782,6 @@ export async function getConversationForPsid(
         if (!response.ok) {
             const graphError = await readFacebookError(response, `/${pageId}/conversations`, body);
             if (options.throwOnError && !isMissingConversationParticipant(graphError)) throw graphError;
-            console.warn('⚠️ Failed to find conversation for PSID:', psid);
             return null;
         }
 
@@ -816,7 +789,6 @@ export async function getConversationForPsid(
         return data.data?.[0] || null;
     } catch (error) {
         if (options.throwOnError) throw error;
-        console.warn('⚠️ Error finding conversation for PSID:', error);
         return null;
     }
 }
@@ -934,23 +906,10 @@ export async function createUtilityTemplate(
         ].filter(Boolean);
         const diagnosticMessage = diagnosticParts.join(' | ');
 
-        console.error('🔴 Facebook create template error:', {
-            pageId,
-            templateName: template.name,
-            status: response.status,
-            error: diagnosticMessage,
-            fullError: errorData
-        });
         throw new Error(diagnosticMessage);
     }
 
     const result = await response.json();
-    console.log('✅ Template created successfully:', {
-        pageId,
-        templateName: template.name,
-        templateId: result.id,
-        status: result.status
-    });
     return result;
 }
 
@@ -1083,22 +1042,8 @@ export async function sendUtilityMessage(
     if (!response.ok) {
         const errorData = result;
         const errorMessage = errorData.error?.message || `HTTP ${response.status}: ${response.statusText}`;
-        console.error('🔴 Facebook send utility message error:', {
-            pageId,
-            recipientPsid,
-            templateName,
-            status: response.status,
-            error: errorMessage,
-            fullError: errorData
-        });
         throw new Error(errorMessage);
     }
 
-    console.log('✅ Utility message sent successfully:', {
-        pageId,
-        recipientPsid,
-        templateName,
-        messageId: result.message_id
-    });
     return result;
 }

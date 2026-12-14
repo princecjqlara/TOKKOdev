@@ -96,7 +96,7 @@ export async function GET(
             archivedAt: campaign.recipient_history_purged_at || null
         } as PaginatedResponse<CampaignRecipientError>);
     } catch (error) {
-        console.error('Error fetching campaign recipients:', error);
+        console.error('Error fetching campaign recipients.');
         return NextResponse.json(
             { error: 'Failed to fetch campaign recipients', message: (error as Error).message },
             { status: 500 }

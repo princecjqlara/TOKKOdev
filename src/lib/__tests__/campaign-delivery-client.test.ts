@@ -8,6 +8,23 @@ describe('automatic bulk delivery continuation', () => {
     beforeEach(() => { vi.useFakeTimers(); });
     afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
+    it.each([true, false])('suspends saved deliveries in hidden tabs and handles cancellation (%s)', async cancel => {
+        const tab = Object.assign(new EventTarget(), { hidden: true });
+        vi.stubGlobal('document', tab);
+        const fetch = vi.fn().mockResolvedValue(Response.json(done));
+        vi.stubGlobal('fetch', fetch);
+        const controller = new AbortController();
+        const pending = runCampaignDelivery('saved', { initial: { queued: true }, signal: controller.signal });
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(fetch).not.toHaveBeenCalled();
+        if (cancel) controller.abort();
+        tab.hidden = false;
+        tab.dispatchEvent(new Event('visibilitychange'));
+        if (cancel) await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+        else expect(await pending).toMatchObject(done);
+        expect(fetch).toHaveBeenCalledTimes(cancel ? 0 : 1);
+    });
+
     it('uses the latest slice to decide completion and clears stale pending counts', async () => {
         const fetch = vi.fn().mockResolvedValueOnce(Response.json({ success: true, partial: true, processed: 1 }))
             .mockResolvedValueOnce(Response.json(slice))
@@ -123,7 +140,9 @@ describe('automatic bulk delivery continuation', () => {
         for (let i=0;i<10;i++) fetch.mockResolvedValueOnce(Response.json({ success: true, queued: true, remaining: 3 }));
         fetch.mockResolvedValue(Response.json(done));vi.stubGlobal('fetch',fetch);
         const pending=runCampaignDelivery('saved');
-        await vi.advanceTimersByTimeAsync(20_000);
+        await vi.advanceTimersByTimeAsync(299_999);
+        expect(fetch).toHaveBeenCalledTimes(10);
+        await vi.advanceTimersByTimeAsync(1);
         expect(fetch).toHaveBeenCalledTimes(11);
         expect(await pending).toMatchObject(done);
         expect(vi.getTimerCount()).toBe(0);

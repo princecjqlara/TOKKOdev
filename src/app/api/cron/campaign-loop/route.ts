@@ -1,3 +1,4 @@
+import { workerAuthorized } from '@/lib/worker-auth';
 import { traceFunction, traceProgress } from '@/lib/operation-telemetry';
 import { NextRequest, NextResponse } from 'next/server';
 import { waitUntil } from '@vercel/functions';
@@ -109,10 +110,8 @@ async function processRecipient(
         });
 
         traceProgress({ completedUnits: 1 });
-        console.log(`Sent to ${recipient.contact_name || recipient.contact_psid}`);
         return 'sent';
     } catch (sendError) {
-        console.error(`Failed to send to ${recipient.contact_psid}:`, sendError);
         try {
             await finishLoopCampaignRecipient({
                 supabase,
@@ -124,7 +123,7 @@ async function processRecipient(
             });
         } catch (finishError) {
             // The claim expires with the stale lease and the recipient is retried.
-            console.error('Could not record the loop recipient failure:', finishError);
+            console.error('Could not record the loop recipient failure.');
         }
         return 'failed';
     }
@@ -164,7 +163,6 @@ async function processCampaign(
         }
 
         if (!dueRecipients?.length) {
-            if (!claimedAny) console.log(`ℹ️ Campaign ${campaign.id}: No due recipients`);
             return;
         }
 
@@ -232,7 +230,7 @@ async function runLoop(budgetMs: number, chunkReserveMs = CHUNK_DEADLINE_RESERVE
         .limit(MAX_CAMPAIGNS_PER_RUN);
 
     if (campaignError) {
-        console.error('❌ Error fetching campaigns:', campaignError);
+        console.error('❌ Error fetching campaigns.');
         throw campaignError;
     }
 
@@ -261,10 +259,11 @@ async function runLoop(budgetMs: number, chunkReserveMs = CHUNK_DEADLINE_RESERVE
 const tracedLoop = traceFunction('scheduled_delivery', runLoop, results => results.messagesSent);
 
 // GET /api/cron/campaign-loop - Called by cron-jobs.org every minute
-async function GETImplementation(_request: NextRequest) {
+async function GETImplementation(request: NextRequest) {
+    if (!workerAuthorized(request)) return Response.json({ error: 'Unauthorized' }, { status: 401 });
     if (process.env.VERCEL === '1') {
         waitUntil(tracedLoop(BACKGROUND_BUDGET_MS).catch(error => {
-            console.error('Background campaign loop failed; claims expire with the stale lease:', error);
+            console.error('Background campaign loop failed; claims expire with the stale lease.');
         }));
         return NextResponse.json({
             success: true,
@@ -280,7 +279,7 @@ async function GETImplementation(_request: NextRequest) {
         console.log(`✅ Campaign loop completed in ${duration}ms:`, results);
         return NextResponse.json({ success: true, ...results, duration });
     } catch (error) {
-        console.error('❌ Campaign loop error:', error);
+        console.error('❌ Campaign loop error.');
         return NextResponse.json(
             {
                 error: 'Campaign loop failed',

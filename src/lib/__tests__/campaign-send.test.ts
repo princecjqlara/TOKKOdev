@@ -252,7 +252,7 @@ describe('sendCampaignById', () => {
         const options = { campaignId: 'campaign_1', userId: 'actor', supabase: db as never, backgroundOnly: true };
         const result = await sendCampaignById(options);
         expect(result.body).toMatchObject({ queued: true, remaining: 12, processed: 0,
-            nextAttemptAt: new Date(Date.now() + 12_000).toISOString() });
+            nextAttemptAt: new Date(Date.now() + 30_000).toISOString() });
         expect(db.userPageSingle).toHaveBeenCalledOnce();
         expect(db.rpc).not.toHaveBeenCalled();
         expect(db.campaignUpdate).not.toHaveBeenCalled();
@@ -624,6 +624,17 @@ describe('sendCampaignById', () => {
         }));
         expect(supabase.campaignRecord.next_attempt_at).toBeNull();
         expect(sendMessage).not.toHaveBeenCalled();
+    });
+
+    it('reports a saved cooldown without a new claim, failure or state change', async () => {
+        const db = createSupabaseMock('sending', { remainingPendingCount: 12 });
+        const retryAt = new Date(Date.now() + 120_000).toISOString();
+        db.campaignRecord.next_attempt_at = retryAt;
+        const result = await sendCampaignById({ campaignId: 'campaign_1', supabase: db as never, backgroundOnly: true });
+        expect(result.status).toBe(200);
+        expect(result.body).toMatchObject({ queued: true, retryable: true, nextAttemptAt: retryAt, processed: 0 });
+        expect(db.rpc).not.toHaveBeenCalled();
+        expect(db.campaignUpdate).not.toHaveBeenCalled();
     });
 
     it('queues an inherited cooldown without claiming recipients or recording another throttle', async () => {

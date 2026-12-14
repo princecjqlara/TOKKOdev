@@ -112,26 +112,17 @@ export async function POST(request: NextRequest) {
         : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
     const logPrefix = `[FB_WEBHOOK][${requestId}]`;
-    const logInfo = (message: string, data?: unknown) => {
-        if (data !== undefined) {
-            console.log(`${logPrefix} ${message}`, data);
-            return;
-        }
-        console.log(`${logPrefix} ${message}`);
+    // Keep event labels and bounded status codes. Payloads contain customer data.
+    const logInfo = (message: string, _data?: unknown) => {
+        if (process.env.NODE_ENV === 'development') console.info(logPrefix, message);
     };
-    const logWarn = (message: string, data?: unknown) => {
-        if (data !== undefined) {
-            console.warn(`${logPrefix} ${message}`, data);
-            return;
-        }
-        console.warn(`${logPrefix} ${message}`);
-    };
+    const logWarn = (message: string, _data?: unknown) => console.warn(logPrefix, message);
     const logError = (message: string, data?: unknown) => {
-        if (data !== undefined) {
-            console.error(`${logPrefix} ${message}`, data);
-            return;
-        }
-        console.error(`${logPrefix} ${message}`);
+        const { status, code } = (data || {}) as { status?: number; code?: string };
+        console.error(logPrefix + ' ' + message, {
+            status: Number.isInteger(status) ? status : undefined,
+            code: typeof code === 'string' && /^(DATABASE_TIMEOUT|PGRST\d{3}|[0-9A-Z]{5})$/.test(code) ? code : undefined
+        });
     };
 
     try {

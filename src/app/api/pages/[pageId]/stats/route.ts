@@ -6,11 +6,11 @@ import { getSessionFromRequest } from '@/lib/get-session';
 import { userHasPageAccess } from '@/lib/page-access';
 import { getSupabaseAdmin } from '@/lib/supabase';
 
-async function GETImplementation(request: NextRequest, { params }: { params: { pageId: string } }) {
+async function GETImplementation(request: NextRequest, { params }: { params: Promise<{ pageId: string }> }) {
     try {
         const session = await getSessionFromRequest(request);
         if (!session?.user?.id) throw new AccessError(401, 'Please sign in.');
-        const { pageId } = params;
+        const { pageId } = await params;
         if (!await databaseRequest(userHasPageAccess(session.user.id, pageId))) {
             throw new AccessError(403, 'You do not have access to this Page.');
         }

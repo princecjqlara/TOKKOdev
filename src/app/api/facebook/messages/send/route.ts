@@ -274,7 +274,7 @@ export async function POST(request: NextRequest) {
 
         const userId = session.user?.id;
         if (!userId) {
-            console.error('No user ID in session:', session.user);
+            console.error('No user ID in session.');
             return NextResponse.json(
                 { error: 'Unauthorized', message: 'User not found. Please sign in again.' },
                 { status: 401 }
@@ -286,7 +286,7 @@ export async function POST(request: NextRequest) {
         try {
             body = await request.json();
         } catch (parseError) {
-            console.error('Error parsing request body:', parseError);
+            console.error('Error parsing request body.');
             return NextResponse.json(
                 { error: 'Bad Request', message: 'Invalid JSON in request body' },
                 { status: 400 }
@@ -415,12 +415,6 @@ export async function POST(request: NextRequest) {
             resolvedMessage.isTwoPart && !allowDualTemplateBodyModes && !targetEnvelopeTemplateName;
 
         // Log total contacts to send
-        console.log(`📤 ========== API: MESSAGE SEND REQUEST ==========`);
-        console.log(`📤 Received request to send to ${contactIds.length} contacts`);
-        console.log(`📤 Page ID: ${pageId}`);
-        console.log(`📤 Sample contact IDs (first 5):`, contactIds.slice(0, 5));
-        console.log(`📤 Sample contact IDs (last 5):`, contactIds.slice(-5));
-        console.log(`📤 ===============================================`);
 
 
         // Ensure we process ALL contacts, not just first 1000
@@ -479,10 +473,6 @@ export async function POST(request: NextRequest) {
         let allContacts: { id: string; psid: string; name: string | null; last_interaction_at: string | null }[] = [];
         const batchSize = SUPABASE_IN_FILTER_BATCH_SIZE;
 
-        console.log(`📤 Processing ${contactIds.length} contact IDs for page ${pageId}`);
-        console.log(`📤 Will process in ${Math.ceil(contactIds.length / batchSize)} batches of up to ${batchSize} contacts each`);
-        console.log(`📤 Sample contact IDs (first 5):`, contactIds.slice(0, 5));
-        console.log(`📤 Sample contact IDs (last 5):`, contactIds.slice(-5));
 
         let totalRequested = contactIds.length;
         let totalFound = 0;
@@ -514,9 +504,7 @@ export async function POST(request: NextRequest) {
             if (batchError) {
                 batchesWithErrors++;
                 const batchNum = batchNumber;
-                console.error(`❌❌❌ ERROR fetching contacts batch ${batchNum}:`, batchError);
                 console.error(`❌ This batch will be skipped - ${batchIds.length} contacts will not be sent!`);
-                console.error(`❌ Batch error details:`, JSON.stringify(batchError, null, 2));
                 if (batchErrors.length < 5) {
                     batchErrors.push(batchError.message || JSON.stringify(batchError));
                 }
@@ -529,7 +517,6 @@ export async function POST(request: NextRequest) {
                 batchesWithErrors++;
                 const batchNum = batchNumber;
                 console.error(`❌❌❌ Batch ${batchNum}: NO contacts found in database for ${batchIds.length} requested IDs!`);
-                console.error(`❌ Sample IDs that don't exist:`, batchIds.slice(0, 5));
                 if (emptyBatchSamples.length < 3) {
                     emptyBatchSamples.push(batchIds.slice(0, 5));
                 }
@@ -567,16 +554,6 @@ export async function POST(request: NextRequest) {
                 console.error(`❌   - Missing psid: ${missingPsid} contacts (need to be synced)`);
                 console.error(`❌   - Valid contacts in this batch: ${validContacts.length}/${batchContacts.length}`);
                 if (wrongPage > 0) {
-                    const wrongPageContacts = batchContacts.filter(c => c.page_id !== pageId).slice(0, 5);
-                    console.error(`❌ Example contacts with wrong page_id:`,
-                        wrongPageContacts.map(c => ({
-                            id: c.id,
-                            actual_page_id: c.page_id,
-                            expected_page_id: pageId,
-                            has_psid: !!c.psid
-                        }))
-                    );
-                    console.error(`❌ SOLUTION: These contacts belong to page ${wrongPageContacts[0]?.page_id} but you're trying to send from page ${pageId}`);
                     console.error(`❌ Either select the correct page, or these contacts need to be moved/re-synced`);
                 }
                 if (missingPsid > 0) {
@@ -607,7 +584,6 @@ export async function POST(request: NextRequest) {
         console.log(`📊 ===========================================`);
 
         if (!allContacts.length) {
-            console.error(`No valid contacts found for ${contactIds.length} requested IDs on page ${pageId}`);
 
             {
                 const { data: anyContacts } = await supabase
@@ -624,7 +600,6 @@ export async function POST(request: NextRequest) {
                         c => c.page_id === pageId && typeof c.psid === 'string' && c.psid.trim() !== ''
                     );
 
-                    console.error('Pages found in sample:', pageIds);
                     console.error(`Contacts with correct page_id: ${contactsWithCorrectPage.length}/${anyContacts.length}`);
                     console.error(`Contacts with valid psid: ${contactsWithPsid.length}/${anyContacts.length}`);
                     console.error(`Contacts with both valid page and psid: ${contactsWithBoth.length}/${anyContacts.length}`);
@@ -684,7 +659,6 @@ export async function POST(request: NextRequest) {
                 errorDetails.sampleContacts = sampleContacts.slice(0, 3);
             }
 
-            console.error(`❌ No valid contacts found. Details:`, errorDetails);
 
             return NextResponse.json(
                 {
@@ -1162,9 +1136,6 @@ export async function POST(request: NextRequest) {
                             )
                             : undefined;
 
-                    console.log(
-                        `📤 Sending ${msgType} message to contact ${contact.id}. Template: ${utilityTemplateName} (${utilityTemplateLanguage}) params=${utilityBodyParameters?.length ?? 0}`
-                    );
                     const messageToSend =
                         personalizedResolvedMessage.part1 || personalizedResolvedMessage.combined;
                     const responseButtons =
@@ -1207,12 +1178,10 @@ export async function POST(request: NextRequest) {
                         actorName: session.user?.name || session.user?.email || null,
                         messageKind: msgType
                     });
-                    console.log(`✅ Successfully sent message to contact ${contact.id} (PSID: ${contact.psid})`);
 
                     return { success: true as const, contactId: contact.id, error: undefined };
                 } catch (error) {
                     let errorMessage = (error as Error).message || 'Unknown error';
-                    console.error(`❌ Send failed for contact ${contact.id}: ${errorMessage}`);
 
                     if (msgType === 'UTILITY' && isUtilityTemplateMissingError(errorMessage)) {
                         utilityTemplateMissing = true;
@@ -1229,7 +1198,6 @@ export async function POST(request: NextRequest) {
                         utilityTemplateMissing = true;
                     }
 
-                    console.warn(`❌ Failed to send message to contact ${contact.id} (PSID: ${contact.psid}): ${errorMessage}`);
                     return { success: false as const, contactId: contact.id, error: errorMessage };
                 }
             });
@@ -1412,7 +1380,7 @@ export async function POST(request: NextRequest) {
         });
     } catch (error) {
         if (error instanceof AccessError) return NextResponse.json({ message: error.message }, { status: error.status });
-        console.error('Error sending messages:', error);
+        console.error('Error sending messages.');
         return NextResponse.json(
             { error: 'Failed to send messages', message: (error as Error).message },
             { status: 500 }

@@ -1449,7 +1449,7 @@ export default function CampaignsPage() {
                                             {getCampaignDeliveryState(campaign) === 'paused'
                                                 ? ' Automatic delivery is paused. Stop this campaign to make Continue Unsent available.'
                                                 : campaign.next_attempt_at && Date.parse(campaign.next_attempt_at) > Date.now()
-                                                    ? ` Automatic retry after ${new Date(campaign.next_attempt_at).toLocaleString()}. Unsent recipients are saved.`
+                                                    ? ` ${getCampaignDeliveryState(campaign) === 'rate_limited' ? 'Meta has limited sending for this Page. ' : ''}Automatic retry after ${new Date(campaign.next_attempt_at).toLocaleString()}. Unsent recipients are saved. You can close this tab.`
                                                     : ' Progress refreshes automatically.'}
                                         </p>
                                     )}

@@ -32,7 +32,7 @@ import { diagnoseDeliveryError, type DeliveryDiagnostic } from './delivery-diagn
 type SupabaseLike = ReturnType<typeof getSupabaseAdmin>;
 
 // Only applies to browser follow-ups. Never persist this as a Page cooldown.
-const BUSY_BROWSER_RECHECK_MS = 12_000;
+const BUSY_BROWSER_RECHECK_MS = 30_000;
 
 type SendCampaignByIdOptions = {
     campaignId: string;
@@ -285,11 +285,13 @@ async function sendCampaignByIdImplementation({
         if (campaign.next_attempt_at && new Date(campaign.next_attempt_at).getTime() > Date.now()) {
             const sent = Number(campaign.sent_count || 0);
             const failed = Number(campaign.failed_count || 0);
+            const waiting = Boolean(backgroundOnly && continuationSaved && !campaign.is_loop);
             return {
-                status: 503,
+                status: waiting ? 200 : 503,
                 body: {
-                    success: false,
-                    paused: true,
+                    success: waiting,
+                    ...(waiting ? { queued: true, partial: true, processed: 0 } : {}),
+                    paused: !waiting,
                     retryable: true,
                     sent,
                     failed,
@@ -572,8 +574,6 @@ async function sendCampaignByIdImplementation({
         // prefetch. Unstarted recipients can yield at the soft deadline.
         let estimatedRecipientDurationMs = 0;
 
-        console.log(`Starting campaign ${campaignId} with atomic batches up to ${MAX_SEND_BATCH_SIZE}`);
-
         while (processedThisRun < MAX_RECIPIENTS &&
             Date.now() - startTime + estimatedRecipientDurationMs + DATABASE_REQUEST_TIMEOUT_MS < MAX_PROCESSING_TIME) {
             const batchStartedAt = Date.now();
@@ -772,7 +772,6 @@ async function sendCampaignByIdImplementation({
                                             recipient.contact_psid,
                                             `Tokko campaign ${campaignId}`
                                         );
-                                        console.warn(`Took Messenger thread control for ${recipient.contact_psid}; retrying delivery once.`);
                                         continue;
                                     } catch (threadControlError) {
                                         const takeoverMessage = threadControlError instanceof Error
@@ -811,7 +810,6 @@ async function sendCampaignByIdImplementation({
                                 // timeouts continue in later durable invocations.
                                 if (Date.now() - startTime + retryDelay + (Date.now() - attemptStartedAt)
                                     + DATABASE_REQUEST_TIMEOUT_MS >= MAX_PROCESSING_TIME) throw sendError;
-                                console.warn(`Retrying send to ${recipient.contact_psid} after transient error (${retryAttempt}/${SEND_RETRY_ATTEMPTS}): ${errorMessage}`);
                                 if (retryDelay > 0) {
                                     await new Promise(resolve => setTimeout(resolve, retryDelay));
                                 }
@@ -848,7 +846,6 @@ async function sendCampaignByIdImplementation({
                     const diagnostic = diagnoseDeliveryError(error);
                     pauseCampaign = shouldPauseCampaignForSendError(error);
                     if (pauseCampaign) batchPause = { error: deliveryError || 'Delivery temporarily unavailable.', retryable: isRetryableSendError(error), diagnostic };
-                    console.warn(`Failed to send to ${recipient.contact_psid}: ${deliveryError}`);
                     return {
                         success: false,
                         contactId: recipient.contact_id,
@@ -1123,7 +1120,7 @@ async function sendCampaignByIdImplementation({
             adaptive?.pause(meta.retryAfterMs || RATE_LIMIT_RETRY_DELAY_MS,
                 getMetaThrottleScope(meta), Boolean(meta.retryAfterMs), getMetaThrottleKey(meta));
         }
-        console.error('Error sending campaign:', error);
+        console.error('Error sending campaign.');
         const databaseError = error && typeof error === 'object' ? error as { code?: string; message?: string } : {};
         const shouldRetryAutomatically = isRetryableInfrastructureError(error);
         const retryAt = shouldRetryAutomatically
@@ -1150,9 +1147,8 @@ async function sendCampaignByIdImplementation({
                 }, recoveryStatus);
                 if (!updated && stoppedResult) return await resolveStateConflict();
                 queued = shouldRetryAutomatically;
-                console.log(`Campaign ${campaignId} re-armed after sender error`);
-            } catch (resetError) {
-                console.error(`❌ Failed to reset campaign ${campaignId} status:`, resetError);
+            } catch {
+                console.error('Could not save campaign recovery state.');
             }
         }
 
@@ -1172,13 +1168,13 @@ async function sendCampaignByIdImplementation({
         };
     } finally {
         try { await flushOutboundEvents(true); }
-        catch (auditError) { console.error('Optional campaign attribution could not be flushed:', auditError); }
+        catch (auditError) { console.error('Optional campaign attribution could not be flushed.'); }
         if (pageLease) {
             if (adaptive?.limited) pageRateLimited = true;
             try { await persistFeedback(); }
-            catch (feedbackError) { console.error('Page delivery feedback could not be saved:', feedbackError); }
+            catch (feedbackError) { console.error('Page delivery feedback could not be saved.'); }
             try { await releasePageDelivery(supabase, pageLease.pageId, pageLease.owner, adaptive?.providerLimited ?? pageRateLimited); }
-            catch (releaseError) { console.error('Page delivery lease release failed; the lease will expire:', releaseError); }
+            catch (releaseError) { console.error('Page delivery lease release failed; the lease will expire.'); }
         }
         if (continuePageId && !pageRateLimited) {
             try { await requestCampaignDeliveryContinuation(supabase, continuePageId); }

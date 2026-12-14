@@ -7,16 +7,16 @@ import { AccessError, accountErrorResponse, assertSameOrigin, hashAccountPasswor
 
 export const dynamic = 'force-dynamic';
 
-export async function POST(request: NextRequest, { params }: { params: { userId: string } }) {
+export async function POST(request: NextRequest, { params }: { params: Promise<{ userId: string }> }) {
     try {
         assertSameOrigin(request);
         const session = await requireSystemAdmin();
-        if (!validUuid(params.userId)) throw new AccessError(400, 'Choose a valid subaccount.');
+        if (!validUuid((await params).userId)) throw new AccessError(400, 'Choose a valid subaccount.');
         await takeAccountRateLimit('system-admin-password-reset', 20, 900);
         const body = await request.json();
         const passwordHash = await hashAccountPassword(body?.password);
         const { data, error } = await accountRequest(getSupabaseAdmin().rpc('tokko_admin_reset_subaccount_password', {
-            p_user: params.userId, p_password_hash: passwordHash, p_admin_email: session.user.email
+            p_user: (await params).userId, p_password_hash: passwordHash, p_admin_email: session.user.email
         }));
         if (error) throw error;
         if (data !== true) throw new AccessError(403, 'Only activated email subaccounts can have their password reset here.');
