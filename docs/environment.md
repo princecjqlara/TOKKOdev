@@ -37,6 +37,8 @@ Existing OAuth, NVIDIA and webhook settings remain in place. Scheduled GET handl
 
 ### Scheduled delivery changes on 14 December 2026
 
+Check the [background storage migrations](background-database-growth.md) for ledger versions `20261214_004` through `20261214_007` first. All four were already installed on TOKKO when their source files were added to this release. Skip installed versions.
+
 Migration `20261214_008` requires ledger entry `20261214_007`. Before deploying handlers, back up the affected functions, grants, ledger and job definitions. Begin a transaction and bind the lowercase SHA-256 hex digest of the production scheduler credential as parameter $1 to `select set_config('tokko.worker_key',$1,true)`. Run the migration body in that same transaction. Compare signatures on a fixed test timestamp without dispatching, check privileges, then roll back and verify the backup matches. Repeat with commit only for a missing migration. The signing key lives in Vault under `tokko_vercel_worker_v1`. Rotate it in coordination with the application credential. Never log headers or the derived key.
 
 Migration `20261214_009` gives campaigns priority over automatic scans and imports during active leases and for the first two minutes after Page cooldown. The same backup and rollback checks apply. To revert, restore the previous application first, then the captured definitions in reverse migration order. Preserve campaign state, grants, job schedules and leases. Never replay historical queue setup scripts on production.
@@ -47,7 +49,7 @@ Migration `20261214_010` requires `20261214_009` and checks the exact installed 
 
 The sender checks Stop and claims work in one request. Each checkpoint returns the status alongside its receipt count. Leave the original queue procedures in place. The first activation of an immediate draft with overlapping unsent recipients and identical content on the same active Page returns HTTP 409. The draft stays saved. Review it alongside the active campaign. No existing queues are automatically merged. To roll back, revert the client first, wait for existing workers to exit, then remove only the new trigger and three functions in a transaction with the corresponding ledger entry.
 
-Log ingestion accumulates over the billing cycle. Check gateway request counts and the project-filtered usage chart separately. The configured `cron.log_statement=false` override requires a restart. Confirm `pending_restart=false` and the effective value afterward. Keep cron results, errors and manual Stop checks enabled.
+Log ingestion accumulates over the billing cycle. Check gateway request counts and the project-filtered usage chart separately. After the 14 December restart, TOKKO reported `cron.log_statement=off`, `pending_restart=false` and `cron.log_run=on`. No additional restart is needed for this change. Keep cron results, errors and manual Stop checks enabled. See the [post-restart checks](supabase-usage-2026-12-14.md#post-restart-checks).
 
 ## Check before using or deploying
 

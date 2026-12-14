@@ -1,6 +1,7 @@
 // Called from the disposable SQL suite, with real inquiry functions installed.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { verifyInquiryCounters } from './verify-inquiry-counters.mjs';
 export async function verifyResumableMessagingScan(db, page, owner, contact) {
  let checks = 0;
  const eq = (a,b) => { assert.deepEqual(a,b); checks++; };
@@ -226,5 +227,56 @@ $$`);
  eq(await scalar('SELECT cleanup_outbound_message_events() value'),0);
  eq(await scalar(`SELECT count(*)::int value FROM tokko_export_attribution('${page}',ARRAY['newer-echo'])`),0);
  eq(await attribution(),'Updated');
+ const growth = fs.readFileSync('database/migration_reduce_background_index_growth.sql','utf8');
+ const report = async () => (await db.query(`SELECT e.episode_id, e.inbound_messages,
+   min(v.occurred_at) FILTER (WHERE v.kind='outbound' AND v.source<>'campaign') AS first_reply
+   FROM tokko_inquiry_episode_facts e LEFT JOIN tokko_inquiry_events v
+   ON v.page_id=e.page_id AND v.contact_id=e.contact_id AND v.occurred_at>=e.started_at
+    AND (e.next_episode_at IS NULL OR v.occurred_at<e.next_episode_at)
+   GROUP BY e.episode_id,e.inbound_messages ORDER BY e.episode_id`)).rows;
+ const priorReport = await report();
+ const oldBytes = await size('tokko_inquiry_events_contact_time');
+ await db.exec(growth.replace(/COMMIT;\s*$/, 'ROLLBACK;'));
+ eq(await scalar("SELECT to_regclass('public.tokko_inquiry_events_contact_kind') IS NULL value"),true);
+ eq(await size('tokko_inquiry_events_contact_time'),oldBytes);
+ await db.exec(growth);
+ eq(await report(),priorReport);
+ eq(await size('tokko_inquiry_events_contact_kind') < oldBytes,true);
+ eq(await scalar("SELECT count(*)::int value FROM pg_class WHERE relname IN ('contacts','tokko_inquiry_events') AND 'autovacuum_vacuum_threshold=500'=ANY(reloptions)"),2);
+ await db.query('SELECT record_tokko_inquiry_events($1,$2,$3,false)',[page,contact,JSON.stringify(replay)]);
+ eq(await report(),priorReport);
+ await assert.rejects(()=>db.exec(growth),/Unexpected inquiry index|does not exist/);
+ await db.exec('ROLLBACK');
+ await verifyInquiryCounters(db,page,contact);
+ const dense = fs.readFileSync('database/migration_denser_campaign_blocks.sql','utf8');
+ const legacy = `SELECT count(*)::int value FROM tokko_export_attribution('${page}',
+     ARRAY(SELECT 'synthetic-'||i FROM generate_series(1,100) i))`;
+ await db.exec(dense.replace(/COMMIT;\s*$/, 'ROLLBACK;'));
+ eq(await scalar(legacy),100);
+ await db.exec(dense);
+ eq(await scalar(legacy),100);
+ eq(await attribution(),'Updated');
+ await db.exec(`INSERT INTO outbound_message_events(page_id,contact_id,message_id,source_type,created_at)
+   SELECT '${page}','${contact}','dense-'||i,'campaign',date_trunc('hour',now())-interval '3 hours'
+   FROM generate_series(1,1000) i`);
+ eq(await scalar('SELECT app_private.pack_campaign_messages(1000) value'),1000);
+ const denseGroups = await scalar(`SELECT count(*)::int value FROM app_private.campaign_message_blocks
+     WHERE latest_created_at=date_trunc('hour',now())-interval '3 hours'`);
+ eq(denseGroups<50,true);
+ eq(await scalar(`SELECT count(*)::int value FROM generate_series(1,1000) i
+     CROSS JOIN LATERAL app_private.campaign_message('${page}','dense-'||i,'${contact}') b`),1000);
+ eq(await scalar(`SELECT count(*)::int value FROM generate_series(1,1000) i
+     CROSS JOIN LATERAL app_private.campaign_message('${page}','dense-'||i,'${second}') b`),0);
+ eq(await scalar(`SELECT count(*)::int value FROM tokko_export_attribution('${page}',
+     ARRAY(SELECT 'dense-'||i FROM generate_series(1,100) i))`),100);
+ eq(await scalar(`SELECT count(*)::int value FROM tokko_export_attribution('10000000-0000-4000-8000-000000000002',
+     ARRAY(SELECT 'dense-'||i FROM generate_series(1,100) i))`),0);
+ eq(await scalar("SELECT max(cardinality(message_keys)) value FROM app_private.campaign_message_blocks"),40);
+ eq(await scalar("SELECT count(*)::int value FROM outbound_message_events WHERE message_id='fresh'"),1);
+ for (const role of ['anon','authenticated','service_role']) {
+  eq(await scalar(`SELECT has_function_privilege('${role}','app_private.pack_campaign_messages(integer)','execute') value`),false);
+  eq(await scalar(`SELECT has_function_privilege('${role}','app_private.campaign_message(uuid,text,uuid)','execute') value`),false);
+ }
+ console.log(JSON.stringify({denseMessages:1000,denseGroups}));
  return checks;
 }

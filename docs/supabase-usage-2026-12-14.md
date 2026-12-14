@@ -16,9 +16,15 @@ In a 12-hour Logs Explorer sample, API gateway traffic accounted for 34,288 entr
 
 ## Changes and operational boundaries
 
-* A browser following a saved, already running send checks the Page lease in its authorized campaign read. While that lease is active, the browser waits up to 12 seconds before rechecking. It avoids an acquisition attempt and a campaign timestamp write. If the Page is free, the normal atomic acquisition still applies. The browser delay is never written as a provider cooldown.
+* A browser following a saved, already running send checks the Page lease in its authorized campaign read. While that lease is active, the browser waits up to 30 seconds before rechecking. It avoids an acquisition attempt and a campaign timestamp write. If the Page is free, the normal atomic acquisition still applies. The browser delay is never written as a provider cooldown.
 * The campaign list starts at five seconds and backs off to ten, twenty and thirty seconds when unchanged. Progress resets the interval to five seconds. Hidden tabs skip these polls. The saved queue and Stop checks remain server-side.
-* Supabase accepted the single `cron.log_statement=false` override with `--no-restart`. It becomes effective on the next Postgres restart. Check `pg_settings.setting` and `pending_restart` before treating the change as active. Keep `cron.log_run` enabled for job results. The database still records errors, slow plans and schema changes. The original project had no cron statement override.
+* Supabase accepted the single `cron.log_statement=false` override with `--no-restart`. The original project had no cron statement override.
+
+## Post-restart checks
+
+Postgres restarted at 20:25:25 PHT on 14 December. The effective settings were `cron.log_statement=off` and `cron.log_run=on`, with neither pending a restart. Compare these settings using `pg_settings`. Check both job results and HTTP response codes because a successful dispatch can still return an HTTP error.
+
+The five-minute windows beginning at 20:19:40 and 20:25:40 PHT each included 20 job runs. Routine cron messages fell from 40 to zero and Postgres entries from 42 to two. Across all sources each window had 79 entries. Check the project usage chart for billed ingestion. These samples only establish that the routine statements stopped.
 
 ## Recheck without downloading customer records
 

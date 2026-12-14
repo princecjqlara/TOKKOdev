@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { verifyResumableMessagingScan } from './verify-resumable-messaging-scan.mjs';
-const require = createRequire(resolve('outputs/campaign-scale-tools/package.json'));
+const require = createRequire(resolve(process.env.TOKKO_TEST_TOOLS || 'outputs/campaign-scale-tools/package.json'));
 const { PGlite } = require('@electric-sql/pglite');
 const db = await PGlite.create();
 let checks = 0;
