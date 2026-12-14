@@ -5,6 +5,31 @@ import { readMetaDeliveryFeedback } from '../meta-delivery-feedback';
 afterEach(() => { vi.useRealTimers(); });
 
 describe('learning the available Meta sending capacity', () => {
+    it.each([undefined, 10])('bounds recovery after repeated limits across worker restarts with usage %s', usagePercent => {
+        vi.useFakeTimers();
+        const released = Date.now() - 1000;
+        let controller = new AdaptiveDeliveryController(100, 1, 5000, released, 5);
+        for (let slice = 0; slice < 4; slice++) {
+            controller = new AdaptiveDeliveryController(100, controller.concurrency, controller.intervalMs, released, 5);
+            for (let i = 0; i < 80; i++) {
+                vi.advanceTimersByTime(2000);
+                controller.observeSuccess({ usagePercent });
+            }
+        }
+        expect(controller.intervalMs).toBe(1500);
+        expect(controller.concurrency).toBe(2);
+        vi.setSystemTime(released + 3_600_000);
+        const next = new AdaptiveDeliveryController(100, 90, 50, released, 5);
+        expect(next.intervalMs).toBe(750);
+        expect(next.concurrency).toBe(4);
+        next.observeSuccess({ retryAfterMs: 90_000 });
+        expect(next.retryAt).toBe(Date.now() + 90_000);
+        expect(next.limited).toBe(true);
+        expect(new AdaptiveDeliveryController(100, 90, 50, released, 2).concurrency).toBe(90);
+        vi.setSystemTime(released + 6 * 3_600_000);
+        expect(new AdaptiveDeliveryController(100, 90, 50, released, 5).intervalMs).toBe(50);
+    });
+
     it('increases speed gradually when real responses show low usage', async () => {
         vi.useFakeTimers();
         const controller = new AdaptiveDeliveryController(100, 5, 20);

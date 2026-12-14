@@ -24,9 +24,20 @@ export class AdaptiveDeliveryController {
     private queue: Job[] = [];
     private timer?: ReturnType<typeof setTimeout>;
 
-    constructor(readonly maximum: number, learned: number, intervalMs: number, growthAfter = 0) {
-        this.concurrency = Math.max(1, Math.min(maximum, learned));
-        this.intervalMs = Math.max(0, Math.min(5000, intervalMs));
+    private readonly minimumIntervalMs: number;
+    readonly maximum: number;
+
+    constructor(maximum: number, learned: number, intervalMs: number, growthAfter = 0, rateStrikes = 0) {
+        // After repeated provider rejections, missing usage headers and a few
+        // clean batches are weak evidence of spare capacity. Bound the ramp
+        // across worker restarts using the database recovery time. Relax one
+        // step per hour without another limit, up to the six-hour strike reset.
+        const hours = Math.max(0, Math.floor((Date.now() - growthAfter) / 3_600_000));
+        const recovering = rateStrikes >= 3 && growthAfter > 0 && hours < 6;
+        this.minimumIntervalMs = recovering ? Math.ceil(1500 / 2 ** hours) : 0;
+        this.maximum = recovering ? Math.min(maximum, 2 * 2 ** hours) : maximum;
+        this.concurrency = Math.max(1, Math.min(this.maximum, learned));
+        this.intervalMs = Math.max(this.minimumIntervalMs, Math.min(5000, intervalMs));
         this.lastGrowth = Date.now();
         this.deferGrowth(growthAfter);
     }
@@ -72,7 +83,7 @@ export class AdaptiveDeliveryController {
             const growthInterval = this.growthAfter > 0 || feedback?.usagePercent === undefined ? 15_000 : 1000;
             if (this.clean >= growthSamples && Date.now() - this.lastGrowth >= growthInterval) {
                 this.concurrency = Math.min(this.maximum, this.concurrency + Math.max(1, Math.floor(this.concurrency / 4)));
-                this.intervalMs = this.intervalMs <= 5 ? 0 : Math.floor(this.intervalMs * 0.8);
+                this.intervalMs = Math.max(this.minimumIntervalMs, this.intervalMs <= 5 ? 0 : Math.floor(this.intervalMs * 0.8));
                 this.clean = 0; this.lastGrowth = Date.now();
             }
         } else this.clean = 0;

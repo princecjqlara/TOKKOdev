@@ -220,7 +220,7 @@ async function sendCampaignByIdImplementation({
     try {
         const { data: campaign, error: campaignError } = await databaseRequest(supabase
             .from('campaigns')
-            .select('*, pages(fb_page_id, access_token, id, campaign_delivery_lease_until)')
+            .select('*, pages(fb_page_id, access_token, id, campaign_delivery_lease_until, campaign_delivery_rate_strikes)')
             .eq('id', campaignId)
             .single());
         if (campaignError && campaignError.code !== 'PGRST116') throw campaignError;
@@ -345,6 +345,7 @@ async function sendCampaignByIdImplementation({
         const pagesData = campaign.pages;
         const page = (Array.isArray(pagesData) ? pagesData[0] : pagesData) as {
             fb_page_id: string; access_token: string; campaign_delivery_lease_until?: string | null;
+            campaign_delivery_rate_strikes?: number;
         } | null;
 
         if (!page?.fb_page_id || !page?.access_token) {
@@ -548,7 +549,8 @@ async function sendCampaignByIdImplementation({
             : MAX_PAGE_DELIVERY_CONCURRENCY;
         const learned = await reportPageDeliveryFeedback(supabase, pageLease.pageId, pageLease.owner);
         lastFeedbackAt = Date.now();
-        adaptive = new AdaptiveDeliveryController(MAX_SEND_BATCH_SIZE, learned.concurrency, learned.intervalMs, learned.growthAfter);
+        adaptive = new AdaptiveDeliveryController(MAX_SEND_BATCH_SIZE, learned.concurrency, learned.intervalMs,
+            learned.growthAfter, page.campaign_delivery_rate_strikes);
         if (learned.retryAt && Date.parse(learned.retryAt) > Date.now()) {
             adaptive.waitForSavedCooldown(Date.parse(learned.retryAt));
             const updated = await updateCampaignState(supabase, campaignId, {

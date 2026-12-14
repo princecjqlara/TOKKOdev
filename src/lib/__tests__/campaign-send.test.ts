@@ -637,6 +637,15 @@ describe('sendCampaignById', () => {
         expect(db.campaignUpdate).not.toHaveBeenCalled();
     });
 
+    it('applies the saved Page strike count before claiming the first batch', async () => {
+        const db = createSupabaseMock('sending', { deliveryBatchSize: 90, deliveryIntervalMs: 50,
+            deliveryGrowthAfter: new Date(Date.now() - 60_000).toISOString() });
+        Object.assign(db.campaignRecord.pages, { campaign_delivery_rate_strikes: 5 });
+        await sendCampaignById({ campaignId: 'campaign_1', supabase: db as never, backgroundOnly: true });
+        expect(db.rpc).toHaveBeenCalledWith('report_page_campaign_delivery_feedback',
+            expect.objectContaining({ p_concurrency: 2, p_interval_ms: 1500, p_rate_limited: false }));
+    });
+
     it('queues an inherited cooldown without claiming recipients or recording another throttle', async () => {
         const retryAt = new Date(Date.now() + 90_000).toISOString();
         const supabase = createSupabaseMock('sending', { deliveryRetryAt: retryAt, remainingPendingCount: 3 });
