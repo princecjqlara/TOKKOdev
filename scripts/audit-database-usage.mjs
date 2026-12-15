@@ -135,6 +135,38 @@ async function main() {
                 count(*) FILTER (WHERE source='campaign')::int AS campaign_recorded_1h
                 FROM public.tokko_inquiry_events WHERE recorded_at>=now()-interval '1 hour'`)).rows[0];
         }
+        if (process.argv.includes('--worker-usage')) {
+            report.stage = 'worker_usage';
+            // pg_net only retains recent responses. Group an allowlist of paths
+            // and never export headers, response contents or customer identifiers.
+            if ((await db.query("SELECT to_regclass('net._http_response') IS NOT NULL AS available")).rows[0].available) {
+                report.workerUsage = (await db.query(`WITH responses AS (
+                    SELECT headers->>'x-matched-path' AS route, created, status_code, timed_out
+                    FROM net._http_response WHERE created>=now()-interval '1 hour'
+                )
+                SELECT route,count(*)::int AS responses_1h,
+                    count(*) FILTER (WHERE status_code BETWEEN 200 AND 299 AND NOT coalesce(timed_out,false))::int AS ok_1h,
+                    count(*) FILTER (WHERE status_code=503)::int AS unavailable_1h,
+                    max(created) AS last_response
+                FROM responses WHERE route IN ('/api/cron/sync','/api/cron/messaging-auto-tag',
+                    '/api/cron/campaign-scheduled','/api/cron/exports')
+                GROUP BY route ORDER BY route`)).rows;
+            }
+            report.failureStorage = (await db.query(`SELECT pg_indexes_size(relid) AS index_bytes,
+                pg_relation_size(relid) AS heap_bytes,n_dead_tup AS estimated_dead_rows,last_autovacuum
+                FROM pg_stat_user_tables WHERE relid='public.campaign_delivery_failures'::regclass`)).rows[0];
+            report.audienceOverlap = (await db.query(`WITH active AS MATERIALIZED (
+                SELECT id,page_id FROM public.campaigns WHERE status='sending' AND background_delivery_enabled
+            ), shared_pages AS (
+                SELECT page_id FROM active GROUP BY page_id HAVING count(*)>1
+            ), shared_contacts AS (
+                SELECT a.page_id,r.contact_id FROM active a JOIN shared_pages USING(page_id)
+                JOIN public.campaign_recipients r ON r.campaign_id=a.id
+                WHERE r.status IN ('pending','processing') GROUP BY a.page_id,r.contact_id HAVING count(*)>1
+            )
+            SELECT count(DISTINCT page_id)::int AS pages_with_overlap,count(*)::int AS contacts_in_multiple_queues
+            FROM shared_contacts`)).rows[0];
+        }
         report.stage = 'connection_metadata';
         report.connections = (await db.query(`SELECT state,count(*)::int AS count FROM pg_stat_activity
             WHERE datname=current_database() AND backend_type='client backend' GROUP BY state`)).rows;
