@@ -34,10 +34,13 @@ function validBatch(data: unknown, batchSize: number): ClaimedCampaignRecipient[
     return data as ClaimedCampaignRecipient[];
 }
 
-export async function claimCampaignSlice({ supabase, campaignId, batchSize, dueAt, includeUnscheduledRecipients = false }: {
+export async function claimCampaignSlice({ supabase, campaignId, batchSize, dueAt, includeUnscheduledRecipients = false, recovery = false }: {
     supabase: SupabaseAdmin; campaignId: string; batchSize: number; dueAt?: string; includeUnscheduledRecipients?: boolean;
+    recovery?: boolean;
 }) {
-    const { data, error } = await databaseRequest(supabase.rpc('tokko_claim_campaign_slice', {
+    const { data, error } = await databaseRequest(recovery && !dueAt
+        ? supabase.rpc('tokko_claim_recovery_slice', { p_campaign_id: campaignId, p_batch_size: batchSize })
+        : supabase.rpc('tokko_claim_campaign_slice', {
         p_campaign_id: campaignId, p_batch_size: batchSize, p_due_at: dueAt || null,
         p_include_unscheduled: includeUnscheduledRecipients
     }));

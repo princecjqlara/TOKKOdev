@@ -580,9 +580,17 @@ async function sendCampaignByIdImplementation({
             Date.now() - startTime + estimatedRecipientDurationMs + DATABASE_REQUEST_TIMEOUT_MS < MAX_PROCESSING_TIME) {
             const batchStartedAt = Date.now();
             // The database checks Stop under a row lock in the same call as the claim.
-            const claimSize = MAX_SEND_BATCH_SIZE === 1 ? 1 : Math.min(500, sendBatchSizeThisRun * 5);
+            // A serial Page at five seconds per message otherwise needs a new
+            // claim every 25s. Keep the five-second receipt and Stop checks.
+            const recovery = backgroundOnly && !dueAt && !campaign.scheduled_at && !campaign.use_best_time &&
+                !useAiMessages && campaignMessageParts.length === 1 && MAX_SEND_BATCH_SIZE > 1 &&
+                (page.campaign_delivery_rate_strikes ?? 0) >= 3 &&
+                adaptive.concurrency === 1 && adaptive.intervalMs === 5000;
+            const claimSize = recovery ? Math.min(20, Math.ceil(
+                (MAX_PROCESSING_TIME - DATABASE_REQUEST_TIMEOUT_MS - (Date.now() - startTime)) / adaptive.intervalMs
+            )) : MAX_SEND_BATCH_SIZE === 1 ? 1 : Math.min(500, sendBatchSizeThisRun * 5);
             const currentCampaign = await claimCampaignSlice({
-                supabase, campaignId, batchSize: Math.min(claimSize, MAX_RECIPIENTS - processedThisRun),
+                supabase, campaignId, recovery, batchSize: Math.min(Math.max(1, claimSize), MAX_RECIPIENTS - processedThisRun),
                 dueAt, includeUnscheduledRecipients
             });
             if (currentCampaign.status !== 'sending') {
@@ -851,7 +859,9 @@ async function sendCampaignByIdImplementation({
                     : { success: true, contactId: recipient.contact_id, pauseCampaign: false, retryable: false };
             };
 
-            const batchResults = await mapConcurrentSettled(batch, MAX_SEND_BATCH_SIZE, deliverRecipient, async result => {
+            // One waiting operation can overlap a receipt save. Leave the rest
+            // unprepared until needed in case the provider pauses this Page.
+            const batchResults = await mapConcurrentSettled(batch, recovery ? 2 : MAX_SEND_BATCH_SIZE, deliverRecipient, async result => {
                 if (result.status !== 'fulfilled' || result.value.pauseCampaign || saveFailed) return;
                 checkpointResults.push({ contact_id: result.value.contactId, success: result.value.success,
                     error_message: result.value.success ? null : result.value.error || 'Unknown delivery error',

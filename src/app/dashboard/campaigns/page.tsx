@@ -12,7 +12,7 @@ import { FAILURE_INFO, readDeliveryDiagnostic, type DeliveryDiagnostic } from '@
 import Modal from '@/components/Modal';
 import { Campaign, Page, Contact, PaginatedResponse } from '@/types';
 import { getCampaignMessagePreview } from '@/lib/campaign-message-sequence';
-import { getCampaignDeliveryState } from '@/lib/campaign-delivery-state';
+import { campaignProgressNote, getCampaignDeliveryState } from '@/lib/campaign-delivery-state';
 import { formatCampaignRetry, runCampaignDelivery } from '@/lib/campaign-delivery-client';
 import { getCampaignRecoveryUrl } from '@/lib/campaign-recovery';
 import { requestWithTimeout } from '@/lib/request-timeout';
@@ -325,7 +325,8 @@ export default function CampaignsPage() {
             setCampaignFetchError(null);
             const fingerprint = JSON.stringify([data.total, data.items?.map(item => [
                 item.id, item.status, item.sent_count, item.failed_count, item.total_recipients,
-                item.next_attempt_at, item.background_delivery_enabled
+                item.next_attempt_at, item.background_delivery_enabled,
+                item.pages?.campaign_delivery_interval_ms, item.pages?.campaign_delivery_cooldown_until
             ])]);
             const previous = campaignPoll.current;
             const interval = quiet && previous.fingerprint === fingerprint
@@ -1447,11 +1448,7 @@ export default function CampaignsPage() {
                                     {(campaign.status === 'sending' || campaign.status === 'scheduled') && (
                                         <p className="text-xs font-mono text-gray-600" role="status">
                                             {Math.max(0, campaign.total_recipients - campaign.sent_count - campaign.failed_count).toLocaleString()} recipients remain.
-                                            {getCampaignDeliveryState(campaign) === 'paused'
-                                                ? ' Automatic delivery is paused. Stop this campaign to make Continue Unsent available.'
-                                                : campaign.next_attempt_at && Date.parse(campaign.next_attempt_at) > Date.now()
-                                                    ? ` ${getCampaignDeliveryState(campaign) === 'rate_limited' ? 'Meta has limited sending for this Page. ' : ''}Automatic retry after ${new Date(campaign.next_attempt_at).toLocaleString()}. Unsent recipients are saved. You can close this tab.`
-                                                    : ' Progress refreshes automatically.'}
+                                            {' '}{campaignProgressNote(campaign)}
                                         </p>
                                     )}
                                 </div>

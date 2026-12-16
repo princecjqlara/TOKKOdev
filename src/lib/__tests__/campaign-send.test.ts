@@ -131,7 +131,7 @@ function createSupabaseMock(
             concurrency: args.p_concurrency ?? options.deliveryBatchSize ?? 10,
             interval_ms: args.p_interval_ms ?? options.deliveryIntervalMs ?? 0, retry_at: options.deliveryRetryAt || null,
             growth_after: options.deliveryGrowthAfter || null }, error: null };
-        if (name === 'tokko_claim_campaign_slice') {
+        if (name === 'tokko_claim_campaign_slice' || name === 'tokko_claim_recovery_slice') {
             if (campaignRecord.status !== 'sending') return { data: { status: campaignRecord.status, batch: [] }, error: null };
             claimRpc(args);
             if (options.claimStalls) return new Promise<never>(() => {});
@@ -776,6 +776,65 @@ describe('sendCampaignById', () => {
         expect(new Set(vi.mocked(sendMessage).mock.calls.map(call => call[2])).size).toBe(30);
     });
 
+    it('uses two bounded claims for 40 serial recovery attempts without changing provider spacing', async () => {
+        vi.useFakeTimers();
+        const db = createSupabaseMock('sending', {
+            deliveryBatchSize: 1, deliveryIntervalMs: 5000,
+            deliveryGrowthAfter: new Date(Date.now() + 600_000).toISOString(),
+            recipients: Array.from({ length: 40 }, (_, i) => ({
+                id: `r${i}`, contact_id: `c${i}`, contacts: { psid: `p${i}` }
+            }))
+        });
+        Object.assign(db.campaignRecord.pages, { campaign_delivery_rate_strikes: 5 });
+        const starts: number[] = [];
+        vi.mocked(sendMessage).mockImplementation(async () => {
+            starts.push(Date.now());
+            return { message_id: 'accepted' };
+        });
+        const pending = sendCampaignById({ campaignId: 'campaign_1', supabase: db as never,
+            backgroundOnly: true, maxRecipientsPerRun: 40, maxProcessingTimeMs: 210_000 });
+        await vi.runAllTimersAsync();
+        expect((await pending).body.sent).toBe(40);
+        expect(db.claimRpc).toHaveBeenCalledTimes(2);
+        expect(db.rpc).toHaveBeenCalledWith('tokko_claim_recovery_slice', { p_campaign_id: 'campaign_1', p_batch_size: 20 });
+        expect(starts.slice(1).every((t,i) => t - starts[i] >= 5000)).toBe(true);
+    });
+
+    it('returns the rest of a recovery claim to the queue on another 613', async () => {
+        vi.useFakeTimers();
+        const db = createSupabaseMock('sending', {
+            deliveryBatchSize: 1, deliveryIntervalMs: 5000,
+            deliveryGrowthAfter: new Date(Date.now() + 600_000).toISOString(),
+            recipients: Array.from({ length: 20 }, (_, i) => ({
+                id: `r${i}`, contact_id: `c${i}`, contacts: { psid: `p${i}` }
+            }))
+        });
+        Object.assign(db.campaignRecord.pages, { campaign_delivery_rate_strikes: 5 });
+        vi.mocked(sendMessage).mockResolvedValueOnce({ message_id: 'accepted' })
+            .mockRejectedValueOnce(Object.assign(new Error('(#613) Rate limit reached'), { code: 613 }));
+        const pending = sendCampaignById({ campaignId: 'campaign_1', supabase: db as never, backgroundOnly: true });
+        await vi.runAllTimersAsync();
+        expect((await pending).body).toMatchObject({ retryable: true, sent: 1, failed: 0, remaining: 19 });
+        expect(sendMessage).toHaveBeenCalledTimes(2);
+        expect(db.releaseBatchUpdate).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps multipart sends on the ordinary claim path during recovery', async () => {
+        vi.useFakeTimers();
+        const db = createSupabaseMock('sending', {
+            deliveryBatchSize: 1, deliveryIntervalMs: 5000,
+            messageText: serializeCampaignMessageSequence(['First', 'Second']),
+            recipients: [{ id: 'r', contact_id: 'c', contacts: { psid: 'p' } }]
+        });
+        Object.assign(db.campaignRecord.pages, { campaign_delivery_rate_strikes: 5 });
+        vi.mocked(sendMessage).mockResolvedValue({ message_id: 'accepted' });
+        const pending = sendCampaignById({ campaignId: 'campaign_1', supabase: db as never, backgroundOnly: true });
+        await vi.runAllTimersAsync();
+        expect((await pending).body.sent).toBe(1);
+        expect(db.rpc).toHaveBeenCalledWith('tokko_claim_campaign_slice', expect.objectContaining({ p_batch_size: 5 }));
+        expect(sendMessage).toHaveBeenCalledTimes(2);
+    });
+
     it('checks Stop during a slow prefetch instead of waiting for 50 receipts', async () => {
         vi.useFakeTimers();
         const supabase = createSupabaseMock('sending', {
@@ -785,6 +844,7 @@ describe('sendCampaignById', () => {
                 id: `r${i}`, contact_id: `c${i}`, contacts: { psid: `p${i}` }
             }))
         });
+        Object.assign(supabase.campaignRecord.pages, { campaign_delivery_rate_strikes: 5 });
         vi.mocked(sendMessage).mockResolvedValue({ message_id: 'accepted' });
         const pending = sendCampaignById({ campaignId: 'campaign_1', supabase: supabase as never, backgroundOnly: true });
         await vi.runAllTimersAsync();

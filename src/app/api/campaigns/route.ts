@@ -97,7 +97,7 @@ export async function GET(request: NextRequest) {
 
         let query = supabase
             .from('campaigns')
-            .select('*, pages(name)', includeCount ? { count: 'exact' } : {})
+            .select('*, pages(name,campaign_delivery_interval_ms,campaign_delivery_cooldown_until)', includeCount ? { count: 'exact' } : {})
             .in('page_id', accessiblePageIds)
             .order(searchParams.get('latestBulk') === 'true' ? 'started_at' : 'created_at', { ascending: false, nullsFirst: false })
             .order('created_at', { ascending: false });

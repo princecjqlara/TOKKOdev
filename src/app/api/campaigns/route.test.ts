@@ -96,7 +96,7 @@ describe('GET /api/campaigns Page isolation', () => {
         const response = await GET(new NextRequest('http://localhost/api/campaigns?pageId=page_2&pageSize=1&latestBulk=true&includeCount=false'));
         expect(response.status).toBe(200);
         expect(await response.json()).toMatchObject({ items: [{ id: 'campaign_2', page_id: 'page_2' }] });
-        expect(query.select).toHaveBeenCalledWith('*, pages(name)', {});
+        expect(query.select).toHaveBeenCalledWith('*, pages(name,campaign_delivery_interval_ms,campaign_delivery_cooldown_until)', {});
         expect(query.or).toHaveBeenCalledWith('sent_count.gt.0,failed_count.gt.0,started_at.not.is.null,status.in.(sending,completed,cancelled)');
         expect(query.order).toHaveBeenCalledWith('started_at', { ascending: false, nullsFirst: false });
     });

@@ -35,6 +35,14 @@ The server-only URL takes priority in current server clients. Updating only the 
 
 Existing OAuth, NVIDIA and webhook settings remain in place. Scheduled GET handlers require authentication. Keep `CRON_SECRET` server-only and aligned with production. See [worker behavior](sync-and-signin-troubleshooting.md).
 
+### Campaign recovery priority on 16 December 2026
+
+The new background sender requires `20261216_003` in `database/migration_campaign_recovery_priority.sql` on the primary. It adds a service-only, invoker-rights claim function. The previous sender remains compatible. Verify the primary ledger and both function hashes in the migration, save the ledger and current claim definitions and grants privately, and run a transaction ending in rollback before applying a missing migration. Check that the new function is absent after rollback and that no public tables were changed. Run `node scripts/verify-campaign-recovery-priority.mjs` with the disposable PGlite dependency used for the campaign suite.
+
+Only immediate, non-AI, single-message background campaigns with at least three strikes, serial delivery and a five-second interval use the recovery order. The worker looks ahead up to 128 eligible recipients and claims up to 20. It reserves a place for the first eligible contact in the original order. Other places favor the latest inbound messages. A same-Page recipient-unavailable failure within 24 hours lowers priority until a subsequent interaction. No contact is removed or marked failed by this selection. Existing Stop checks, claim expiry, shared provider cooldowns and Page leases still apply.
+
+After release, observe ordinary scheduled runs for claim errors, retries, sent and failed counter changes and worker usage. Compare delivery over complete cooldown cycles. Fewer claim requests do not imply equal reductions in Vercel duration or provider delays. To roll back, restore the previous sender first. The additive RPC can stay installed. Only remove it and its ledger entry together after confirming no deployed caller or later migration depends on it.
+
 ### Scheduled delivery changes on 14 December 2026
 
 Check the [background storage migrations](background-database-growth.md) for ledger versions `20261214_004` through `20261214_007` first. All four were already installed on TOKKO when their source files were added to this release. Skip installed versions.

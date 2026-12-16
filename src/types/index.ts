@@ -82,6 +82,11 @@ export interface ContactTag {
 }
 
 export interface Campaign {
+  pages?: {
+    name: string;
+    campaign_delivery_interval_ms?: number | null;
+    campaign_delivery_cooldown_until?: string | null;
+  } | null;
   id: string;
   page_id: string;
   name: string;

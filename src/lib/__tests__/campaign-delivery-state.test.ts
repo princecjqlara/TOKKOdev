@@ -1,8 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { getCampaignDeliveryState, shouldContinueCampaignDelivery } from '../campaign-delivery-state';
+import { campaignProgressNote, getCampaignDeliveryState, shouldContinueCampaignDelivery } from '../campaign-delivery-state';
 
 describe('campaign delivery recovery', () => {
     const now = Date.parse('2026-10-26T08:00:00Z');
+    it('shows the later Page cooldown across campaigns, then the shared pace', () => {
+        const until = '2026-10-26T08:51:00Z';
+        const campaign = { status: 'sending' as const, scheduled_at: null, next_attempt_at: '2026-10-26T08:20:00Z',
+            pages: { name: 'Page', campaign_delivery_interval_ms: 5000, campaign_delivery_cooldown_until: until } };
+        expect(getCampaignDeliveryState(campaign, now)).toBe('rate_limited');
+        expect(campaignProgressNote(campaign, now)).toContain(new Date(until).toLocaleString());
+        expect(campaignProgressNote(campaign, Date.parse(until))).toContain('every 5 seconds');
+        expect(campaignProgressNote({ ...campaign, background_delivery_enabled: false }, now)).toContain('paused');
+        expect(getCampaignDeliveryState({ ...campaign, status: 'scheduled', next_attempt_at: null }, now)).toBe('scheduled');
+    });
     const slice = { partial: true, remaining: 2303, processed: 5 };
     it.each([
         { queued: true }, { retryable: true }, { paused: true }, { cancelled: true },
