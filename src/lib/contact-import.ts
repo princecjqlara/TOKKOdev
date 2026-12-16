@@ -99,27 +99,29 @@ async function processContactImportImplementation(options: {
         }
         const nextFolder = batch.nextCursor ? job.folder : CONTACT_IMPORT_FOLDERS[CONTACT_IMPORT_FOLDERS.indexOf(job.folder) + 1] || null;
         stage = 'save_contacts';
-        const saved = await databaseRequest(db.rpc('finish_contact_import_slice', {
+        const pending = autoTag ? [...histories.entries()].filter(([, messages]) => messages.length > 0) : [];
+        const withContacts = pending.length > 0 && pending.length <= 100;
+        const saved = await databaseRequest(db.rpc(withContacts ? 'tokko_finish_import_with_contacts' : 'finish_contact_import_slice', {
+            ...(withContacts ? { p_history_psids: pending.map(([psid]) => psid) } : {}),
             p_page_id: job.page_id, p_owner: owner, p_contacts: [...contacts.values()],
             p_next_cursor: batch.nextCursor, p_next_folder: nextFolder
         }));
         if (saved.error) throw saved.error;
-        const checkpoint = one<ImportJob>(saved.data);
+        const checkpoint = one<ImportJob & { history_contacts?: { id: string; psid: string; last_inbound_at: string | null }[] }>(saved.data);
         if (!checkpoint) throw new Error('The contact import checkpoint was not confirmed.');
         if (checkpoint.status === 'completed') traceProgress({ completedUnits: 1 });
 
         // Optional tag work follows the saved import. It never delays the next
         // Facebook page behind per-contact profile or message-history requests.
         let tagged = 0, tagFailures = 0;
-        if (autoTag) {
+        if (pending.length) {
             stage = 'apply_tags';
             const tagger = createContactMessagingAutoTagger(db, { id: job.page_id, fb_page_id: job.fb_page_id },
                 undefined, createImportInquiryWriter(db, job.page_id));
-            const pending = [...histories.entries()];
             const tagStartedAt = Date.now();
             // Resolve the persisted contacts once for this slice, after its
             // atomic checkpoint. A failed optional lookup cannot undo the import.
-            try { await tagger.primeContacts(pending.filter(([, messages]) => messages.length > 0).map(([psid]) => psid)); }
+            try { await tagger.primeContacts(pending.map(([psid]) => psid), checkpoint.history_contacts); }
             catch { return progress(checkpoint, { synced: contacts.size, tagged: 0, tagFailures: pending.length }); }
             for (let i = 0; i < pending.length; i += INQUIRY_GROUP_LIMIT) {
                 if (Date.now() - tagStartedAt > 5000) { tagFailures += pending.length - i; break; }

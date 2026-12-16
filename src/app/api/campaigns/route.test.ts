@@ -332,6 +332,23 @@ describe('POST /api/campaigns', () => {
         }));
     });
 
+    it('returns a count before creating a reviewed draft and preserves exclusions on confirmation', async () => {
+        const supabase = createSupabaseMock();
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        const input = { pageId: 'page_1', name: 'Review', messageText: 'Hi', selectAll: true,
+            selectedTagId: 'tag_1', excludedContactIds: ['contact_1'], reviewUnavailable: true };
+        supabase.rpc.mockResolvedValueOnce({ data: { unavailable_count: 27 }, error: null });
+        const preview = await POST(createRequest(input));
+        expect(preview.status).toBe(409);
+        expect(await preview.json()).toMatchObject({ code: 'review_unavailable', unavailableCount: 27 });
+        expect(supabase.campaignsInsert).not.toHaveBeenCalled();
+        expect(supabase.rpc).toHaveBeenCalledWith('tokko_review_bulk_campaign',
+            expect.objectContaining({ p_confirm_skip: null, p_page_id: 'page_1', p_excluded_contact_ids: ['contact_1'] }));
+        expect((await POST(createRequest({ ...input, confirmedUnavailable: 27 }))).status).toBe(200);
+        expect(supabase.rpc).toHaveBeenLastCalledWith('tokko_review_bulk_campaign',
+            expect.objectContaining({ p_confirm_skip: 27, p_include_tag_ids: ['tag_1'] }));
+    });
+
     it('creates a million-contact select-all campaign inside PostgreSQL', async () => {
         const supabase = createSupabaseMock();
         mocks.getSupabaseAdmin.mockReturnValue(supabase);

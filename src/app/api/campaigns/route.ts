@@ -303,9 +303,12 @@ export async function POST(request: NextRequest) {
             const selectedTagId = typeof rawSelectedTagId === 'string' && rawSelectedTagId.trim()
                 ? rawSelectedTagId.trim()
                 : null;
+            const review = body.reviewUnavailable === true;
             const { data: rows, error: atomicError } = await supabase.rpc(
-                'create_filtered_tracked_bulk_campaign',
+                review ? 'tokko_review_bulk_campaign' : 'create_filtered_tracked_bulk_campaign',
                 {
+                    ...(review ? { p_confirm_skip: Number.isSafeInteger(body.confirmedUnavailable)
+                        ? body.confirmedUnavailable : null } : {}),
                     p_page_id: pageId,
                     p_created_by: session.user.id,
                     p_name: name,
@@ -324,6 +327,13 @@ export async function POST(request: NextRequest) {
                 }
             );
 
+            if (review && !atomicError && rows?.unavailable_count > 0 && !rows.campaign_id) {
+                return NextResponse.json({ code: 'review_unavailable', unavailableCount: rows.unavailable_count,
+                    message: 'The unavailable contact count changed. Review the selection again.' }, { status: 409 });
+            }
+            if (review && atomicError?.code === '22023') {
+                return NextResponse.json({ message: atomicError.message }, { status: 400 });
+            }
             if (atomicError) throw atomicError;
             const prepared = Array.isArray(rows) ? rows[0] : rows;
             if (!prepared?.campaign_id) {

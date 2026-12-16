@@ -1,5 +1,7 @@
 'use client';
 
+import { ReviewUnavailable } from '@/components/ReviewUnavailable';
+import { postReviewedCampaign } from '@/lib/review-bulk-audience';
 import { useSession } from 'next-auth/react';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -222,6 +224,7 @@ export default function CampaignsPage() {
     const [campaignFetchError, setCampaignFetchError] = useState<string | null>(null);
 
     // Modals
+    const [reviewUnavailable, setReviewUnavailable] = useState(true);
     const [showCreateModal, setShowCreateModal] = useState(false);
     const [showDeleteModal, setShowDeleteModal] = useState(false);
     const [showErrorsModal, setShowErrorsModal] = useState(false);
@@ -764,6 +767,7 @@ export default function CampaignsPage() {
             setCampaignMediaUrl(window.localStorage.getItem(getPageMediaDraftStorageKey(selectedPageId)) || '');
         }
         setTags([]);
+        setReviewUnavailable(true);
         setShowCreateModal(true);
         await Promise.all([fetchContacts('', 1), fetchTags(), fetchTemplates()]);
     };
@@ -943,45 +947,42 @@ export default function CampaignsPage() {
                 }
             }
 
-            const response = await fetch('/api/campaigns', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    pageId: selectedPageId,
-                    name: campaignName.trim(),
-                    messageText: (isLoop || useAiMessage) ? null : cleanedMessageParts[0]?.text,
-                    messageParts: (isLoop || useAiMessage) ? undefined : payloadMessageParts,
-                    contactIds,
-                    selectAll: useDatabaseSelectAll,
-                    excludedContactIds: useDatabaseSelectAll ? [...excludedContactIds] : undefined,
-                    selectedTagId: useDatabaseSelectAll && selectedTagFilter ? selectedTagFilter : undefined,
-                    scheduledAt: resolvedScheduledAt,
-                    useBestTime: usesBestTimeTomorrow,
-                    scheduledDate: scheduledBestTimeDate,
-                    audienceMode: usesDynamicAudience ? 'dynamic' : 'specific',
-                    audienceRules: usesDynamicAudience ? {
-                        startDate: audienceStartDate || null,
-                        includeTagIds: [...includedAudienceTagIds],
-                        excludeTagIds: [...excludedAudienceTagIds]
-                    } : undefined,
-                    isLoop,
-                    useAiMessage,
-                    aiPrompt: (isLoop || useAiMessage) ? aiPrompt.trim() : null,
-                    templateName: payloadTemplateName,
-                    templateLanguage: payloadTemplateLanguage,
-                    templateMediaHeader: useCampaignMedia && normalizedCampaignMediaUrl
-                        ? { type: 'image', url: normalizedCampaignMediaUrl }
-                        : undefined,
-                    templateMediaHeaders: useCampaignMedia
-                        ? resolvedMessagePartMediaHeaders
-                        : undefined,
-                    recurrence: !isLoop && deliveryMode === 'schedule' && !usesBestTimeTomorrow ? recurrence : 'none',
-                    recurrenceEndAt:
-                        !isLoop && deliveryMode === 'schedule' && !usesBestTimeTomorrow && recurrence === 'daily' && recurrenceEndAt
-                            ? getEndOfLocalDate(recurrenceEndAt)
-                            : null
-                })
-            });
+            const response = await postReviewedCampaign('/api/campaigns', {
+                pageId: selectedPageId,
+                name: campaignName.trim(),
+                messageText: (isLoop || useAiMessage) ? null : cleanedMessageParts[0]?.text,
+                messageParts: (isLoop || useAiMessage) ? undefined : payloadMessageParts,
+                contactIds,
+                selectAll: useDatabaseSelectAll,
+                excludedContactIds: useDatabaseSelectAll ? [...excludedContactIds] : undefined,
+                selectedTagId: useDatabaseSelectAll && selectedTagFilter ? selectedTagFilter : undefined,
+                scheduledAt: resolvedScheduledAt,
+                useBestTime: usesBestTimeTomorrow,
+                scheduledDate: scheduledBestTimeDate,
+                audienceMode: usesDynamicAudience ? 'dynamic' : 'specific',
+                audienceRules: usesDynamicAudience ? {
+                    startDate: audienceStartDate || null,
+                    includeTagIds: [...includedAudienceTagIds],
+                    excludeTagIds: [...excludedAudienceTagIds]
+                } : undefined,
+                isLoop,
+                useAiMessage,
+                aiPrompt: (isLoop || useAiMessage) ? aiPrompt.trim() : null,
+                templateName: payloadTemplateName,
+                templateLanguage: payloadTemplateLanguage,
+                templateMediaHeader: useCampaignMedia && normalizedCampaignMediaUrl
+                    ? { type: 'image', url: normalizedCampaignMediaUrl }
+                    : undefined,
+                templateMediaHeaders: useCampaignMedia
+                    ? resolvedMessagePartMediaHeaders
+                    : undefined,
+                recurrence: !isLoop && deliveryMode === 'schedule' && !usesBestTimeTomorrow ? recurrence : 'none',
+                recurrenceEndAt:
+                    !isLoop && deliveryMode === 'schedule' && !usesBestTimeTomorrow && recurrence === 'daily' && recurrenceEndAt
+                        ? getEndOfLocalDate(recurrenceEndAt)
+                        : null
+            }, reviewUnavailable && useDatabaseSelectAll);
+            if (!response) return;
 
             if (!response.ok) {
                 const errorData = await response.json().catch(() => ({}));
@@ -2340,10 +2341,13 @@ export default function CampaignsPage() {
                                 </button>
                             </div>
                         </div>
+                        {isSelectAllMode && !isLoop && !useAiMessage && deliveryMode === 'now' && (
+                            <ReviewUnavailable checked={reviewUnavailable} onChange={setReviewUnavailable} disabled={actionLoading} />
+                        )}
                         {contactListError && <p role="alert">Could not load matching recipients. <button type="button" onClick={() => fetchContacts()}>Retry</button></p>}
                         {isSelectAllMode && (
                             <div className="bg-green-50 border border-green-300 p-2 mb-2 text-xs font-mono text-green-800">
-                                ✓ {recipientCount} contacts{selectedTagFilter ? ' with this tag' : ''} will be added to the campaign
+                                ✓ {recipientCount} contacts{selectedTagFilter ? ' with this tag' : ''} selected
                             </div>
                         )}
                         <div className="max-h-64 overflow-y-auto border border-black p-2 space-y-1">

@@ -1,5 +1,7 @@
 'use client';
 
+import { ReviewUnavailable } from '@/components/ReviewUnavailable';
+import { postReviewedCampaign } from '@/lib/review-bulk-audience';
 import { useSession } from 'next-auth/react';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, useCallback, useRef } from 'react';
@@ -351,6 +353,7 @@ export default function ContactsPage() {
     const [selectedTagIds, setSelectedTagIds] = useState<Set<string>>(new Set());
     const [messagePart1, setMessagePart1] = useState('');
     const [messagePart2, setMessagePart2] = useState('');
+    const [reviewUnavailable, setReviewUnavailable] = useState(true);
     const [bulkDeliveryMode, setBulkDeliveryMode] = useState<BulkDeliveryMode>('now');
     const [bulkMediaEnabled, setBulkMediaEnabled] = useState(false);
     const [bulkMediaUrl, setBulkMediaUrl] = useState('');
@@ -1047,28 +1050,28 @@ export default function ContactsPage() {
                         : {})
                 };
 
-            const createResponse = await fetch(`/api/pages/${selectedPageId}/contacts/tracked-bulk-message`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    name: `Bulk message ${new Date().toLocaleString()}`,
-                    messagePart1,
-                    messagePart2,
-                    deliveryMode: bulkDeliveryMode,
-                    scheduledMessages: bulkDeliveryMode === 'best_time_next_day' ? scheduledMessages : undefined,
-                    scheduledMessageTemplates: bulkDeliveryMode === 'best_time_next_day'
-                        ? scheduledMessageTemplates.map((selection) => ({
-                            templateName: selection.templateName || undefined,
-                            templateLanguage: selection.templateName ? selection.templateLanguage : undefined
-                        }))
-                        : undefined,
-                    envelopeWrapper,
-                    templateName: envelopeWrapper === 'template' || mediaTemplateRequiredForBulk ? selectedTemplateName : undefined,
-                    templateLanguage: envelopeWrapper === 'template' || mediaTemplateRequiredForBulk ? selectedTemplateLanguage : undefined,
-                    templateMediaHeader,
-                    selection
-                })
-            });
+            const createResponse = await postReviewedCampaign(`/api/pages/${selectedPageId}/contacts/tracked-bulk-message`, {
+                name: `Bulk message ${new Date().toLocaleString()}`,
+                messagePart1,
+                messagePart2,
+                deliveryMode: bulkDeliveryMode,
+                scheduledMessages: bulkDeliveryMode === 'best_time_next_day' ? scheduledMessages : undefined,
+                scheduledMessageTemplates: bulkDeliveryMode === 'best_time_next_day'
+                    ? scheduledMessageTemplates.map((selection) => ({
+                        templateName: selection.templateName || undefined,
+                        templateLanguage: selection.templateName ? selection.templateLanguage : undefined
+                    }))
+                    : undefined,
+                envelopeWrapper,
+                templateName: envelopeWrapper === 'template' || mediaTemplateRequiredForBulk ? selectedTemplateName : undefined,
+                templateLanguage: envelopeWrapper === 'template' || mediaTemplateRequiredForBulk ? selectedTemplateLanguage : undefined,
+                templateMediaHeader,
+                selection
+            }, reviewUnavailable && selectAllMode && !manualBatchEnabled && bulkDeliveryMode === 'now');
+            if (!createResponse) {
+                setBulkSendProgress(null);
+                return;
+            }
 
             const createData = await readApiResponse(createResponse);
             savedCampaignId = createData.campaign?.id || createData.campaignId || null;
@@ -2271,7 +2274,7 @@ export default function ContactsPage() {
                                     <X className="w-3.5 h-3.5" />
                                 </button>
                                 <button
-                                    onClick={() => setShowMessageModal(true)}
+                                    onClick={() => { setReviewUnavailable(true); setShowMessageModal(true); }}
                                     className="btn-wireframe py-1 px-3 text-xs h-8 bg-black text-white hover:bg-gray-800"
                                     title="Send Message"
                                 >
@@ -2690,7 +2693,7 @@ export default function ContactsPage() {
                         </div>
                     ) : (
                         <p className="font-mono text-sm text-gray-500">
-                            Sending to <span className="font-bold text-black">{getSelectionCount()}</span> recipients.
+                            <span className="font-bold text-black">{getSelectionCount()}</span> recipients selected.
                         </p>
                     )}
 
@@ -2707,6 +2710,9 @@ export default function ContactsPage() {
                                 Send only one manual batch from this selection
                             </label>
 
+                            {selectAllMode && !manualBatchEnabled && bulkDeliveryMode === 'now' && (
+                                <ReviewUnavailable checked={reviewUnavailable} onChange={setReviewUnavailable} disabled={actionLoading} />
+                            )}
                             {manualBatchEnabled && (
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                     <div>

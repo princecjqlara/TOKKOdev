@@ -13,7 +13,7 @@ function fixture(options:{folder?:string;cursor?:string|null;autoTag?:boolean;bu
     const db={rpc:vi.fn(async(name:string,args:any)=>{
         if(name==='request_contact_import')return {data:[job],error:null};
         if(name==='claim_contact_import')return {data:options.busy?[]:[job],error:null};
-        if(name==='finish_contact_import_slice')return options.saveError?{data:null,error:options.saveError}:{data:[{...job,
+        if(name==='finish_contact_import_slice'||name==='tokko_finish_import_with_contacts')return options.saveError?{data:null,error:options.saveError}:{data:[{...job,
             status:args.p_next_folder?'queued':'completed',folder:args.p_next_folder||job.folder,cursor:args.p_next_cursor,
             processed_count:job.processed_count+args.p_contacts.length}],error:null};
         if(name==='release_page_sync_lease')return {data:true,error:null};
@@ -53,7 +53,7 @@ describe('durable imports across Messenger folders',()=>{
         mocks.getBatch.mockResolvedValue({conversations:[thread('psid','UNKNOWN',[{id:'inbound',from:{id:'psid',name:'Real Name'},created_time:'2026-11-05T00:00:00Z'}]),
             thread('psid','UNKNOWN'),{...thread('group'),participants:{data:[{id:'a'},{id:'b'}]}}],nextCursor:null});
         await processContactImport({pageId:'page'});
-        const contacts=db.rpc.mock.calls.find(([name])=>name==='finish_contact_import_slice')![1].p_contacts;
+        const contacts=db.rpc.mock.calls.find(([name])=>name==='tokko_finish_import_with_contacts')![1].p_contacts;
         expect(contacts).toHaveLength(1);expect(contacts[0]).toMatchObject({psid:'psid',name:'Real Name',last_inbound_at:'2026-11-05T00:00:00.000Z'});
     });
     it('resumes a running job even if a different browser supplied a new run ID',async()=>{
@@ -98,11 +98,18 @@ describe('durable imports across Messenger folders',()=>{
         await expect(processContactImport({pageId:'page'})).rejects.toMatchObject({status:503});
         expect(update).toHaveBeenCalledWith(expect.objectContaining({status:'queued'}));expect(mocks.tagger).not.toHaveBeenCalled();
     });
+    it('does not resolve or tag empty histories',async()=>{
+        const {db}=fixture();
+        mocks.getBatch.mockResolvedValue({conversations:[thread('empty')],nextCursor:'next'});
+        expect(await processContactImport()).toMatchObject({synced:1,tagged:0,tagFailures:0});
+        expect(mocks.tagger).not.toHaveBeenCalled();
+        expect(db.rpc).toHaveBeenCalledWith('finish_contact_import_slice',expect.anything());
+    });
     it('saves import progress before tag work and continues if tag writes fail',async()=>{
-        const {db}=fixture();mocks.getBatch.mockResolvedValue({conversations:[thread('psid')],nextCursor:'next'});mocks.tagger.mockRejectedValue(new Error('Tag unavailable'));
+        const {db}=fixture();mocks.getBatch.mockResolvedValue({conversations:[thread('psid','Name',[{id:'event'}])],nextCursor:'next'});mocks.tagger.mockRejectedValue(new Error('Tag unavailable'));
         const result=await processContactImport({pageId:'page'});
         expect(result).toMatchObject({synced:1,tagFailures:1,partial:true});
-        const index=db.rpc.mock.calls.findIndex(([name])=>name==='finish_contact_import_slice');
+        const index=db.rpc.mock.calls.findIndex(([name])=>name==='tokko_finish_import_with_contacts');
         expect(db.rpc.mock.invocationCallOrder[index]).toBeLessThan(mocks.tagger.mock.invocationCallOrder[0]);
     });
 });

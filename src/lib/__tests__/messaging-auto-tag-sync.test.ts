@@ -50,6 +50,13 @@ describe('Page-scoped contact reuse', () => {
         expect(f.db.rpc).toHaveBeenCalledWith('record_tokko_inquiry_events', expect.objectContaining({ p_page: 'page', p_contact: 'contact' }));
         expect(f.assignments).toEqual([{ contact_id: 'contact', tag_id: 'qualified' }]);
     });
+    it('uses the Page-scoped import receipt without another gateway read', async () => {
+        const f = fixture();
+        await f.tagger.primeContacts(['person'], [{ psid: 'person', id: 'saved', last_inbound_at: new Date().toISOString() }]);
+        expect(await f.tagger('person', f.messages)).toBe(true);
+        expect(f.reads()).toBe(0);
+        expect(f.assignments).toEqual([{ contact_id: 'saved', tag_id: 'qualified' }]);
+    });
     it('resolves an imported batch once and uses the saved contact for each consumer', async () => {
         const f = fixture();
         await f.tagger.primeContacts(['person', 'person']);

@@ -95,7 +95,16 @@ export function createContactMessagingAutoTagger(db: Database, page: {
         return true;
     };
     return Object.assign(applyTags, {
-        async primeContacts(psids: string[]) {
+        async primeContacts(psids: string[], saved?: PageContact[]) {
+            // Only seed this Page's invocation. Missing rows use the bounded lookup below.
+            if (Array.isArray(saved)) {
+                const requested = new Set(psids);
+                for (const contact of saved) {
+                    if (contact?.id && contact.psid && requested.has(contact.psid) && contact.psid !== page.fb_page_id) {
+                        contacts.set(contact.psid, Promise.resolve(contact));
+                    }
+                }
+            }
             const unique = [...new Set(psids)].filter(psid => psid && psid !== page.fb_page_id && !contacts.has(psid));
             for (let offset = 0; offset < unique.length; offset += 100) {
                 const batch = unique.slice(offset, offset + 100);

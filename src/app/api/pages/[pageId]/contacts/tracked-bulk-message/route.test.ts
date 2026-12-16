@@ -380,6 +380,22 @@ describe('POST /api/pages/[pageId]/contacts/tracked-bulk-message', () => {
         expect(supabase.campaignsInsert).not.toHaveBeenCalled();
     });
 
+    it('does not activate or create a queue when an unavailable audience needs review', async () => {
+        const supabase = createSupabaseMock();
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        supabase.rpc.mockResolvedValueOnce({ data: { unavailable_count: 3 }, error: null });
+        const response = await POST(createRequest({
+            messagePart1: 'Review', envelopeWrapper: 'none', reviewUnavailable: true,
+            selection: { mode: 'all', filters: { search: 'customer' } }
+        }), { params: Promise.resolve({ pageId: 'page_1' }) });
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({ code: 'review_unavailable', unavailableCount: 3 });
+        expect(supabase.rpc).toHaveBeenCalledWith('tokko_review_bulk_campaign',
+            expect.objectContaining({ p_page_id: 'page_1', p_search: 'customer', p_confirm_skip: null }));
+        expect(supabase.campaignsUpdate).not.toHaveBeenCalled();
+        expect(supabase.campaignsInsert).not.toHaveBeenCalled();
+    });
+
     it('creates a select-all campaign atomically without fetching or inserting recipients over PostgREST', async () => {
         const supabase = createSupabaseMock();
         mocks.getSupabaseAdmin.mockReturnValue(supabase);

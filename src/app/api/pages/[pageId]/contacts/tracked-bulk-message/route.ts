@@ -606,9 +606,12 @@ export async function POST(
             const campaignName = typeof body.name === 'string' && body.name.trim()
                 ? body.name.trim()
                 : `Bulk message ${new Date().toISOString()}`;
+            const review = body.reviewUnavailable === true && !slice;
             const { data: atomicCampaignRows, error: atomicCampaignError } = await supabase.rpc(
-                'create_filtered_tracked_bulk_campaign',
+                review ? 'tokko_review_bulk_campaign' : 'create_filtered_tracked_bulk_campaign',
                 {
+                    ...(review ? { p_confirm_skip: Number.isSafeInteger(body.confirmedUnavailable)
+                        ? body.confirmedUnavailable : null } : {}),
                     p_page_id: pageId,
                     p_created_by: session.user.id,
                     p_name: campaignName,
@@ -627,6 +630,10 @@ export async function POST(
                 }
             );
 
+            if (review && !atomicCampaignError && atomicCampaignRows?.unavailable_count > 0 && !atomicCampaignRows.campaign_id) {
+                return NextResponse.json({ code: 'review_unavailable', unavailableCount: atomicCampaignRows.unavailable_count,
+                    message: 'The unavailable contact count changed. Review the selection again.' }, { status: 409 });
+            }
             if (atomicCampaignError) {
                 if (atomicCampaignError.message?.includes('No sendable contacts matched')) {
                     return NextResponse.json(
