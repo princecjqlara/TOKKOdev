@@ -12,7 +12,7 @@ export async function indexedContacts(db: Db, page: string, search: string, offs
     if (!process.env.TOKKO_SHARDS || offset < 0 || size > 100 || offset + size > 1000) return null;
     try {
         const nodes = serverShards(deployment.databaseProject);
-        if (!nodes.length) return null;
+        if (!nodes.some(node => node.state === 'active')) return null;
         const manifest = () => databaseRequest(db.rpc('tokko_shard_directory', { p_page: page }));
         const before = await manifest();
         if (before.error || !before.data) return null;

@@ -71,6 +71,13 @@ describe('contact routing',()=>{
         expect(rpc).toHaveBeenCalledTimes(2);
         expect(rows[1].best_contact_hours).toBe(ref);
     });
+    it('skips the directory entirely while DB2 is on standby',async()=>{
+        vi.stubEnv('TOKKO_SHARDS',JSON.stringify([{...sample,state:'standby'}]));
+        const rpc=vi.fn();
+        const db={rpc} as unknown as Parameters<typeof indexedContacts>[0];
+        expect(await indexedContacts(db,'page','',0,25)).toBeNull();
+        expect(rpc).not.toHaveBeenCalled();
+    });
     it('merges shards using microsecond precision and rejects changes during a Page read',async()=>{
         const first='11111111-1111-4111-8111-111111111111';
         const second='22222222-2222-4222-8222-222222222222';
