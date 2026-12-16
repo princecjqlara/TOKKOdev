@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { AccessError } from '@/lib/account-security';
+import { readShardDetails } from '@/lib/shards/read';
 import { PaginatedResponse } from '@/types';
 import { CampaignRecipientError, CampaignRecipientErrorRow, normalizeCampaignRecipientErrors } from '@/lib/campaign-errors';
 
@@ -80,7 +82,10 @@ export async function GET(
 
         if (error) throw error;
 
-        const items = normalizeCampaignRecipientErrors((recipients || []).map(recipient => ({
+        const detailed = source === 'campaign_delivery_failures'
+            ? await readShardDetails(recipients || [], campaign.page_id, campaignId)
+            : recipients;
+        const items = normalizeCampaignRecipientErrors((detailed || []).map(recipient => ({
             ...recipient,
             id: recipient.contact_id,
             status,
@@ -96,6 +101,7 @@ export async function GET(
             archivedAt: campaign.recipient_history_purged_at || null
         } as PaginatedResponse<CampaignRecipientError>);
     } catch (error) {
+        if (error instanceof AccessError) return NextResponse.json({ message: error.message }, { status: error.status });
         console.error('Error fetching campaign recipients.');
         return NextResponse.json(
             { error: 'Failed to fetch campaign recipients', message: (error as Error).message },

@@ -4,6 +4,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { canReadPageTag, assertReadableTagIds } from '@/lib/tag-access';
 import { AccessError } from '@/lib/account-security';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { readShardDetails } from '@/lib/shards/read';
+import { indexedContacts } from '@/lib/shards/contacts';
 import { PaginatedResponse, Contact } from '@/types';
 import { normalizeContactName } from '../../../../../lib/contact-names';
 import { chunkArray } from '@/lib/chunking';
@@ -250,7 +252,10 @@ async function GETImplementation(
         const to = from + pageSize - 1;
         query = query.order('id', { ascending: true }).range(from, to);
 
-        const { data: rawContacts, error, count } = await databaseRequest(query);
+        const simpleList = !idsOnly && !selection && !humanAgentWindowOnly && !sendableOnly &&
+            !tagIds.length && !excludeTagIds.length && !dateFrom && !dateTo && !cursor && !afterId;
+        const indexed = simpleList ? await indexedContacts(supabase, pageId, search, from, pageSize) : null;
+        const { data: rawContacts, error, count } = indexed ?? await databaseRequest(query);
 
         if (error) {
             logError('Supabase error fetching contacts', databaseErrorDetails(error));
@@ -291,7 +296,8 @@ async function GETImplementation(
             }
         }
 
-        const contacts = (rawContacts || []).map((c) => ({
+        const detailed = selection ? rawContacts : await readShardDetails(rawContacts || [], pageId);
+        const contacts = (detailed || []).map((c) => ({
             ...c,
             contact_tags: tagsByContact.get(c.id) || []
         }));

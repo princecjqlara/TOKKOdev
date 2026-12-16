@@ -6,6 +6,7 @@ import { ChevronDown, ChevronUp, LogOut, RefreshCw, Search, ShieldCheck, X } fro
 import PasswordInput from '@/components/PasswordInput';
 import type { AdminAccount, AdminAccountsResponse, AdminIdentity } from '@/lib/admin-accounts';
 import AdminAccountActions from './AdminAccountActions';
+import ShardStatus from './ShardStatus';
 
 function date(value: string | null) {
     return value ? new Date(value).toLocaleString() : '—';
@@ -149,6 +150,7 @@ export default function AdminAccounts() {
                 <button className="btn-wireframe text-sm" onClick={() => void signOut({ callbackUrl: '/admin/login' })}><LogOut className="w-4 h-4" />Sign out</button></div>
         </header>
         <div className="max-w-screen-2xl mx-auto p-4 sm:p-8 space-y-6">
+            <ShardStatus />
             <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
                 {([['All accounts', summary?.accounts], ['Parents', summary?.parents], ['Subaccounts', summary?.subaccounts],
                     ['Permanent', summary?.permanent], ['With expiry', summary?.temporary], ['Expired', summary?.expired]] as const).map(([label, count]) =>

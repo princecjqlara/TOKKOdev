@@ -8,6 +8,7 @@ import { chunkArray } from '@/lib/chunking';
 import { getPageTemplates } from '@/lib/facebook';
 import { getPhilippinesScheduledAtIso, getTomorrowPhilippinesDateParts } from '@/lib/philippines-time';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { readShardDetails } from '@/lib/shards/read';
 import { fetchAllSupabaseRows, SUPABASE_IN_FILTER_BATCH_SIZE } from '@/lib/supabase-pagination';
 import { getUtilityTemplateParameterValidationError } from '@/lib/send-errors';
 import { databaseRequest } from '@/lib/database-request';
@@ -768,7 +769,7 @@ export async function POST(
                     throw error;
                 }
 
-                for (const contact of data || []) {
+                for (const contact of await readShardDetails(data || [], pageId)) {
                     contactsById.set(contact.id, contact);
                 }
             }
