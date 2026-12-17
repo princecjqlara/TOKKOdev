@@ -233,7 +233,7 @@ function createSupabaseMock(
 }
 
 describe('sendCampaignById', () => {
-    afterEach(() => { vi.useRealTimers(); });
+    afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
     beforeEach(() => {
         vi.clearAllMocks();
         vi.mocked(waitForPageDeliveryBatch).mockResolvedValue(undefined);
@@ -244,6 +244,53 @@ describe('sendCampaignById', () => {
             { name: 'general_msg_v1_media_v1', language: 'en_US', status: 'APPROVED' },
             { name: 'general_notice_v1_media_v1', language: 'en_US', status: 'APPROVED' }
         ]);
+    });
+
+    it.each([false, true])('returns paced work to the scheduler and resumes without replay (scheduled=%s)', async scheduled => {
+        vi.stubEnv('VERCEL', '1');
+        vi.useFakeTimers();
+        const db = createSupabaseMock('sending', {
+            deliveryBatchSize: 1, deliveryIntervalMs: 5000,
+            deliveryGrowthAfter: new Date(Date.now() + 600_000).toISOString(),
+            recipients: Array.from({ length: 7 }, (_, i) => ({
+                id: `r${i}`, contact_id: `c${i}`, contacts: { psid: `p${i}` }
+            }))
+        });
+        Object.assign(db.campaignRecord.pages, { campaign_delivery_rate_strikes: 5 });
+        vi.mocked(sendMessage).mockResolvedValue({ message_id: 'accepted' });
+        const options = { campaignId: 'campaign_1', supabase: db as never, backgroundOnly: true,
+            ...(scheduled ? { allowScheduled: true, dueAt: new Date().toISOString() } : {}) };
+        const started = Date.now();
+        const first = sendCampaignById(options);
+        await vi.runAllTimersAsync();
+        expect((await first).body).toMatchObject({ queued: true, partial: true, sent: 5, remaining: 2,
+            nextAttemptAt: db.campaignRecord.next_attempt_at });
+        expect(Date.now() - started).toBe(20_000);
+        expect(db.campaignRecord.status).toBe(scheduled ? 'scheduled' : 'sending');
+        expect(Date.parse(db.campaignRecord.next_attempt_at!) - Date.now()).toBe(180_000);
+        expect(db.rpc.mock.calls.map(([name]) => name)).not.toContain('request_campaign_delivery_continuation');
+        expect(db.rpc.mock.calls.map(([name]) => name)).toContain('release_page_campaign_delivery');
+        expect((await sendCampaignById(options)).body).toMatchObject({ queued: true, processed: 0 });
+        expect(db.claimRpc).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(180_000);
+        const second = sendCampaignById(options);
+        await vi.runAllTimersAsync();
+        expect((await second).body).toMatchObject({ success: true, sent: 7, failed: 0 });
+        expect(db.campaignRecord.status).toBe('completed');
+        expect(db.campaignRecord.next_attempt_at).toBeNull();
+        expect(new Set(vi.mocked(sendMessage).mock.calls.map(call => call[2])).size).toBe(7);
+        expect(sendMessage).toHaveBeenCalledTimes(7);
+    });
+
+    it('keeps immediate handoffs for healthy hosted Pages', async () => {
+        vi.stubEnv('VERCEL', '1');
+        const db = createSupabaseMock('sending', { deliveryIntervalMs: 750, remainingPendingCount: 1,
+            recipients: [{ id: 'r', contact_id: 'c', contacts: { psid: 'p' } }] });
+        vi.mocked(sendMessage).mockResolvedValue({ message_id: 'accepted' });
+        await sendCampaignById({ campaignId: 'campaign_1', supabase: db as never, backgroundOnly: true,
+            maxRecipientsPerRun: 1 });
+        expect(db.campaignRecord.next_attempt_at).toBeNull();
+        expect(db.rpc.mock.calls.map(([name]) => name)).toContain('request_campaign_delivery_continuation');
     });
 
     it('waits on a leased Page without acquiring a second lease or writing campaign state', async () => {

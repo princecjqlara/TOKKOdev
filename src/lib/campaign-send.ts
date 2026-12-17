@@ -65,6 +65,10 @@ const SENDABLE_TEMPLATE_STATUSES = new Set(['APPROVED', 'ACTIVE']);
 const TRANSIENT_RETRY_DELAY_MS = 60_000;
 const RATE_LIMIT_RETRY_DELAY_MS = 60_000;
 const OUTBOUND_AUDIT_BATCH_SIZE = 250;
+// Allow a clean 15s pacing sample before yielding. Sleeping through minutes of
+// provider pacing on Vercel consumes the same provisioned memory as sending.
+const RECOVERY_SEND_WINDOW_MS = 21_000;
+const RECOVERY_RECHECK_MS = 3 * 60_000;
 
 type DeliveryInterruption = { error: string; retryable: boolean; yielded?: boolean; diagnostic?: DeliveryDiagnostic };
 type RecipientDeliveryResult = {
@@ -564,7 +568,12 @@ async function sendCampaignByIdImplementation({
         }
         let sendBatchSizeThisRun = adaptive.concurrency;
         const DELAY_BETWEEN_BATCHES = Math.max(0, delayBetweenBatchesMs || 0);
-        const MAX_PROCESSING_TIME = Math.max(10000, Math.min(maxProcessingTimeMs || 240000, 270000));
+        const invocationBudget = Math.max(10000, Math.min(maxProcessingTimeMs || 240000, 270000));
+        const pacedRecovery = process.env.VERCEL === '1' && backgroundOnly && !campaign.is_loop &&
+            (page.campaign_delivery_rate_strikes ?? 0) >= 3 && adaptive.intervalMs >= 500;
+        const MAX_PROCESSING_TIME = pacedRecovery
+            ? Math.min(invocationBudget, Date.now() - startTime + RECOVERY_SEND_WINDOW_MS + DATABASE_REQUEST_TIMEOUT_MS)
+            : invocationBudget;
         const SEND_RETRY_ATTEMPTS = Math.max(0, Math.min(sendRetryAttempts || 0, 3));
         const SEND_RETRY_DELAY = Math.max(0, Math.min(sendRetryDelayMs || 0, 5000));
         const MAX_RECIPIENTS =
@@ -580,9 +589,14 @@ async function sendCampaignByIdImplementation({
             Date.now() - startTime + estimatedRecipientDurationMs + DATABASE_REQUEST_TIMEOUT_MS < MAX_PROCESSING_TIME) {
             const batchStartedAt = Date.now();
             // The database checks Stop under a row lock in the same call as the claim.
-            const claimSize = MAX_SEND_BATCH_SIZE === 1 ? 1 : Math.min(500, sendBatchSizeThisRun * 5);
+            const prefetch = MAX_SEND_BATCH_SIZE === 1 ? 1 : Math.min(500, sendBatchSizeThisRun * 5);
+            // Do not claim a large tail only to release it at the recovery deadline.
+            const claimSize = pacedRecovery && adaptive.intervalMs > 0
+                ? Math.min(prefetch, Math.ceil((MAX_PROCESSING_TIME - DATABASE_REQUEST_TIMEOUT_MS -
+                    (batchStartedAt - startTime)) / adaptive.intervalMs))
+                : prefetch;
             const currentCampaign = await claimCampaignSlice({
-                supabase, campaignId, batchSize: Math.min(claimSize, MAX_RECIPIENTS - processedThisRun),
+                supabase, campaignId, batchSize: Math.min(Math.max(1, claimSize), MAX_RECIPIENTS - processedThisRun),
                 dueAt, includeUnscheduledRecipients
             });
             if (currentCampaign.status !== 'sending') {
@@ -1038,15 +1052,22 @@ async function sendCampaignByIdImplementation({
         if (finalStatusError) throw finalStatusError;
 
         if (finalStatus?.status === 'sending') {
+            // Give the normal scheduler ownership of this partial campaign.
+            // A campaign retry time never changes the Page or shared quotas.
+            const resumeAt = pacedRecovery && processedThisRun > 0 && progress.remaining > 0 &&
+                adaptive.intervalMs >= 500
+                ? new Date(Math.max(Date.now() + RECOVERY_RECHECK_MS, adaptive.retryAt)).toISOString()
+                : null;
             const updated = await updateCampaignState(supabase, campaignId, {
                 status: progress.remaining > 0 ? (dueAt ? 'scheduled' : 'sending') : 'completed',
+                ...(resumeAt ? { next_attempt_at: resumeAt } : {}),
                 completed_at: progress.remaining > 0 ? null : new Date().toISOString(),
                 updated_at: new Date().toISOString()
             }, 'sending');
             if (!updated) return await resolveStateConflict();
 
             if (progress.remaining > 0) {
-                if (processedThisRun > 0 && !campaign.is_loop) continuePageId = campaign.page_id;
+                if (!resumeAt && processedThisRun > 0 && !campaign.is_loop) continuePageId = campaign.page_id;
                 return {
                     status: 200,
                     body: {
@@ -1055,6 +1076,7 @@ async function sendCampaignByIdImplementation({
                         sent: progress.sent,
                         failed: progress.failed,
                         processed: processedThisRun,
+                        ...(resumeAt ? { queued: true, retryable: true, nextAttemptAt: resumeAt } : {}),
                         total: campaign.total_recipients || progress.sent + progress.failed + progress.remaining,
                         remaining: progress.remaining,
                         message: processedThisRun > 0

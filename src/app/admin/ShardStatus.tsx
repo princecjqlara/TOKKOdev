@@ -48,6 +48,11 @@ export default function ShardStatus() {
                     status.scanning ? 'Existing records pending' : 'No scan in progress'}</p>}
                 {status.registered !== status.nodes.length - 1 &&
                     <p className="font-semibold text-amber-800">The configured and registered database counts differ. Check registration before moving data.</p>}
+                {status.installed && status.nodes.length > 1 && status.mode === 'disabled' &&
+                    <p className="font-semibold">Sharding is off. New data stays on the primary database.</p>}
+                {status.installed && ['growth', 'balance'].includes(status.mode) &&
+                    !status.nodes.some(node => node.id !== 'primary' && node.state === 'active' && node.healthy) &&
+                    <p className="font-semibold text-amber-800">No active secondary database is available for new data.</p>}
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                     {status.nodes.map(node => {
                         const used = node.usedBytes === null ? null : node.usedBytes / 1000000;

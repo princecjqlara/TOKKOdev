@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { validateUsageAuditTarget } from './audit-database-usage.mjs';
 import { PRIMARY } from '../src/lib/shards/placement.mjs';
 import { serverShards, shardRpc } from '../src/lib/shards/transport.mjs';
-import { collect, register, step, transaction } from './shards/worker.mjs';
+import { collect, fingerprint, register, step, transaction } from './shards/worker.mjs';
 import { indexStep } from './shards/directory.mjs';
 
 const project = JSON.parse(fs.readFileSync(new URL('../config/deployment.json',import.meta.url),'utf8')).databaseProject;
@@ -97,8 +97,27 @@ async function main() {
             nodes.push({...store,healthy:true,usedMB:status.usedBytes/1e6});
         }
         if (action==='check') {
-            report({readOnly:true,coordinatorInstalled:meta.ready,nodes:nodes.map(({id,usedMB,limitMB,state})=>
-                ({id,usedMB,limitMB,state,accepting:state==='active' && usedMB<limitMB*0.85}))});
+            stage='verify shard registry and worker state';
+            const status=meta.ready ? (await db.query(`SELECT mode,layout,restricted,last_run,moved,
+                (SELECT count(*)::int FROM app_private.shard_pending) AS pending,
+                (SELECT count(*)::int FROM app_private.shard_directory) AS buckets,
+                (SELECT coalesce(jsonb_object_agg(node,project),'{}') FROM app_private.shard_registry) AS registry
+                FROM app_private.shard_progress`)).rows[0] : null;
+            ensure(!meta.ready || status);
+            const mode=status?.mode ?? 'disabled';
+            const registryMatches=Boolean(status && Object.keys(status.registry).length===shards.length &&
+                shards.every(n=>status.registry[n.id]===n.project));
+            const layoutMatches=mode==='disabled' ? null : status.layout===fingerprint(nodes,mode);
+            const enabled=registryMatches && layoutMatches && ['growth','balance'].includes(mode);
+            report({readOnly:true,coordinatorInstalled:meta.ready,mode,registryMatches,layoutMatches,
+                lastRun:status?.last_run ?? null,moved:status?.moved ?? 0,pending:status?.pending ?? 0,
+                searchBuckets:status?.buckets ?? 0,nodes:nodes.map(({id,usedMB,limitMB,state})=>{
+                    const threshold=status?.restricted.includes(id) ? 0.75 : 0.85;
+                    const capacityAvailable=state==='active' && usedMB<limitMB*threshold;
+                    return {id,usedMB,limitMB,state,capacityAvailable,
+                        accepting:Boolean(enabled && capacityAvailable)};
+                })});
+            if (meta.ready && (!registryMatches || layoutMatches===false)) process.exitCode=1;
             return;
         }
         stage='coordinator ledger';
