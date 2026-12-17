@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionFromRequest } from '@/lib/get-session';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { getPageTemplates, UTILITY_TEMPLATES, UtilityTemplate } from '@/lib/facebook';
+import { getPageTemplates, UtilityTemplate } from '@/lib/facebook';
 import {
+    UTILITY_TEMPLATES,
     DEFAULT_MEDIA_TEMPLATE_SAMPLE_URL,
     DEFAULT_VIDEO_TEMPLATE_SAMPLE_URL,
     buildMediaTemplateVariant,

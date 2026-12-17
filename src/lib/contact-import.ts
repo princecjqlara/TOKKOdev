@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { getSupabaseAdmin } from './supabase';
 import { databaseRequest } from './database-request';
 import { getPageConversationsBatch, isFacebookReauthRequired } from './facebook';
-import { normalizeContactName, pickPreferredContactName } from './contact-names';
+import { normalizeContactName } from './contact-names';
 import { getPhilippinesHour } from './philippines-time';
 import { createContactMessagingAutoTagger } from './messaging-auto-tag-sync';
 import { createImportInquiryWriter, INQUIRY_GROUP_LIMIT } from './import-inquiry-batch';
@@ -85,21 +85,36 @@ async function processContactImportImplementation(options: {
             if (participants.length !== 1) continue;
             const participant = participants[0];
             const messages = conversation.messages?.data || [];
-            const inbound = messages.filter(message => message.from?.id === participant.id && timestamp(message.created_time))
-                .sort((a,b) => Date.parse(b.created_time) - Date.parse(a.created_time))[0];
             const interaction = timestamp(conversation.updated_time);
             const previous = contacts.get(participant.id);
-            const newestInteraction = [interaction, previous?.last_interaction_at].filter((value): value is string => Boolean(value)).sort().pop() || null;
-            const newestInbound = [timestamp(inbound?.created_time), previous?.last_inbound_at].filter((value): value is string => Boolean(value)).sort().pop() || null;
+            const prior = previous?.last_interaction_at;
+            const newestInteraction = prior && (!interaction || prior > interaction) ? prior : interaction;
+            let name = normalizeContactName(participant.name);
+            let newestMs = -Infinity;
+            // Preserve provider name priority while scanning unsorted histories once.
+            for (const message of messages) {
+                if (message.from?.id !== participant.id) continue;
+                name ??= normalizeContactName(message.from.name);
+                const ms = typeof message.created_time === 'string' ? Date.parse(message.created_time) : NaN;
+                if (ms > newestMs) newestMs = ms;
+            }
+            let newestInbound = previous?.last_inbound_at ?? null;
+            if (Number.isFinite(newestMs) && (!newestInbound || newestMs > Date.parse(newestInbound))) {
+                newestInbound = new Date(newestMs).toISOString();
+            }
             contacts.set(participant.id, { psid: participant.id,
-                name: pickPreferredContactName(normalizeContactName(participant.name), ...messages.filter(message => message.from?.id === participant.id).map(message => message.from?.name), previous?.name),
+                name: name ?? previous?.name ?? null,
                 last_interaction_at: newestInteraction, last_inbound_at: newestInbound,
                 best_contact_hour: newestInteraction ? getPhilippinesHour(new Date(newestInteraction)) : null });
-            histories.set(participant.id, [...(histories.get(participant.id) || []), ...messages]);
+            if (autoTag && messages.length) {
+                const history = histories.get(participant.id);
+                if (history) history.push(...messages);
+                else histories.set(participant.id, messages.slice());
+            }
         }
         const nextFolder = batch.nextCursor ? job.folder : CONTACT_IMPORT_FOLDERS[CONTACT_IMPORT_FOLDERS.indexOf(job.folder) + 1] || null;
         stage = 'save_contacts';
-        const pending = autoTag ? [...histories.entries()].filter(([, messages]) => messages.length > 0) : [];
+        const pending = [...histories.entries()];
         const withContacts = pending.length > 0 && pending.length <= 100;
         const saved = await databaseRequest(db.rpc(withContacts ? 'tokko_finish_import_with_contacts' : 'finish_contact_import_slice', {
             ...(withContacts ? { p_history_psids: pending.map(([psid]) => psid) } : {}),

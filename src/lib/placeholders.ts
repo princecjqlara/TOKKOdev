@@ -13,6 +13,7 @@ export interface ContactRecord {
  * Supports both {placeholder} and {{placeholder}} styles, case-insensitive.
  */
 export function replaceTemplateVariables(template: string, contact: ContactRecord): string {
+    if (!template.includes('{')) return template;
     let message = template;
 
     const name = normalizeContactName(contact.name) || 'there';

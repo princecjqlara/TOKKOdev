@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { createUtilityTemplate, getPageTemplates, UTILITY_TEMPLATES, UtilityTemplate } from '@/lib/facebook';
+import { createUtilityTemplate, getPageTemplates, UtilityTemplate } from '@/lib/facebook';
+import { UTILITY_TEMPLATES } from '@/lib/facebook-templates';
 import { selectTemplateStarterSet } from '@/lib/facebook-template-order';
 
 export const maxDuration = 300;

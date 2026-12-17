@@ -26,6 +26,20 @@ const thread=(psid:string,name='Customer',messages:any[]=[])=>({id:`thread-${psi
 beforeEach(()=>{vi.clearAllMocks();mocks.getBatch.mockResolvedValue({conversations:[],nextCursor:null});mocks.tagger.mockResolvedValue(false);});
 afterEach(()=>{vi.useRealTimers();});
 describe('durable imports across Messenger folders',()=>{
+    it('keeps name priority and the newest valid inbound time across out-of-order histories', async()=>{
+        const {db}=fixture();
+        const inbound=(name:string,created_time:string)=>({from:{id:'p',name},created_time});
+        mocks.getBatch.mockResolvedValue({conversations:[
+            thread('p','Unknown',[inbound('First','invalid'),inbound('Other','2026-11-04T10:00:00Z'),
+                inbound('Latest','2026-11-05T06:00:00+08:00'),inbound('Earlier','2026-11-04T02:00:00Z'),
+                {from:{id:'facebook-page'},created_time:'2026-11-05T00:00:00Z'}]),
+            thread('p','Unknown',[inbound('Unknown','2026-11-04T11:00:00Z')])
+        ],nextCursor:null});
+        await processContactImport({pageId:'page'});
+        const saved=db.rpc.mock.calls.find(([name])=>name==='tokko_finish_import_with_contacts')![1];
+        expect(saved.p_contacts).toMatchObject([{name:'First',last_inbound_at:'2026-11-04T22:00:00.000Z'}]);
+        expect(mocks.tagger.mock.calls[0][1]).toHaveLength(6);
+    });
     it.each([['inbox','other'],['other','page_done'],['page_done','spam'],['spam',null]])('completes %s before moving to %s',async(folder,next)=>{
         const {db}=fixture({folder,autoTag:false});
         const result=await processContactImport({pageId:'page',syncRunId:run});

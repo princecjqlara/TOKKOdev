@@ -1,5 +1,7 @@
 # Compute and database audit · 17 December 2026
 
+The [paced delivery worker](paced-delivery.md) supersedes the temporary three-minute retry policy described below. Provider cooldowns still apply.
+
 ## Production baseline
 
 The Vercel Hobby team used 2.630 of 4 active CPU hours and 216.3 of 360 GB-hours of provisioned memory in its rolling 30-day window at 10:12 PHT. The billing breakdown for 14–16 December averaged 0.393 CPU hours and 39.36 GB-hours daily. Unchanged demand would consume the remaining allowances in roughly 3.5 and 3.7 days. This projection assumes no substantial older usage expires in that interval.

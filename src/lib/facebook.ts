@@ -8,9 +8,6 @@ import { requestWithTimeout } from './request-timeout';
 import { readMetaDeliveryFeedback, type MetaDeliveryFeedback, type MetaQuotaScope } from './meta-delivery-feedback';
 import { waitForFacebookSendSlot } from './facebook-send-pacing';
 
-// Re-export templates from dedicated file
-export { UTILITY_TEMPLATES } from './facebook-templates';
-
 const FACEBOOK_GRAPH_URL = 'https://graph.facebook.com/v21.0';
 const FACEBOOK_READ_TIMEOUT_MS = 30_000;
 

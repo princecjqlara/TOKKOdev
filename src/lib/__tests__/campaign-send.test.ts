@@ -246,66 +246,56 @@ describe('sendCampaignById', () => {
         ]);
     });
 
-    it.each([false, true])('returns paced work to the scheduler and resumes without replay (scheduled=%s)', async scheduled => {
-        vi.stubEnv('VERCEL', '1');
+    it.each([375, 500, 5000])('continues paced recovery at %i ms without an artificial cooldown', async interval => {
         vi.useFakeTimers();
         const db = createSupabaseMock('sending', {
-            deliveryBatchSize: 1, deliveryIntervalMs: 5000,
+            deliveryBatchSize: 1, deliveryIntervalMs: interval,
             deliveryGrowthAfter: new Date(Date.now() + 600_000).toISOString(),
-            recipients: Array.from({ length: 7 }, (_, i) => ({
+            recipients: Array.from({ length: 16 }, (_, i) => ({
                 id: `r${i}`, contact_id: `c${i}`, contacts: { psid: `p${i}` }
             }))
         });
+        const campaignId = '11111111-1111-4111-8111-111111111111';
+        db.campaignRecord.id = campaignId;
         Object.assign(db.campaignRecord.pages, { campaign_delivery_rate_strikes: 5 });
-        vi.mocked(sendMessage).mockResolvedValue({ message_id: 'accepted' });
-        const options = { campaignId: 'campaign_1', supabase: db as never, backgroundOnly: true,
-            ...(scheduled ? { allowScheduled: true, dueAt: new Date().toISOString() } : {}) };
-        const started = Date.now();
+        const times: number[] = [];
+        vi.mocked(sendMessage).mockImplementation(async () => {
+            times.push(Date.now());
+            return { message_id: 'accepted' };
+        });
+        const options = { campaignId, supabase: db as never, backgroundOnly: true,
+            workerRevision: db.campaignRecord.updated_at, maxProcessingTimeMs: 70_000, maxRecipientsPerRun: 10 };
         const first = sendCampaignById(options);
         await vi.runAllTimersAsync();
-        expect((await first).body).toMatchObject({ queued: true, partial: true, sent: 5, remaining: 2,
-            nextAttemptAt: db.campaignRecord.next_attempt_at });
-        expect(Date.now() - started).toBe(20_000);
-        expect(db.campaignRecord.status).toBe(scheduled ? 'scheduled' : 'sending');
-        expect(Date.parse(db.campaignRecord.next_attempt_at!) - Date.now()).toBe(180_000);
-        expect(db.rpc.mock.calls.map(([name]) => name)).not.toContain('request_campaign_delivery_continuation');
-        expect(db.rpc.mock.calls.map(([name]) => name)).toContain('release_page_campaign_delivery');
-        expect((await sendCampaignById(options)).body).toMatchObject({ queued: true, processed: 0 });
-        expect(db.claimRpc).toHaveBeenCalledTimes(1);
-        await vi.advanceTimersByTimeAsync(180_000);
-        const second = sendCampaignById(options);
-        await vi.runAllTimersAsync();
-        expect((await second).body).toMatchObject({ success: true, sent: 7, failed: 0 });
-        expect(db.campaignRecord.status).toBe('completed');
+        expect((await first).body).toMatchObject({ partial: true, sent: 10, remaining: 6 });
+        expect(times.slice(1).every((time, i) => time - times[i] >= interval)).toBe(true);
         expect(db.campaignRecord.next_attempt_at).toBeNull();
-        expect(new Set(vi.mocked(sendMessage).mock.calls.map(call => call[2])).size).toBe(7);
-        expect(sendMessage).toHaveBeenCalledTimes(7);
+        expect(db.rpc.mock.calls.map(([name]) => name)).toContain('request_campaign_delivery_continuation');
+        expect((await sendCampaignById(options)).body).toMatchObject({ skipped: true });
+        const second = sendCampaignById({ ...options, workerRevision: db.campaignRecord.updated_at });
+        await vi.runAllTimersAsync();
+        expect((await second).body).toMatchObject({ success: true, sent: 16 });
+        expect(new Set(vi.mocked(sendMessage).mock.calls.map(call => call[2])).size).toBe(16);
+        expect(sendMessage).toHaveBeenCalledTimes(16);
     });
 
-    it.each([500, 375])('keeps the recovery budget while the Page ramps from %i ms', async interval => {
-        vi.stubEnv('VERCEL', '1');
-        vi.useFakeTimers();
-        const db = createSupabaseMock('sending', {
-            deliveryBatchSize: 4, deliveryIntervalMs: interval,
-            deliveryGrowthAfter: new Date(Date.now() - 2 * 3_600_000).toISOString(),
-            recipients: Array.from({ length: 120 }, (_, i) => ({
-                id: `r${i}`, contact_id: `c${i}`, contacts: { psid: `p${i}` }
-            }))
-        });
+    it('hands an eligible hosted campaign off once without obtaining a second lease', async () => {
+        vi.stubEnv('VERCEL','1');
+        vi.stubEnv('SUPABASE_URL','https://ucirfbweulbvjxmvtiox.supabase.co');
+        vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY','k'.repeat(40));
+        const db = createSupabaseMock('sending', { remainingPendingCount: 20 });
+        const campaignId = '11111111-1111-4111-8111-111111111111';
+        db.campaignRecord.id = campaignId;
         Object.assign(db.campaignRecord.pages, { campaign_delivery_rate_strikes: 5 });
-        vi.mocked(sendMessage).mockResolvedValue({ message_id: 'accepted' });
-        const start = Date.now();
-        const delivery = sendCampaignById({ campaignId: 'campaign_1', supabase: db as never,
-            backgroundOnly: true, maxProcessingTimeMs: 210_000 });
-        await vi.runAllTimersAsync();
-        const { body } = await delivery;
-        expect(body).toMatchObject({ queued: true, partial: true, sent: vi.mocked(sendMessage).mock.calls.length });
-        expect(Number(body.remaining) + Number(body.sent)).toBe(120);
-        expect(Date.now() - start).toBeLessThan(22_000);
-        expect(Date.parse(db.campaignRecord.next_attempt_at!) - Date.now()).toBe(180_000);
-        expect(db.rpc.mock.calls.some(([name, args]) => name === 'report_page_campaign_delivery_feedback' &&
-            args.p_interval_ms != null && args.p_interval_ms < 500)).toBe(true);
-        expect(db.rpc.mock.calls.map(([name]) => name)).not.toContain('request_campaign_delivery_continuation');
+        const post = vi.fn().mockResolvedValue(new Response(null, {status:202,headers:{'x-tokko-worker':'tokko-paced-v1'}}));
+        vi.stubGlobal('fetch',post);
+        try {
+            const result = await sendCampaignById({ campaignId, supabase: db as never, backgroundOnly: true });
+            expect(result.body).toMatchObject({ queued:true, processed:0 });
+            expect(post).toHaveBeenCalledOnce();
+            expect(db.rpc).not.toHaveBeenCalled();
+            expect(sendMessage).not.toHaveBeenCalled();
+        } finally { vi.unstubAllGlobals(); }
     });
 
     it('keeps immediate handoffs for healthy hosted Pages', async () => {
