@@ -137,6 +137,8 @@ export async function runContactSyncToCompletion(
     const seenContinuationKeys = new Set<string>();
     let syncHadFailures = false;
     let waitingSince: number | null = null;
+    let unchangedWaits = 0;
+    let waitingCheckpoint = '';
 
     for (let attempt = 1; ; attempt++) {
         let data: ContactSyncResponse | null = null;
@@ -207,10 +209,15 @@ export async function runContactSyncToCompletion(
                 if (Date.now() - waitingSince > 180_000) {
                     throw new Error('Contact import is saved and waiting to continue. Retry Sync to resume the remaining contacts.');
                 }
-                await wait(Math.max(1000,Math.min(data.retryAfterMs || 2000,30_000)));
+                const checkpoint = JSON.stringify([syncRunId, data.folder, cursor, totalSynced]);
+                unchangedWaits = checkpoint === waitingCheckpoint ? unchangedWaits + 1 : 0;
+                waitingCheckpoint = checkpoint;
+                const delay = Math.max(data.retryAfterMs || 0, 2000 * 2 ** Math.min(unchangedWaits, 3));
+                await wait(Math.min(delay, 30_000));
                 continue;
             }
             waitingSince = null;
+            waitingCheckpoint = '';
             const key = `run:${syncRunId}:folder:${data.folder}:cursor:${cursor || ''}`;
             if (seenContinuationKeys.has(key)) throw new Error('Contact import made no progress. Its saved checkpoint can be retried.');
             seenContinuationKeys.add(key);

@@ -9,6 +9,7 @@ import { getCampaignRecoveryUrl } from '@/lib/campaign-recovery';
 import { runContactSyncToCompletion } from '@/lib/contact-sync-client';
 import { requestWithTimeout } from '@/lib/request-timeout';
 import { loadAssignedPages } from '@/lib/assigned-pages-client';
+import { campaignPollDelay } from '@/lib/campaign-poll';
 
 interface Stats {
     totalContacts: number;
@@ -57,7 +58,7 @@ export default function DashboardPage() {
             const startedAt = Date.now();
             try {
                 const data = await requestWithTimeout(async signal => {
-                    const response = await fetch(`/api/campaigns?pageId=${selectedPageId}&pageSize=1&latestBulk=true&includeCount=false`, { signal });
+                    const response = await fetch(`/api/campaigns?pageId=${selectedPageId}&pageSize=1&latestBulk=true&includeCount=false&view=progress`, { signal });
                     if (!response.ok) throw new Error('Latest bulk results could not be refreshed.');
                     return response.json();
                 }, 12_000, 'Latest bulk results timed out.', controller.signal);
@@ -68,7 +69,7 @@ export default function DashboardPage() {
                     if (latest === null || latest.status === 'completed' || latest.status === 'cancelled') {
                         nextPollAt = startedAt + 60_000;
                     } else {
-                        nextPollAt = 0;
+                        nextPollAt = startedAt + campaignPollDelay([latest], 15_000, startedAt);
                     }
                 }
             } catch {

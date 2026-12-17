@@ -90,6 +90,23 @@ describe('runContactSyncToCompletion', () => {
         expect(fetchMock).toHaveBeenCalledTimes(3);
     });
 
+    it('backs off only repeated waits and resumes immediately on a productive slice', async () => {
+        vi.useFakeTimers();
+        const waiting = { success: true, durable: true, partial: true, waiting: true, totalSynced: 100 };
+        const transport = vi.fn().mockResolvedValueOnce(Response.json(waiting))
+            .mockResolvedValueOnce(Response.json(waiting))
+            .mockResolvedValueOnce(Response.json({ ...waiting, totalSynced: 200 }))
+            .mockResolvedValueOnce(Response.json({ ...waiting, totalSynced: 300, waiting: false }))
+            .mockResolvedValueOnce(Response.json({ success: true, durable: true, totalSynced: 400 }));
+        vi.stubGlobal('fetch', transport);
+        const result = runContactSyncToCompletion('page');
+        await vi.advanceTimersByTimeAsync(5999);
+        expect(transport).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(2001);
+        expect((await result).totalSynced).toBe(400);
+        expect(transport).toHaveBeenCalledTimes(5);
+    });
+
     it('continues partial contact sync responses until complete', async () => {
         const fetchMock = vi.fn()
             .mockResolvedValueOnce(new Response(JSON.stringify({

@@ -72,7 +72,7 @@ export default function DashboardLayout({
             inFlight = true;
             try {
                 const data = await requestWithTimeout(async signal => {
-                    const response = await fetch('/api/pages?membershipOnly=1', { signal });
+                    const response = await fetch('/api/pages?membershipOnly=1&idsOnly=1', { signal, cache: 'no-store' });
                     if (response.status === 401) {
                         if (!signal.aborted) window.location.replace(session.signInProvider === 'facebook' ? facebookSignInCallback(window.location.pathname) : '/login');
                         return null;

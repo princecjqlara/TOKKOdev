@@ -6,7 +6,7 @@ import { getPageConversationsBatch, isFacebookReauthRequired } from './facebook'
 import { normalizeContactName } from './contact-names';
 import { getPhilippinesHour } from './philippines-time';
 import { createContactMessagingAutoTagger } from './messaging-auto-tag-sync';
-import { createImportInquiryWriter, INQUIRY_GROUP_LIMIT } from './import-inquiry-batch';
+import { createImportInquiryWriter, createImportTagWriter, INQUIRY_GROUP_LIMIT } from './import-inquiry-batch';
 import { AccessError } from './account-security';
 
 export const CONTACT_IMPORT_FOLDERS = ['inbox', 'other', 'page_done', 'spam'] as const;
@@ -56,6 +56,9 @@ async function processContactImportImplementation(options: {
         if (!requested) throw new Error('Contact import did not return its checkpoint.');
         if (requested.status === 'completed') return progress(requested); // read-only poll, not a newly completed import
         if (requested.status === 'blocked') throw new AccessError(403, requested.last_error || 'Reconnect this Facebook Page before syncing.');
+        const delay = Date.parse(requested.retry_after || '') - Date.now();
+        if (delay > 0) return progress(requested, { waiting: true, retryAfterMs: Math.min(30_000, delay),
+            message: 'Import is waiting for its saved retry time.' });
     }
     const owner = randomUUID();
     const claim = await databaseRequest(db.rpc('claim_contact_import', { p_owner: owner, p_page_id: options.pageId || null }));
@@ -132,7 +135,7 @@ async function processContactImportImplementation(options: {
         if (pending.length) {
             stage = 'apply_tags';
             const tagger = createContactMessagingAutoTagger(db, { id: job.page_id, fb_page_id: job.fb_page_id },
-                undefined, createImportInquiryWriter(db, job.page_id));
+                undefined, createImportInquiryWriter(db, job.page_id), createImportTagWriter(db));
             const tagStartedAt = Date.now();
             // Resolve the persisted contacts once for this slice, after its
             // atomic checkpoint. A failed optional lookup cannot undo the import.

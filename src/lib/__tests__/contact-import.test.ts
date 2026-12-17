@@ -26,6 +26,15 @@ const thread=(psid:string,name='Customer',messages:any[]=[])=>({id:`thread-${psi
 beforeEach(()=>{vi.clearAllMocks();mocks.getBatch.mockResolvedValue({conversations:[],nextCursor:null});mocks.tagger.mockResolvedValue(false);});
 afterEach(()=>{vi.useRealTimers();});
 describe('durable imports across Messenger folders',()=>{
+    it('waits for saved backoff without claiming the Page or fetching conversations', async () => {
+        const { db, job } = fixture({ total: 200 });
+        Object.assign(job, { retry_after: new Date(Date.now() + 60_000).toISOString() });
+        expect(await processContactImport({ pageId: 'page' })).toMatchObject({
+            waiting: true, retryAfterMs: 30_000, totalSynced: 200
+        });
+        expect(db.rpc).toHaveBeenCalledOnce();
+        expect(mocks.getBatch).not.toHaveBeenCalled();
+    });
     it('keeps name priority and the newest valid inbound time across out-of-order histories', async()=>{
         const {db}=fixture();
         const inbound=(name:string,created_time:string)=>({from:{id:'p',name},created_time});

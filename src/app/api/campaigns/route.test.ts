@@ -50,7 +50,7 @@ describe('GET /api/campaigns Page isolation', () => {
             { id: 'campaign_3', page_id: 'unassigned' }
         ];
         type ListingQuery = {
-            select(): ListingQuery;
+            select(fields: string, options: object): ListingQuery;
             in(column: string, ids: string[]): ListingQuery;
             eq(column: string, id: string): ListingQuery;
             order(): ListingQuery;
@@ -89,6 +89,16 @@ describe('GET /api/campaigns Page isolation', () => {
         expect(response.status).toBe(200);
         const expected = [{ id: 'campaign_1', page_id: 'page_1' }, { id: 'campaign_2', page_id: 'page_2' }].filter(row => !pageId || row.page_id === pageId);
         expect(await response.json()).toMatchObject({ items: expected, total: expected.length });
+    });
+
+    it('returns scoped progress without querying message bodies or audience filters', async () => {
+        const { query } = listingDatabase();
+        const response = await GET(new NextRequest('http://localhost/api/campaigns?pageId=page_2&view=progress'));
+        expect(await response.json()).toMatchObject({ items: [{ id: 'campaign_2' }], total: 1 });
+        const fields = vi.mocked(query.select).mock.calls[0][0];
+        expect(fields).toContain('failure_counts');
+        expect(fields).not.toMatch(/\*|message_text|ai_prompt|audience_/);
+        expect(response.headers.get('cache-control')).toContain('no-store');
     });
 
     it('scopes the latest bulk report to assigned Pages and excludes untouched drafts', async () => {

@@ -195,6 +195,14 @@ export async function POST(
             );
         }
 
+        // On continuation the atomic import claim already supplies the Page credentials.
+        // The first request still refreshes the webhook subscription below.
+        if (importOnly && requestedSyncStartedAt) {
+            return NextResponse.json(await processContactImport({
+                pageId, syncRunId: requestedSyncRunId || undefined, autoTag, supabase
+            }));
+        }
+
         // Get page details including last_synced_at
         const { data: page, error: pageError } = await databaseRequest(supabase
             .from('pages')
@@ -215,10 +223,8 @@ export async function POST(
         }
 
         if (importOnly) {
-            if (!requestedSyncStartedAt) {
-                try { await subscribePageToAppWebhook(page.fb_page_id, page.access_token, ['messages', 'messaging_postbacks', 'message_echoes']); }
-                catch { logWarn('Webhook subscription could not be refreshed; continuing the contact import', { pageId }); }
-            }
+            try { await subscribePageToAppWebhook(page.fb_page_id, page.access_token, ['messages', 'messaging_postbacks', 'message_echoes']); }
+            catch { logWarn('Webhook subscription could not be refreshed; continuing the contact import', { pageId }); }
             return NextResponse.json(await processContactImport({ pageId, syncRunId: requestedSyncRunId || undefined, autoTag, supabase }));
         }
 

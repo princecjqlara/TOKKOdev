@@ -133,6 +133,16 @@ describe('GET /api/pages', () => {
         }
     );
 
+    it('limits layout membership checks to assigned IDs', async () => {
+        const db = createSupabaseMock();
+        mocks.getSupabaseAdmin.mockReturnValue(db);
+        const response = await GET(createRequest('?membershipOnly=1&idsOnly=1'));
+        expect(await response.json()).toEqual({ pages: [{ id: 'old_page' }, { id: 'fresh_page' }] });
+        expect(db.select).toHaveBeenCalledWith('page_id');
+        expect(db.eq).toHaveBeenCalledWith('user_id', 'user_1');
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
     it('keeps the Facebook account admitted when permissions need refreshing', async () => {
         const db = createSupabaseMock(); db.eq.mockResolvedValue({ data: [], error: null });
         mocks.getSupabaseAdmin.mockReturnValue(db);

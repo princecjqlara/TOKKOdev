@@ -102,6 +102,21 @@ describe('finding and recovering a saved campaign', () => {
         expect(screen!.root.findAllByType('select')[0].props.value).toBe('other');
     });
 
+    it('waits during a cooldown and checks the compact view on the first due tick', async () => {
+        saved = [{ id: 'saved', page_id: 'first', name: 'Active', status: 'sending', sent_count: 0, failed_count: 0,
+            total_recipients: 100, next_attempt_at: new Date(Date.now() + 45_000).toISOString() }];
+        await render();
+        const calls = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('view=progress'));
+        await act(async () => { await vi.advanceTimersByTimeAsync(44_999); });
+        expect(calls()).toHaveLength(0);
+        saved[0].next_attempt_at = null;
+        saved[0].sent_count = 10;
+        await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+        expect(calls()).toHaveLength(1);
+        await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+        expect(calls()).toHaveLength(2);
+    });
+
     it('backs off unchanged campaign lists and resumes fast refresh on progress', async () => {
         saved = [{ id: 'saved', page_id: 'first', name: 'Active', status: 'sending',
             total_recipients: 100, sent_count: 1, failed_count: 0 }];

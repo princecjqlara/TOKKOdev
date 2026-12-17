@@ -37,7 +37,8 @@ export async function loadMessagingAutoTagIds(db: Database, pageId: string): Pro
 /** Reuse the same observed Messenger events for imports, echoes, and the background scan. */
 export function createContactMessagingAutoTagger(db: Database, page: {
     id: string; fb_page_id: string; messaging_auto_tag_enabled?: boolean;
-}, initialIds?: MessagingAutoTagIds, saveGroup?: (contact: string, events: InquiryEvent[]) => Promise<void>) {
+}, initialIds?: MessagingAutoTagIds, saveGroup?: (contact: string, events: InquiryEvent[]) => Promise<void>,
+    saveTags?: (rows: { contact_id: string; tag_id: string }[]) => Promise<void>) {
     let idsPromise: Promise<MessagingAutoTagIds> | undefined = initialIds ? Promise.resolve(initialIds) : undefined;
     // This cache belongs to one Page and one worker invocation. Never retain
     // contacts or authorization decisions across requests.
@@ -76,9 +77,14 @@ export function createContactMessagingAutoTagger(db: Database, page: {
         const targetIds = new Set<string>();
         for (const signal of signals) targetIds.add(ids[signal === 'order_created' ? 'converted' : signal]);
         if (!contact?.id) throw new Error('Could not resolve contact for Messenger tags');
+        const rows = [...targetIds].map(tagId => ({ contact_id: contact.id, tag_id: tagId }));
+        if (saveTags) {
+            await saveTags(rows);
+            return true;
+        }
         while (tagWrites.size >= 10) await Promise.race(tagWrites);
         const write = databaseRequest(db.from('contact_tags').upsert(
-            [...targetIds].map(tagId => ({ contact_id: contact.id, tag_id: tagId })),
+            rows,
             { onConflict: 'contact_id,tag_id', ignoreDuplicates: true }
         ));
         // A failed contact releases its slot without rejecting other waiters.

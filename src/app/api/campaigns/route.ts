@@ -95,9 +95,12 @@ export async function GET(request: NextRequest) {
             } as PaginatedResponse<Campaign>);
         }
 
+        const fields: string = searchParams.get('view') === 'progress'
+            ? 'id,page_id,name,status,updated_at,started_at,scheduled_at,is_loop,loop_status,total_recipients,sent_count,failed_count,failure_counts,last_error,last_error_diagnostic,next_attempt_at,background_delivery_enabled'
+            : '*, pages(name)';
         let query = supabase
             .from('campaigns')
-            .select('*, pages(name)', includeCount ? { count: 'exact' } : {})
+            .select(fields, includeCount ? { count: 'exact' } : {})
             .in('page_id', accessiblePageIds)
             .order(searchParams.get('latestBulk') === 'true' ? 'started_at' : 'created_at', { ascending: false, nullsFirst: false })
             .order('created_at', { ascending: false });
@@ -139,7 +142,7 @@ export async function GET(request: NextRequest) {
             page,
             pageSize,
             total: includeCount ? count || 0 : null
-        } as PaginatedResponse<Campaign>);
+        }, { headers: { 'Cache-Control': 'private, no-store' } });
     } catch (error) {
         console.error('Error fetching campaigns.');
         return NextResponse.json(

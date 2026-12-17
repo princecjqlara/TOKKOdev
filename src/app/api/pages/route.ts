@@ -102,6 +102,14 @@ export async function GET(request: NextRequest) {
 
         const supabase = getSupabaseAdmin();
 
+        if (membershipOnly && request.nextUrl.searchParams.get('idsOnly') === '1') {
+            const { data, error } = await databaseRequest(supabase.from('user_pages')
+                .select('page_id').eq('user_id', userId));
+            if (error) throw error;
+            return NextResponse.json({ pages: (data || []).map(row => ({ id: row.page_id })) },
+                { headers: { 'Cache-Control': 'private, no-store' } });
+        }
+
         const loadAssignments = () => databaseRequest(supabase
             .from('user_pages')
             .select(`

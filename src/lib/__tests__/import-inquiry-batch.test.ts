@@ -1,5 +1,27 @@
 import { expect, it, vi } from 'vitest';
-import { createImportInquiryWriter } from '../import-inquiry-batch';
+import { createImportInquiryWriter, createImportTagWriter } from '../import-inquiry-batch';
+
+it('coalesces 100 import tag assignments into three bounded idempotent writes', async () => {
+    const upsert = vi.fn().mockResolvedValue({ error: null });
+    const save = createImportTagWriter({ from: () => ({ upsert }) } as never);
+    const rows = Array.from({ length: 100 }, (_, i) => ({ contact_id: String(i), tag_id: 'stage' }));
+    await Promise.all(rows.map(row => save([row])));
+    expect(upsert.mock.calls.map(([batch]) => batch.length)).toEqual([40, 40, 20]);
+    expect(upsert.mock.calls.flatMap(([batch]) => batch)).toEqual(rows);
+    expect(upsert.mock.calls[0][1]).toEqual({ onConflict: 'contact_id,tag_id', ignoreDuplicates: true });
+});
+
+it('isolates foreign key failures without multiplying transport failures', async () => {
+    const upsert = vi.fn(async (rows: { contact_id: string }[]) => ({
+        error: rows.some(row => row.contact_id === 'removed') ? { code: '23503' } : null
+    }));
+    const save = createImportTagWriter({ from: () => ({ upsert }) } as never);
+    const batch = () => Promise.allSettled(['one', 'removed', 'three'].map(contact_id => save([{ contact_id, tag_id: 't' }])));
+    expect((await batch()).map(result => result.status)).toEqual(['fulfilled', 'rejected', 'fulfilled']);
+    upsert.mockClear().mockRejectedValueOnce(Error('timeout'));
+    expect((await batch()).every(result => result.status === 'rejected')).toBe(true);
+    expect(upsert).toHaveBeenCalledOnce();
+});
 
 it('saves 100 contacts in three requests with a separate receipt for each contact', async () => {
     const rpc = vi.fn(async (_name, { p_groups }) => ({

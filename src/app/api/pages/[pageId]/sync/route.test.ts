@@ -173,6 +173,22 @@ describe('POST /api/pages/[pageId]/sync', () => {
         expect(mocks.getPageConversationsBatch).not.toHaveBeenCalled();
     });
 
+    it('checks membership on every continuation without loading a second Page token', async () => {
+        const { POST } = await loadRoute();
+        const supabase = createSupabaseMock();
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        mocks.processContactImport.mockResolvedValue({ durable: true, synced: 100 });
+        const next = () => POST(createRequest({ importOnly: true, syncRunId: 'run', syncStartedAt: '2026-12-17T04:02:03Z' }),
+            { params: Promise.resolve({ pageId: 'page_1' }) });
+        expect((await next()).status).toBe(200);
+        expect(supabase.from).not.toHaveBeenCalledWith('pages');
+        expect(mocks.subscribePageToAppWebhook).not.toHaveBeenCalled();
+        supabase.userPageSingle.mockResolvedValueOnce({ data: null, error: null });
+        expect((await next()).status).toBe(403);
+        expect(mocks.processContactImport).toHaveBeenCalledOnce();
+        expect(supabase.userPageSingle).toHaveBeenCalledTimes(2);
+    });
+
     it('reports a database outage without claiming that the user lost Page access', async () => {
         const { POST } = await loadRoute();
         const supabase = createSupabaseMock();
