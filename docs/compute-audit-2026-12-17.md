@@ -10,7 +10,9 @@ The scheduled handler acknowledges requests immediately. Its background work cou
 
 ## Deployment behavior
 
-Hosted background delivery on Pages with at least three strikes and at least 500 ms spacing now allows about 21 seconds for new sends after setup. Existing deadline reserves, in-flight multipart completion, receipt checkpoints, Stop checks and provider recovery still apply. A progressing partial campaign still at this pace saves a resume time at least three minutes ahead. The regular minute scheduler picks it up when eligible. The browser also respects this time. Healthy Pages retain the existing handoff. This trades throughput for fewer active seconds. Setup, provider waits and cleanup can extend total runtime.
+Hosted background delivery on Pages with at least three strikes now allows about 21 seconds for new sends after setup. Existing deadline reserves, in-flight multipart completion, receipt checkpoints, Stop checks and provider recovery still apply. A progressing partial campaign saves a resume time at least three minutes ahead. The regular minute scheduler picks it up when eligible. The browser also respects this time. Healthy Pages retain the existing handoff. This trades throughput for fewer active seconds. Setup, provider waits and cleanup can extend total runtime.
+
+At 10:39 PHT the first release handed off to a long run as one Page recovered below 500 ms spacing with five strikes still recorded. The follow-up uses the strike count for the entire slice, including its final handoff. The database controls strike reset. A fast interval alone no longer cancels the recovery budget.
 
 No new SQL or changes to the scheduler, billing plan, leases or quota configuration are required. Revert the application to the prior production deployment if necessary. Let existing resume times expire normally.
 

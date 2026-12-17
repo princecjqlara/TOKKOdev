@@ -282,6 +282,32 @@ describe('sendCampaignById', () => {
         expect(sendMessage).toHaveBeenCalledTimes(7);
     });
 
+    it.each([500, 375])('keeps the recovery budget while the Page ramps from %i ms', async interval => {
+        vi.stubEnv('VERCEL', '1');
+        vi.useFakeTimers();
+        const db = createSupabaseMock('sending', {
+            deliveryBatchSize: 4, deliveryIntervalMs: interval,
+            deliveryGrowthAfter: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+            recipients: Array.from({ length: 120 }, (_, i) => ({
+                id: `r${i}`, contact_id: `c${i}`, contacts: { psid: `p${i}` }
+            }))
+        });
+        Object.assign(db.campaignRecord.pages, { campaign_delivery_rate_strikes: 5 });
+        vi.mocked(sendMessage).mockResolvedValue({ message_id: 'accepted' });
+        const start = Date.now();
+        const delivery = sendCampaignById({ campaignId: 'campaign_1', supabase: db as never,
+            backgroundOnly: true, maxProcessingTimeMs: 210_000 });
+        await vi.runAllTimersAsync();
+        const { body } = await delivery;
+        expect(body).toMatchObject({ queued: true, partial: true, sent: vi.mocked(sendMessage).mock.calls.length });
+        expect(Number(body.remaining) + Number(body.sent)).toBe(120);
+        expect(Date.now() - start).toBeLessThan(22_000);
+        expect(Date.parse(db.campaignRecord.next_attempt_at!) - Date.now()).toBe(180_000);
+        expect(db.rpc.mock.calls.some(([name, args]) => name === 'report_page_campaign_delivery_feedback' &&
+            args.p_interval_ms != null && args.p_interval_ms < 500)).toBe(true);
+        expect(db.rpc.mock.calls.map(([name]) => name)).not.toContain('request_campaign_delivery_continuation');
+    });
+
     it('keeps immediate handoffs for healthy hosted Pages', async () => {
         vi.stubEnv('VERCEL', '1');
         const db = createSupabaseMock('sending', { deliveryIntervalMs: 750, remainingPendingCount: 1,

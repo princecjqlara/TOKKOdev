@@ -569,8 +569,10 @@ async function sendCampaignByIdImplementation({
         let sendBatchSizeThisRun = adaptive.concurrency;
         const DELAY_BETWEEN_BATCHES = Math.max(0, delayBetweenBatchesMs || 0);
         const invocationBudget = Math.max(10000, Math.min(maxProcessingTimeMs || 240000, 270000));
+        // A Page can ramp from 750 ms to 375 ms during a single slice while
+        // still recovering. Keep the same budget until the strike count resets.
         const pacedRecovery = process.env.VERCEL === '1' && backgroundOnly && !campaign.is_loop &&
-            (page.campaign_delivery_rate_strikes ?? 0) >= 3 && adaptive.intervalMs >= 500;
+            (page.campaign_delivery_rate_strikes ?? 0) >= 3;
         const MAX_PROCESSING_TIME = pacedRecovery
             ? Math.min(invocationBudget, Date.now() - startTime + RECOVERY_SEND_WINDOW_MS + DATABASE_REQUEST_TIMEOUT_MS)
             : invocationBudget;
@@ -1054,8 +1056,7 @@ async function sendCampaignByIdImplementation({
         if (finalStatus?.status === 'sending') {
             // Give the normal scheduler ownership of this partial campaign.
             // A campaign retry time never changes the Page or shared quotas.
-            const resumeAt = pacedRecovery && processedThisRun > 0 && progress.remaining > 0 &&
-                adaptive.intervalMs >= 500
+            const resumeAt = pacedRecovery && processedThisRun > 0 && progress.remaining > 0
                 ? new Date(Math.max(Date.now() + RECOVERY_RECHECK_MS, adaptive.retryAt)).toISOString()
                 : null;
             const updated = await updateCampaignState(supabase, campaignId, {
