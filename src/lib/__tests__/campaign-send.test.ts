@@ -287,7 +287,9 @@ describe('sendCampaignById', () => {
         const campaignId = '11111111-1111-4111-8111-111111111111';
         db.campaignRecord.id = campaignId;
         Object.assign(db.campaignRecord.pages, { campaign_delivery_rate_strikes: 5 });
-        const post = vi.fn().mockResolvedValue(new Response(null, {status:202,headers:{'x-tokko-worker':'tokko-paced-v1'}}));
+        const post = vi.fn(async (url: string) => new Response(null, {
+            status: 202, headers: { 'x-tokko-worker': url.split('/').pop()! }
+        }));
         vi.stubGlobal('fetch',post);
         try {
             const result = await sendCampaignById({ campaignId, supabase: db as never, backgroundOnly: true });

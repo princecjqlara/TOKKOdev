@@ -1,9 +1,10 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import deployment from '../../config/deployment.json';
+import workers from '../../config/pace-workers.json';
 import { parseCampaignMessageParts } from './campaign-message-sequence';
 
 export const paceOrigin = `https://${deployment.databaseProject}.supabase.co`;
-export const paceWorkers = ['tokko-paced-v1', 'tokko-paced-b-v1', 'tokko-paced-c-v1'] as const;
+export const paceWorkers: readonly string[] = workers;
 type WorkerName = typeof paceWorkers[number];
 const endpoint = (worker: WorkerName) => `${paceOrigin}/functions/v1/${worker}`;
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
@@ -54,12 +55,31 @@ export function eligibleForPacedWorker(campaign: {
         parseCampaignMessageParts(campaign.message_text).length === 1;
 }
 
-export async function dispatchPacedCampaign(revision: Revision): Promise<'accepted' | 'local' | 'unknown'> {
+type Outcome = 'accepted' | 'local' | 'unknown';
+const pending = new Map<string, Promise<Outcome>>();
+
+export async function dispatchPacedCampaign(revision: Revision): Promise<Outcome> {
     const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
     if (!key || process.env.SUPABASE_URL !== paceOrigin || process.env.TOKKO_PACED_WORKER_DISABLED === 'true') return 'local';
+    // Two simultaneous Page handoffs can discover the same campaign. Share
+    // only an in-flight acknowledgement for this exact database revision.
+    const id = revision.id + ':' + revision.updated;
+    const existing = pending.get(id);
+    if (existing) return existing;
+    const attempt = dispatchRevision(key, revision);
+    pending.set(id, attempt);
+    try { return await attempt; } finally { pending.delete(id); }
+}
+
+async function dispatchRevision(key: string, revision: Revision): Promise<Outcome> {
     try {
         const signal = AbortSignal.timeout(5000);
-        for (const worker of paceWorkers) {
+        // Successive slices normally start about a minute apart. Rotate the
+        // first choice so a retiring isolate need not reject every other call.
+        const minute = Math.floor(Date.parse(revision.updated) / 60_000);
+        const start = Number.isFinite(minute) && minute > 0 ? minute % paceWorkers.length : 0;
+        for (let i = 0; i < paceWorkers.length; i++) {
+            const worker = paceWorkers[(start + i) % paceWorkers.length];
             const response = await fetch(endpoint(worker), { method: 'POST', headers: paceHeaders(key, revision, worker),
                 signal, cache: 'no-store', redirect: 'error' });
             await response.body?.cancel();

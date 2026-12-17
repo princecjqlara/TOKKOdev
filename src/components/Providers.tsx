@@ -1,14 +1,23 @@
 'use client';
 
 import { SessionProvider } from 'next-auth/react';
-import { ReactNode } from 'react';
+import { type ReactNode, useSyncExternalStore } from 'react';
 import SubaccountProfileGate from './SubaccountProfileGate';
 
+function subscribeVisibility(refresh: () => void) {
+    document.addEventListener('visibilitychange', refresh);
+    return () => document.removeEventListener('visibilitychange', refresh);
+}
+
 export default function Providers({ children }: { children: ReactNode }) {
+    // NextAuth refreshes immediately on return and keeps its cross-tab
+    // sign-in/sign-out listener active even while the interval is disabled.
+    const visible = useSyncExternalStore(subscribeVisibility, () => !document.hidden, () => false);
     return (
-        <SessionProvider 
-            refetchInterval={5 * 60} // Refetch session every 5 minutes
-            refetchOnWindowFocus={true} // Refetch when window gains focus
+        <SessionProvider
+            refetchInterval={visible ? 5 * 60 : 0}
+            refetchOnWindowFocus={true}
+            refetchWhenOffline={false}
         >
             <SubaccountProfileGate>{children}</SubaccountProfileGate>
         </SessionProvider>

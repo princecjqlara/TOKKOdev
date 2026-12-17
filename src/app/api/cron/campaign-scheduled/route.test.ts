@@ -192,10 +192,41 @@ async function loadRoute() {
 }
 
 describe('GET /api/cron/campaign-scheduled', () => {
-    afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
+    afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
     beforeEach(() => {
         vi.clearAllMocks();
         vi.stubEnv('VERCEL', '0');
+    });
+
+    it.each(['accepted','lost','busy'] as const)('handles a %s paced handoff from discovery without duplicate dispatch', async outcome => {
+        const { GET } = await loadRoute();
+        vi.stubEnv('VERCEL','1');
+        vi.stubEnv('SUPABASE_URL','https://ucirfbweulbvjxmvtiox.supabase.co');
+        vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY','test-only-'.repeat(5));
+        const campaign = {
+            ...createCampaign({ id:'11111111-1111-4111-8111-111111111111', status:'sending',
+                scheduled_at:null, audience_materialized_at:'2026-03-22T10:00:00Z' }),
+            message_text:'hello', use_best_time:false, use_ai_message:false,
+            pages: { campaign_delivery_rate_strikes:5 }
+        };
+        const supabase = createSupabaseMock({ campaignLevelCampaigns:[], immediateCampaigns:[campaign] });
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        mocks.sendCampaignById.mockResolvedValue({ success:true,body:{partial:true} });
+        const post = vi.fn(async (url:string) => {
+            if (outcome === 'lost') throw Error('lost acknowledgement');
+            return new Response(null,{ status:outcome === 'busy' ? 409 : 202, headers:{'x-tokko-worker':url.split('/').pop()!} });
+        });
+        vi.stubGlobal('fetch',post);
+        await GET(createRequest());
+        await mocks.waitUntil.mock.calls[0][0];
+        expect(supabase.campaignsSelect).toHaveBeenCalledTimes(3);
+        expect(supabase.campaignsSelect).toHaveBeenLastCalledWith(expect.stringContaining('campaign_delivery_rate_strikes'));
+        expect(supabase.rpc).not.toHaveBeenCalled();
+        expect(post).toHaveBeenCalledTimes(outcome === 'busy' ? 4 : 1);
+        if (outcome === 'busy') {
+            expect(mocks.sendCampaignById).toHaveBeenCalledOnce();
+            expect(mocks.sendCampaignById).toHaveBeenCalledWith(expect.objectContaining({ attemptedHandoff:true }));
+        } else expect(mocks.sendCampaignById).not.toHaveBeenCalled();
     });
 
     it('bounds a stalled discovery read and starts the other discovery queries independently', async () => {

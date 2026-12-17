@@ -1,5 +1,5 @@
 import { traceFunction, traceProgress } from './operation-telemetry';
-import { sendCampaignById } from './campaign-send';
+import { dispatchPacedCampaign, eligibleForPacedWorker } from './pace-dispatch';
 import { getSupabaseAdmin } from './supabase';
 import { databaseRequest } from './database-request';
 import { diagnoseDeliveryError } from './delivery-diagnostics';
@@ -21,6 +21,7 @@ const MAX_BACKGROUND_SEND_MS = 210_000;
 const WORKER_RETRY_DELAY_MS = 60_000;
 
 type PageAvailability = {
+    campaign_delivery_rate_strikes?: number;
     campaign_delivery_lease_until: string | null;
     campaign_delivery_cooldown_until: string | null;
 };
@@ -30,9 +31,9 @@ type ScheduledCampaign = {
     id: string;
     page_id: string;
     audience_mode: string | null;
-    audience_start_date: string | null;
-    audience_include_tag_ids: string[] | null;
-    audience_exclude_tag_ids: string[] | null;
+    message_text?: string;
+    use_best_time?: boolean;
+    use_ai_message?: boolean;
     audience_materialized_at: string | null;
     recurrence: string | null;
     recurrence_end_at: string | null;
@@ -43,8 +44,10 @@ type ScheduledCampaign = {
     updated_at: string | null;
 };
 
-const SCHEDULED_CAMPAIGN_SELECT =
-    'id, page_id, audience_mode, audience_start_date, audience_include_tag_ids, audience_exclude_tag_ids, audience_materialized_at, recurrence, recurrence_end_at, scheduled_at, next_attempt_at, background_delivery_enabled, status, updated_at, pages(campaign_delivery_lease_until, campaign_delivery_cooldown_until)';
+const CAMPAIGN_FIELDS = 'id,page_id,audience_mode,audience_materialized_at,recurrence,recurrence_end_at,scheduled_at,next_attempt_at,background_delivery_enabled,status,updated_at';
+const PAGE_FIELDS = 'campaign_delivery_lease_until,campaign_delivery_cooldown_until';
+const SCHEDULED_CAMPAIGN_SELECT = `${CAMPAIGN_FIELDS},pages(${PAGE_FIELDS})`;
+const IMMEDIATE_CAMPAIGN_SELECT = `${CAMPAIGN_FIELDS},message_text,use_best_time,use_ai_message,pages(${PAGE_FIELDS},campaign_delivery_rate_strikes)`;
 
 async function claimCampaign(
     supabase: ReturnType<typeof getSupabaseAdmin>,
@@ -160,7 +163,7 @@ async function getResumableImmediateCampaigns(
 ) {
     const { data, error } = await databaseRequest(supabase
         .from('campaigns')
-        .select(SCHEDULED_CAMPAIGN_SELECT)
+        .select(IMMEDIATE_CAMPAIGN_SELECT)
         .eq('status', 'sending')
         .eq('is_loop', false)
         .is('scheduled_at', null)
@@ -232,7 +235,8 @@ async function processCampaignQueueImplementation({ extendedRun = false }: { ext
                 };
             }
 
-            if (campaign.audience_mode === 'dynamic' && !campaign.audience_materialized_at) {
+            const alreadyMaterialized = Boolean(campaign.audience_materialized_at);
+            if (campaign.audience_mode === 'dynamic' && !alreadyMaterialized) {
                 const { data: materializedRows, error: materializationError } = await databaseRequest(supabase.rpc(
                     'materialize_dynamic_campaign_audience',
                     { p_campaign_id: campaign.id }
@@ -250,8 +254,26 @@ async function processCampaignQueueImplementation({ extendedRun = false }: { ext
             }
 
             traceProgress({ queueAgeMs: Date.now() - Date.parse(campaign.scheduled_at || campaign.updated_at || '') });
+            // Discovery already excludes loops, busy Pages and future retries.
+            // The signed worker re-reads the exact revision and obtains the
+            // normal Page lease. Avoid reading the full row and Page token here.
+            const page = Array.isArray(campaign.pages) ? campaign.pages[0] : campaign.pages;
+            let attemptedHandoff = false;
+            if (extendedRun && process.env.VERCEL === '1' && isImmediateResume && alreadyMaterialized && campaign.updated_at &&
+                eligibleForPacedWorker({ ...campaign, updated_at: campaign.updated_at }, page?.campaign_delivery_rate_strikes)) {
+                attemptedHandoff = true;
+                const outcome = await dispatchPacedCampaign({ id: campaign.id, updated: campaign.updated_at });
+                if (outcome !== 'local') {
+                    if (outcome === 'unknown') console.warn('Paced delivery acknowledgement missing. Scheduler will recheck.');
+                    return { campaignId: campaign.id, success: true, status: 200,
+                        body: { success: true, queued: true, partial: true, processed: 0 } };
+                }
+                console.warn('Paced worker unavailable. Using the original delivery worker.');
+            }
+            const { sendCampaignById } = await import('./campaign-send');
             const sendResult = await sendCampaignById({
                 campaignId: campaign.id,
+                ...(attemptedHandoff ? { attemptedHandoff: true } : {}),
                 supabase,
                 backgroundOnly: true,
                 allowScheduled: !isImmediateResume,

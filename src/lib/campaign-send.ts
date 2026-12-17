@@ -42,6 +42,7 @@ type SendCampaignByIdOptions = {
     allowScheduled?: boolean;
     backgroundOnly?: boolean;
     workerRevision?: string;
+    attemptedHandoff?: boolean;
     expectedUpdatedAt?: string;
     dueAt?: string;
     includeUnscheduledRecipients?: boolean;
@@ -142,6 +143,7 @@ async function sendCampaignByIdImplementation({
     allowScheduled = false,
     backgroundOnly = false,
     workerRevision,
+    attemptedHandoff = false,
     expectedUpdatedAt,
     dueAt,
     includeUnscheduledRecipients = false,
@@ -382,7 +384,7 @@ async function sendCampaignByIdImplementation({
                 message: 'A worker is delivering for this Page. Your recipients remain queued.'
             } };
         }
-        if (canDelegate && workerRevision === undefined && process.env.VERCEL === '1' &&
+        if (canDelegate && !attemptedHandoff && workerRevision === undefined && process.env.VERCEL === '1' &&
             !(leaseUntil > Date.now())) {
             const outcome = await dispatchPacedCampaign({ id: campaignId, updated: campaign.updated_at });
             if (outcome !== 'local') {

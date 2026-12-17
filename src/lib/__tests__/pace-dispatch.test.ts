@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { dispatchPacedCampaign, eligibleForPacedWorker, paceHeaders, paceOrigin, verifyPaceRequest } from '../pace-dispatch';
+import { dispatchPacedCampaign, eligibleForPacedWorker, paceHeaders, paceOrigin, paceWorkers, verifyPaceRequest } from '../pace-dispatch';
 
 const key = 'test-only-'.repeat(6);
 const revision = { id:'11111111-1111-4111-8111-111111111111',updated:'2026-12-17T03:00:00.000Z' };
@@ -8,6 +8,35 @@ const campaign = { id:revision.id, status:'sending',updated_at:revision.updated,
 afterEach(()=>{vi.unstubAllEnvs();vi.unstubAllGlobals();vi.useRealTimers();});
 
 describe('paced delivery handoff',()=>{
+    it('rotates first choice and shares only concurrent attempts for the same revision', async () => {
+        vi.stubEnv('SUPABASE_URL',paceOrigin);
+        vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY',key);
+        const send = vi.fn(async (url: string) => new Response(null, {
+            status:202, headers:{'x-tokko-worker':url.split('/').pop()!}
+        }));
+        vi.stubGlobal('fetch',send);
+        const next = { ...revision, updated:'2026-12-17T03:01:00.000Z' };
+        expect(await Promise.all([revision, revision, next].map(dispatchPacedCampaign))).toEqual(['accepted','accepted','accepted']);
+        expect(send.mock.calls.map(([url])=>url.split('/').pop())).toEqual(paceWorkers.slice(0,2));
+        await dispatchPacedCampaign(revision);
+        expect(send).toHaveBeenCalledTimes(3);
+    });
+    it('uses a fourth signed endpoint after three busy replies and bounds exhaustion', async () => {
+        vi.stubEnv('SUPABASE_URL',paceOrigin);
+        vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY',key);
+        let calls = 0;
+        const send = vi.fn(async (url:string, init:RequestInit) => {
+            const worker = url.split('/').pop()!;
+            expect(verifyPaceRequest(new Request(url,init),[key],worker)?.revision).toEqual(revision);
+            return new Response(null,{status:++calls===4 ? 202 : 409,headers:{'x-tokko-worker':worker}});
+        });
+        vi.stubGlobal('fetch',send);
+        expect(await dispatchPacedCampaign(revision)).toBe('accepted');
+        expect(send.mock.calls.map(([url])=>url.split('/').pop())).toEqual(paceWorkers);
+        expect(new Set(send.mock.calls.map(([,init])=>init.signal)).size).toBe(1);
+        expect(await dispatchPacedCampaign(revision)).toBe('local');
+        expect(send).toHaveBeenCalledTimes(8);
+    });
     it('authenticates only the signed operation and exact revision for 30 seconds',()=>{
         vi.useFakeTimers();
         const headers=paceHeaders(key,revision);

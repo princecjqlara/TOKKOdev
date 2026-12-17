@@ -5,7 +5,9 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../',import.meta.url));
-const workers = ['tokko-paced-v1','tokko-paced-b-v1','tokko-paced-c-v1'];
+const workers = JSON.parse(await readFile(resolve(root,'config/pace-workers.json'),'utf8'));
+if (!workers.length || new Set(workers).size !== workers.length ||
+    workers.some(name => !/^tokko-paced(-[a-z])?-v1$/.test(name))) throw Error('Invalid worker list');
 const {version} = JSON.parse(await readFile(resolve(root,'node_modules/@supabase/supabase-js/package.json'),'utf8'));
 const sdk = '@supabase/supabase-js';
 const bundle = await rolldown({
