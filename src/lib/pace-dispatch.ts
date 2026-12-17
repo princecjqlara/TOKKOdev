@@ -43,16 +43,28 @@ export function verifyPaceRequest(request: Request, keys: string[], worker: Work
     return key ? { key, revision } : null;
 }
 
-export function eligibleForPacedWorker(campaign: {
+type ImmediateCampaign = {
     id: string; status: string; updated_at: string; background_delivery_enabled: boolean;
     audience_materialized_at?: string | null; is_loop?: boolean; use_ai_message?: boolean;
     scheduled_at?: string | null; use_best_time?: boolean; recurrence?: string | null; message_text?: string;
-}, strikes = 0) {
-    return strikes >= 3 && campaign.status === 'sending' && campaign.background_delivery_enabled &&
+};
+
+function readyForHandoff(campaign: ImmediateCampaign) {
+    return campaign.status === 'sending' && campaign.background_delivery_enabled &&
         uuid.test(campaign.id) && Number.isFinite(Date.parse(campaign.updated_at)) &&
         Boolean(campaign.audience_materialized_at) && !campaign.scheduled_at && !campaign.use_best_time &&
         !campaign.is_loop && !campaign.use_ai_message && (campaign.recurrence || 'none') === 'none' &&
         parseCampaignMessageParts(campaign.message_text).length === 1;
+}
+
+export function eligibleForPacedWorker(campaign: ImmediateCampaign, strikes = 0) {
+    return strikes >= 3 && readyForHandoff(campaign);
+}
+
+export function eligibleForBulkWorker(campaign: ImmediateCampaign & { total_recipients?: number }, strikes = 0) {
+    // The total stays fixed even as the last recipients drain. A Page entering
+    // prolonged recovery returns to the paced pool on its next handoff.
+    return strikes < 3 && Number(campaign.total_recipients) >= 1000 && readyForHandoff(campaign);
 }
 
 type Outcome = 'accepted' | 'local' | 'unknown';

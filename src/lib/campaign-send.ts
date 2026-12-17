@@ -25,7 +25,8 @@ import { recordOutboundMessageEvents, type OutboundMessageEventInput } from './o
 import { acquirePageDelivery, releasePageDelivery, reportPageDeliveryFeedback, requestCampaignDeliveryContinuation,
     waitForPageDeliveryBatch, MAX_PAGE_DELIVERY_CONCURRENCY } from './page-delivery';
 import { AdaptiveDeliveryController } from './adaptive-delivery';
-import { dispatchPacedCampaign, eligibleForPacedWorker } from './pace-dispatch';
+import { dispatchPacedCampaign, eligibleForBulkWorker, eligibleForPacedWorker } from './pace-dispatch';
+import { bulkWorkerConfig, dispatchBulkCampaign } from './bulk-dispatch';
 import { getMetaThrottleScope, getMetaThrottleKey, type MetaDeliveryFeedback } from './meta-delivery-feedback';
 import { databaseRequest, DATABASE_REQUEST_TIMEOUT_MS } from './database-request';
 import { diagnoseDeliveryError, type DeliveryDiagnostic } from './delivery-diagnostics';
@@ -42,6 +43,7 @@ type SendCampaignByIdOptions = {
     allowScheduled?: boolean;
     backgroundOnly?: boolean;
     workerRevision?: string;
+    bulkRevision?: string;
     attemptedHandoff?: boolean;
     expectedUpdatedAt?: string;
     dueAt?: string;
@@ -143,6 +145,7 @@ async function sendCampaignByIdImplementation({
     allowScheduled = false,
     backgroundOnly = false,
     workerRevision,
+    bulkRevision,
     attemptedHandoff = false,
     expectedUpdatedAt,
     dueAt,
@@ -258,6 +261,15 @@ async function sendCampaignByIdImplementation({
         const canDelegate = backgroundOnly && !userId && !dueAt && !allowScheduled &&
             eligibleForPacedWorker(campaign, linkedPage?.campaign_delivery_rate_strikes);
         if (workerRevision !== undefined && (!canDelegate || campaign.updated_at !== workerRevision)) {
+            return { status: 200, body: { success: true, skipped: true, processed: 0 } };
+        }
+        const bulkConfig = process.env.VERCEL === '1' && bulkRevision === undefined && workerRevision === undefined
+            ? bulkWorkerConfig() : undefined;
+        const bulkEligible = (bulkRevision !== undefined || bulkConfig !== undefined) &&
+            backgroundOnly && !dueAt && !allowScheduled && !templateMediaHeader && !templateMediaHeaders &&
+            !delayBetweenBatchesMs && sendBatchSize === MAX_PAGE_DELIVERY_CONCURRENCY &&
+            maxRecipientsPerRun === undefined && eligibleForBulkWorker(campaign, linkedPage?.campaign_delivery_rate_strikes);
+        if (bulkRevision !== undefined && (userId || !bulkEligible || campaign.updated_at !== bulkRevision)) {
             return { status: 200, body: { success: true, skipped: true, processed: 0 } };
         }
         campaignAuthorized = true;
@@ -383,6 +395,18 @@ async function sendCampaignByIdImplementation({
                 nextAttemptAt: new Date(Math.min(leaseUntil, Date.now() + BUSY_BROWSER_RECHECK_MS)).toISOString(),
                 message: 'A worker is delivering for this Page. Your recipients remain queued.'
             } };
+        }
+        if (bulkConfig && bulkEligible && !(leaseUntil > Date.now())) {
+            const outcome = await dispatchBulkCampaign(bulkConfig, { id: campaignId, updated: campaign.updated_at });
+            if (outcome !== 'local') {
+                if (outcome === 'unknown') console.warn('Bulk worker acknowledgement missing. Scheduler will recheck.');
+                const sent = Number(campaign.sent_count || 0);
+                const failed = Number(campaign.failed_count || 0);
+                return { status: 200, success: true, body: {
+                    success: true, queued: true, partial: true, processed: 0, sent, failed,
+                    remaining: Math.max(0, Number(campaign.total_recipients || 0) - sent - failed)
+                } };
+            }
         }
         if (canDelegate && !attemptedHandoff && workerRevision === undefined && process.env.VERCEL === '1' &&
             !(leaseUntil > Date.now())) {

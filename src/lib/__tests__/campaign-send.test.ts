@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DATABASE_REQUEST_TIMEOUT_MS } from '../database-request';
 import { sendCampaignById } from '../campaign-send';
+import { createBulkWorker } from '../bulk-worker';
+import { paceOrigin } from '../pace-dispatch';
 import { serializeCampaignMessageSequence } from '../campaign-message-sequence';
 import { getPageTemplates, sendMessage, takeThreadControl } from '../facebook';
 import { waitForPageDeliveryBatch } from '../page-delivery';
@@ -617,6 +619,56 @@ describe('sendCampaignById', () => {
         expect(sendMessage).toHaveBeenCalledTimes(1);
         expect(vi.getTimerCount()).toBe(0);
     });
+
+    it.each([undefined,'user_1'])('hands off a saved large campaign after access checks (user %s)', async userId => {
+        const config = { url:'https://worker.example/v1/bulk', key:'test-only-'.repeat(5) };
+        vi.stubEnv('VERCEL','1');
+        vi.stubEnv('SUPABASE_URL',paceOrigin);
+        vi.stubEnv('TOKKO_BULK_WORKER_SECRET',config.key);
+        vi.stubEnv('TOKKO_BULK_WORKER_URL',config.url);
+        const run = vi.fn().mockResolvedValue(undefined);
+        const worker = createBulkWorker(config,run);
+        const db = createSupabaseMock('sending',{remainingPendingCount:9538});
+        const campaignId = '11111111-1111-4111-8111-111111111111';
+        db.campaignRecord.id = campaignId;
+        vi.stubGlobal('fetch',async (_url:string,init:RequestInit) => {
+            const result = worker.handle(init.method!,new Headers(init.headers));
+            return new Response(null,{status:result.status,headers:'receipt' in result ? {'x-bulk-receipt':result.receipt} : {}});
+        });
+        try {
+            const result = await sendCampaignById({ campaignId,userId,supabase:db as never,backgroundOnly:true });
+            await worker.drain();
+            expect(result.body).toMatchObject({queued:true,remaining:9538,processed:0});
+            expect(run).toHaveBeenCalledWith({id:campaignId,updated:db.campaignRecord.updated_at});
+            expect(run).toHaveBeenCalledOnce();
+            expect(db.rpc).not.toHaveBeenCalled();
+            expect(sendMessage).not.toHaveBeenCalled();
+        } finally { vi.unstubAllGlobals(); }
+    });
+
+    it('retains the normal concurrency and checkpoints across a 9,538-recipient dedicated job', async () => {
+        const campaignId = '11111111-1111-4111-8111-111111111111';
+        const recipients = Array.from({ length:9538 }, (_,i) => ({ id:'r'+i, contact_id:'c'+i, contacts:{ psid:'p'+i } }));
+        const db = createSupabaseMock('sending',{recipients,deliveryBatchSize:100});
+        db.campaignRecord.id = campaignId;
+        let active = 0, peak = 0;
+        vi.mocked(sendMessage).mockImplementation(async (_page,_token,psid) => {
+            peak = Math.max(peak,++active);
+            await Promise.resolve();
+            active--;
+            return { message_id:'mid_'+psid };
+        });
+        const options = { campaignId, supabase:db as never, backgroundOnly:true, sendBatchSize:100,
+            maxProcessingTimeMs:210_000, bulkRevision:db.campaignRecord.updated_at };
+        expect((await sendCampaignById({...options,bulkRevision:'stale'})).body.skipped).toBe(true);
+        expect(db.rpc).not.toHaveBeenCalled();
+        const result = await sendCampaignById(options);
+        expect(result.sent).toBe(9538);
+        expect(peak).toBe(100);
+        expect(new Set(vi.mocked(sendMessage).mock.calls.map(call=>call[2])).size).toBe(9538);
+        expect(sendMessage).toHaveBeenCalledTimes(9538);
+        expect((await sendCampaignById(options)).body.skipped).toBe(true);
+    }, 20000);
 
     it('drains a large audience through repeated bounded invocations without duplicates', async () => {
         const recipients = Array.from({ length: 5001 }, (_, index) => ({ id: `recipient_${index}`, contact_id: `contact_${index}`, contacts: { psid: `psid_${index}` } }));
