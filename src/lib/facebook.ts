@@ -450,6 +450,34 @@ export async function takeThreadControl(
     }
 }
 
+// Only immutable, per-campaign parameters are reused. Never cache the recipient,
+// token, transport, or response. Entries disappear with the delivery slice.
+const preparedUtility = new WeakMap<string[], {
+    name: string; language: string; mediaType?: string; mediaUrl?: string; message: string;
+}>();
+
+function utilityMessageJson(text: string, name: string, language: string, params?: string[],
+    media?: { type: TemplateMediaType; url: string }) {
+    const reusable = params && Object.isFrozen(params);
+    const cached = reusable && preparedUtility.get(params);
+    if (cached && cached.name === name && cached.language === language &&
+        cached.mediaType === media?.type && cached.mediaUrl === media?.url) return cached.message;
+
+    const values = params || [text];
+    for (const value of values) {
+        const invalid = getUtilityTemplateParameterValidationError(value);
+        if (invalid) throw new Error(invalid);
+    }
+    const components: Array<Record<string, unknown>> = [];
+    if (media) components.push({ type: 'header', parameters: [{ type: media.type, url: media.url }] });
+    if (values.length) components.push({ type: 'body', parameters: values.map(value => ({ type: 'text', text: value })) });
+    const message = JSON.stringify({ template: {
+        name, language: { code: language }, ...(components.length ? { components } : {})
+    } });
+    if (reusable) preparedUtility.set(params, { name, language, mediaType: media?.type, mediaUrl: media?.url, message });
+    return message;
+}
+
 export async function sendMessage(
     pageId: string,
     pageAccessToken: string,
@@ -463,7 +491,7 @@ export async function sendMessage(
     templateMediaHeader?: { type: TemplateMediaType; url: string }
 ): Promise<{ message_id: string; deliveryFeedback?: MetaDeliveryFeedback }> {
     // Build the request payload based on messaging type
-    let bodyPayload: Record<string, unknown>;
+    let bodyPayload: Record<string, unknown> | string;
 
     const responseButtons = messagingType === 'RESPONSE' && Array.isArray(templateButtons)
         ? templateButtons
@@ -497,64 +525,10 @@ export async function sendMessage(
         : [];
 
     if (messagingType === 'UTILITY') {
-        const invalidParameter = (templateBodyParameters || [messageText])
-            .map(getUtilityTemplateParameterValidationError)
-            .find((validationError): validationError is string => Boolean(validationError));
-        if (invalidParameter) {
-            throw new Error(invalidParameter);
-        }
-
-        // Utility message with template - no time window restrictions
-        const template = templateName || DEFAULT_UTILITY_TEMPLATE;
-        const templatePayload: Record<string, unknown> = {
-            name: template,
-            language: { code: templateLanguage }
-        };
-        const components: Array<Record<string, unknown>> = [];
-
-        if (templateMediaHeader) {
-        components.push({
-            type: 'header',
-            parameters: [
-                {
-                    type: templateMediaHeader.type,
-                    url: templateMediaHeader.url
-                }
-            ]
-        });
-        }
-
-        if (Array.isArray(templateBodyParameters) && templateBodyParameters.length > 0) {
-            // Use explicitly provided body parameters (string array)
-            components.push({
-                type: 'body',
-                parameters: templateBodyParameters.map((text) => ({
-                    type: 'text',
-                    text
-                }))
-            });
-        } else if (!Array.isArray(templateBodyParameters)) {
-            // Fallback: use messageText as single parameter (only when no explicit params provided)
-            components.push({
-                type: 'body',
-                parameters: [
-                    { type: 'text', text: messageText }
-                ]
-            });
-        }
-        // When templateBodyParameters is an empty array, omit components entirely
-        // (template has no variable parameters)
-        if (components.length > 0) {
-            templatePayload.components = components;
-        }
-
-        bodyPayload = {
-            recipient: { id: recipientPsid },
-            messaging_type: 'UTILITY',
-            message: {
-                template: templatePayload
-            }
-        };
+        const message = utilityMessageJson(messageText, templateName || DEFAULT_UTILITY_TEMPLATE,
+            templateLanguage, templateBodyParameters, templateMediaHeader);
+        const recipient = JSON.stringify({ id: recipientPsid });
+        bodyPayload = `{"recipient":${recipient},"messaging_type":"UTILITY","message":${message}}`;
     } else if (messagingType === 'HUMAN_AGENT') {
         // HUMAN_AGENT tag - allows messaging within 7-day window
         bodyPayload = {
@@ -594,7 +568,8 @@ export async function sendMessage(
     // lifetime and prevent its completed recipient statuses from being saved.
     const { response, body: result } = await fetchFacebookJson(
         `${FACEBOOK_GRAPH_URL}/me/messages?access_token=${pageAccessToken}`,
-        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bodyPayload) },
+        { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: typeof bodyPayload === 'string' ? bodyPayload : JSON.stringify(bodyPayload) },
         FACEBOOK_SEND_TIMEOUT_MS,
         `Facebook send timed out after ${FACEBOOK_SEND_TIMEOUT_MS / 1000} seconds`,
         undefined, () => waitForFacebookSendSlot(pageId, templateMediaHeader?.type === 'video')

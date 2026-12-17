@@ -17,6 +17,23 @@ afterEach(() => {
 });
 
 describe('complete Facebook send deadlines', () => {
+    it('reuses only static template content and keeps recipients, languages and media isolated', async () => {
+        const transport = vi.fn().mockResolvedValue(createJsonResponse(true, { message_id: 'ok' }));
+        vi.stubGlobal('fetch', transport);
+        const params = ['Hello "world"\nline 2'];
+        Object.freeze(params);
+        for (const id of ['one', 'two"\\', 'three']) {
+            await sendMessage('page', 'token', id, params[0], 'UTILITY', 'notice', id === 'three' ? 'fr_FR' : 'en_US',
+                params, undefined, id === 'three' ? { type: 'image', url: 'https://test.invalid/p.jpg' } : undefined);
+        }
+        const requests = transport.mock.calls.map(call => JSON.parse(call[1].body));
+        expect(requests.map(request => request.recipient.id)).toEqual(['one', 'two"\\', 'three']);
+        expect(requests[0].message).toEqual(requests[1].message);
+        expect(requests[0].message.template.components[0].parameters[0].text).toBe(params[0]);
+        expect(requests[2].message.template.language.code).toBe('fr_FR');
+        expect(requests[2].message.template.components[0].type).toBe('header');
+    });
+
     it.each([true, false])('preserves Meta is_transient=%s even on HTTP 400', async isTransient => {
         vi.stubGlobal('fetch', vi.fn().mockResolvedValue(createJsonResponse(false, {
             error: { message: 'Provider processing failed', code: 100, is_transient: isTransient }

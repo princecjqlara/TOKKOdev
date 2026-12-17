@@ -1,9 +1,17 @@
+import { prepareInBrowser } from './browser-worker-client';
+
 // Only retry the specific no-write preview response, never an ambiguous failure.
 export async function postReviewedCampaign(url: string, body: Record<string, unknown>, review: boolean) {
-    const send = (confirmed?: number) => fetch(url, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...body, reviewUnavailable: review, confirmedUnavailable: confirmed })
-    });
+    const send = async (confirmed?: number) => {
+        const payload = { ...body, reviewUnavailable: review, confirmedUnavailable: confirmed };
+        const selection = body.selection as { contactIds?: string[]; excludedContactIds?: string[] } | undefined;
+        const ids = selection?.contactIds || selection?.excludedContactIds;
+        const prepared = ids && ids.length >= 5000 ? await prepareInBrowser({ kind: 'campaign', body: payload }) : null;
+        return fetch(url, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: typeof prepared === 'string' ? prepared : JSON.stringify(payload)
+        });
+    };
     const response = await send();
     if (!review || response.status !== 409) return response;
     const prompt = await response.clone().json().catch(() => null);

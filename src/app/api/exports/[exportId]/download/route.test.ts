@@ -50,11 +50,14 @@ function createSupabaseMock(job: Record<string, unknown> | null) {
         const index = Number(path.match(/chunk-(\d+)\.csv$/)?.[1]);
         return { data: new Blob([chunks[index]]), error: null };
     });
+    const createSignedUrls = vi.fn(async (paths: string[]) => ({
+        data: paths.map(path => ({ path, signedUrl: 'https://storage.test/' + path })).reverse()
+    }));
     const supabase = {
         from: vi.fn(() => builder),
-        storage: { from: vi.fn(() => ({ download })) }
+        storage: { from: vi.fn(() => ({ download, createSignedUrls })) }
     };
-    return { supabase, download };
+    return { supabase, download, createSignedUrls };
 }
 
 describe('GET /api/exports/[exportId]/download', () => {
@@ -62,6 +65,27 @@ describe('GET /api/exports/[exportId]/download', () => {
         vi.clearAllMocks();
         mocks.getSessionFromRequest.mockResolvedValue({ user: { id: 'user_1' } });
         mocks.userHasPageAccess.mockResolvedValue(true);
+    });
+
+    it('only signs authorized completed files, in order, with a bounded lifetime', async () => {
+        const manifest = () => GET(new Request(request().url + '?manifest=1') as NextRequest, context());
+        const job = { status: 'completed', page_id: 'p', storage_prefix: 'owner/job_1', chunk_count: 2,
+            expires_at: new Date(Date.now() + 40000).toISOString() };
+        const { supabase, download, createSignedUrls } = createSupabaseMock(job);
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        mocks.userHasPageAccess.mockResolvedValueOnce(false);
+        expect((await manifest()).status).toBe(404);
+        job.chunk_count = 100;
+        expect((await manifest()).status).toBe(204);
+        job.chunk_count = 2;
+        expect(createSignedUrls).not.toHaveBeenCalled();
+        const response = await manifest();
+        expect(response.headers.get('cache-control')).toContain('no-store');
+        expect((await response.json()).urls).toEqual([
+            'https://storage.test/owner/job_1/chunk-000000.csv', 'https://storage.test/owner/job_1/chunk-000001.csv'
+        ]);
+        expect((createSignedUrls.mock.calls[0] as unknown[])[1]).toBeLessThanOrEqual(35);
+        expect(download).not.toHaveBeenCalled();
     });
 
     it('lets another authorized Page member stream every stored chunk', async () => {

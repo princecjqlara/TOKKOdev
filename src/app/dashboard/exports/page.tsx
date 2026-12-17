@@ -1,6 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { prepareInBrowser } from '@/lib/browser-worker-client';
 import { isExportExpired } from '@/lib/export-retention';
 import {
     AlertCircle,
@@ -68,6 +69,32 @@ export default function ExportsPage() {
     const [refreshing, setRefreshing] = useState(false);
     const [retryingId, setRetryingId] = useState('');
     const [error, setError] = useState('');
+    const [preparing, setPreparing] = useState('');
+    const activeDownload = useRef<AbortController | null>(null);
+    useEffect(() => () => activeDownload.current?.abort(), []);
+
+    const download = async (job: ExportJob, path: string) => {
+        if (activeDownload.current) return;
+        const controller = new AbortController();
+        activeDownload.current = controller;
+        setPreparing(job.id);
+        try {
+            const result = await prepareInBrowser({ kind: 'export', path }, controller.signal);
+            if (controller.signal.aborted) return;
+            if (isExportExpired(job.expires_at)) return setError('This export has expired.');
+            if (!(result instanceof Blob)) return window.location.assign(path);
+            const link = document.createElement('a');
+            link.download = job.filename;
+            link.href = URL.createObjectURL(result);
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+        } finally {
+            activeDownload.current = null;
+            if (!controller.signal.aborted) setPreparing('');
+        }
+    };
 
     const fetchJobs = useCallback(async (quiet = false) => {
         if (!quiet) setRefreshing(true);
@@ -238,9 +265,16 @@ export default function ExportsPage() {
 
                                     <div className="flex lg:flex-col gap-2 flex-shrink-0">
                                         {job.status === 'completed' && !expired && (
-                                            <a href={`/api/exports/${job.id}/download`} className="btn-wireframe">
+                                            <a href={`/api/exports/${job.id}/download`} className="btn-wireframe"
+                                                aria-disabled={!!preparing}
+                                                onClick={event => {
+                                                    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey ||
+                                                        typeof Worker === 'undefined' || typeof DecompressionStream === 'undefined') return;
+                                                    event.preventDefault();
+                                                    void download(job, event.currentTarget.pathname);
+                                                }}>
                                                 <Download className="w-4 h-4 mr-2" />
-                                                Download CSV
+                                                {preparing === job.id ? 'Preparing CSV…' : 'Download CSV'}
                                             </a>
                                         )}
                                         {job.status === 'failed' && !expired && (

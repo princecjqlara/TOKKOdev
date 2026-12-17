@@ -620,6 +620,43 @@ describe('sendCampaignById', () => {
         expect(vi.getTimerCount()).toBe(0);
     });
 
+    it('hands off a paced browser queue only after Page authorization and without overrides', async () => {
+        vi.stubEnv('VERCEL', '1');
+        vi.stubEnv('SUPABASE_URL', paceOrigin);
+        vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'mock-key'.repeat(5));
+        const db = createSupabaseMock('sending', { remainingPendingCount: 1000, deliveryBusy: true });
+        const campaignId = '11111111-1111-4111-8111-111111111111';
+        db.campaignRecord.id = campaignId;
+        Object.assign(db.campaignRecord.pages, { campaign_delivery_rate_strikes: 3 });
+        const fetch = vi.fn(async (url: string) => new Response(null, {
+            status: 202, headers: { 'x-tokko-worker': url.split('/').pop()! }
+        }));
+        vi.stubGlobal('fetch', fetch);
+        const options = { campaignId, userId: 'user', backgroundOnly: true, supabase: db as never };
+        try {
+            db.userPageSingle.mockResolvedValueOnce({ data: null, error: null });
+            expect((await sendCampaignById(options)).status).toBe(403);
+            expect(fetch).not.toHaveBeenCalled();
+            expect((await sendCampaignById(options)).body).toMatchObject({ queued: true, processed: 0 });
+            expect(db.rpc).not.toHaveBeenCalled();
+            expect(fetch).toHaveBeenCalledOnce();
+            await sendCampaignById({ ...options, sendBatchSize: 1 });
+            expect(fetch).toHaveBeenCalledOnce();
+            expect(db.rpc).toHaveBeenCalled();
+            expect(sendMessage).not.toHaveBeenCalled();
+        } finally { vi.unstubAllGlobals(); }
+    });
+
+    it('keeps personalized recipients separate when static messages are shared', async () => {
+        const db = createSupabaseMock('sending', { messageText: 'Hi {first_name}', recipients:
+            ['Alex Rivera', 'Sam Jordan'].map((name, i) => ({
+                id: 'r' + i, contact_id: 'c' + i, contacts: { psid: 'p' + i, name }
+            })) });
+        vi.mocked(sendMessage).mockResolvedValue({ message_id: 'accepted' });
+        await sendCampaignById({ campaignId: 'campaign_1', supabase: db as never });
+        expect(vi.mocked(sendMessage).mock.calls.map(call => call[3])).toEqual(['Hi Alex', 'Hi Sam']);
+    });
+
     it.each([undefined,'user_1'])('hands off a saved large campaign after access checks (user %s)', async userId => {
         const config = { url:'https://worker.example/v1/bulk', key:'test-only-'.repeat(5) };
         vi.stubEnv('VERCEL','1');

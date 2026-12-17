@@ -2,6 +2,7 @@
 
 import { ReviewUnavailable } from '@/components/ReviewUnavailable';
 import { postReviewedCampaign } from '@/lib/review-bulk-audience';
+import { replaceTemplateVariables } from '@/lib/placeholders';
 import { useSession } from 'next-auth/react';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, useCallback, useRef } from 'react';
@@ -26,6 +27,7 @@ import Pagination from '@/components/Pagination';
 import Modal from '@/components/Modal';
 import { Contact, Tag as TagType, Page, PaginatedResponse } from '@/types';
 import {
+    getUtilityTemplateParameterValidationError,
     isRetryableSendError,
     mergeSendErrors,
     SendError,
@@ -949,6 +951,12 @@ export default function ContactsPage() {
     const handleTrackedBulkMessage = async () => {
         if (getSelectionCount() === 0 || !selectedPageId) return;
         if (bulkDeliveryMode === 'now' && !messagePart1.trim()) return;
+        if (bulkDeliveryMode === 'now' && (envelopeWrapper !== 'none' || mediaTemplateRequiredForBulk)) {
+            const error = getUtilityTemplateParameterValidationError(
+                [messagePart1.trim(), messagePart2.trim()].filter(Boolean).join('\n\n')
+            );
+            if (error) { alert(error); return; }
+        }
 
         const {
             buttons: normalizedMessageButtons,
@@ -3251,6 +3259,16 @@ export default function ContactsPage() {
                             </div>
                         )}
                     </div>
+                    {bulkDeliveryMode === 'now' && messageText.includes('{') && (
+                        <div className="text-sm break-words">
+                            <b>Preview for Alex Rivera</b>
+                            {[messagePart1, messagePart2].filter(Boolean).map((part, index) => (
+                                <p className="whitespace-pre-wrap" key={index}>{replaceTemplateVariables(part, {
+                                    name: 'Alex Rivera', id: '', psid: '', page_id: '', last_interaction_at: null
+                                })}</p>
+                            ))}
+                        </div>
+                    )}
                     {/* Button Card Section */}
                     <div className="border border-gray-300 p-3 rounded">
                         {bulkDeliveryMode === 'best_time_next_day' ? (

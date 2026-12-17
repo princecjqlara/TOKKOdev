@@ -40,6 +40,7 @@ export async function runCampaignDelivery(
 ): Promise<CampaignDeliveryResponse> {
     let progress: CampaignDeliveryResponse = { ...options.initial };
     let backgroundOnly = options.initial?.queued === true;
+    let checkProgress = false;
     let failures = 0;
     const savedRetryAt = Date.parse(progress.nextAttemptAt || '');
     let delayMs = backgroundOnly && savedRetryAt > Date.now() ? savedRetryAt - Date.now() : 0;
@@ -73,7 +74,9 @@ export async function runCampaignDelivery(
         if (options.signal?.aborted) throw abortError();
         try {
             const { response, data } = await requestWithTimeout(async signal => {
-                const response = await fetch(`/api/campaigns/${campaignId}/send`, {
+                const snapshot = checkProgress
+                    ? await fetch(`/api/campaigns/${campaignId}/progress`, { signal, cache: 'no-store' }) : null;
+                const response = snapshot && snapshot.status !== 204 ? snapshot : await fetch(`/api/campaigns/${campaignId}/send`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     signal,
@@ -90,6 +93,7 @@ export async function runCampaignDelivery(
             }, CAMPAIGN_DELIVERY_REQUEST_TIMEOUT_MS, 'Campaign delivery request timed out.', options.signal);
 
             if (data?.queued === true || data?.partial === true) backgroundOnly = true;
+            checkProgress = response.ok && data?.success === true && data.queued === true;
             const temporary = data?.retryable !== false && (data?.retryable === true || response.status === 408 ||
                 response.status === 429 || response.status >= 500 || response.ok && typeof data?.success !== 'boolean');
             if (!temporary && (!response.ok || !data || typeof data !== 'object' || typeof data.success !== 'boolean')) {

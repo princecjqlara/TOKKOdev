@@ -1,3 +1,5 @@
+import { prepareInBrowser } from './browser-worker-client';
+
 const LOCAL_IMAGE_URL_PATTERN = /^data:image\//i;
 
 export function isBrowserLocalImageUrl(value: string): boolean {
@@ -7,7 +9,9 @@ export function isBrowserLocalImageUrl(value: string): boolean {
 export async function uploadImageHeader(file: Blob, pageId: string, fileName = 'photo-header'): Promise<string> {
     const formData = new FormData();
     formData.set('pageId', pageId);
-    formData.set('file', file, fileName);
+    const photo = file.type === 'image/jpeg' && file.size >= 512 * 1024 && file.size <= 3 * 1024 * 1024
+        ? await prepareInBrowser({ kind: 'photo', file }) : null;
+    formData.set('file', photo instanceof Blob ? photo : file, fileName);
 
     const response = await fetch('/api/media/photo-header', {
         method: 'POST',

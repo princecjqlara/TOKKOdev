@@ -258,17 +258,19 @@ async function sendCampaignByIdImplementation({
         }
 
         const linkedPage = Array.isArray(campaign.pages) ? campaign.pages[0] : campaign.pages;
-        const canDelegate = backgroundOnly && !userId && !dueAt && !allowScheduled &&
+        // A signed handoff can only replay the saved campaign, never transient browser overrides.
+        const browserDefaults = !templateMediaHeader && !templateMediaHeaders && !delayBetweenBatchesMs &&
+            sendBatchSize === MAX_PAGE_DELIVERY_CONCURRENCY && maxRecipientsPerRun === undefined;
+        const canDelegate = backgroundOnly && (!userId || browserDefaults) && !dueAt && !allowScheduled &&
             eligibleForPacedWorker(campaign, linkedPage?.campaign_delivery_rate_strikes);
-        if (workerRevision !== undefined && (!canDelegate || campaign.updated_at !== workerRevision)) {
+        if (workerRevision !== undefined && (userId || !canDelegate || campaign.updated_at !== workerRevision)) {
             return { status: 200, body: { success: true, skipped: true, processed: 0 } };
         }
         const bulkConfig = process.env.VERCEL === '1' && bulkRevision === undefined && workerRevision === undefined
             ? bulkWorkerConfig() : undefined;
         const bulkEligible = (bulkRevision !== undefined || bulkConfig !== undefined) &&
-            backgroundOnly && !dueAt && !allowScheduled && !templateMediaHeader && !templateMediaHeaders &&
-            !delayBetweenBatchesMs && sendBatchSize === MAX_PAGE_DELIVERY_CONCURRENCY &&
-            maxRecipientsPerRun === undefined && eligibleForBulkWorker(campaign, linkedPage?.campaign_delivery_rate_strikes);
+            backgroundOnly && !dueAt && !allowScheduled && browserDefaults &&
+            eligibleForBulkWorker(campaign, linkedPage?.campaign_delivery_rate_strikes);
         if (bulkRevision !== undefined && (userId || !bulkEligible || campaign.updated_at !== bulkRevision)) {
             return { status: 200, body: { success: true, skipped: true, processed: 0 } };
         }
@@ -616,9 +618,12 @@ async function sendCampaignByIdImplementation({
                 ? Math.max(1, Math.floor(maxRecipientsPerRun))
                 : Number.MAX_SAFE_INTEGER;
         const useAiMessages = campaign.use_ai_message || campaign.is_loop;
+        const needsPersonalization = (useAiMessages && campaign.ai_prompt) ||
+            campaignMessageParts.some(part => part.text.includes('{'));
         // Template arity is constant across recipients. Normalize each distinct
         // template once, including media suffixes, before looking up its definition.
         const arities = new Map<string, number>();
+        const staticParameters = new Map<number, string[]>();
         const templateArity = (name: string) => {
             const cached = arities.get(name);
             if (cached !== undefined) return cached;
@@ -698,36 +703,29 @@ async function sendCampaignByIdImplementation({
                 try {
                     let messagesToSend = campaignMessageParts;
 
-                    const normalizedContactName = normalizeContactName(recipient.contact_name);
-                    const placeholderContact = {
-                        id: recipient.contact_id,
-                        psid: recipient.contact_psid,
-                        page_id: campaign.page_id,
-                        name: normalizedContactName,
-                        last_interaction_at: null
-                    };
-
-                    if (useAiMessages && campaign.ai_prompt) {
-                        try {
-                            const messages = await getPersonalizationHistory(
-                                page.fb_page_id, recipient.contact_psid, page.access_token
-                            );
-                            const messageToSend = await generatePersonalizedMessage(
-                                campaign.ai_prompt,
-                                normalizedContactName || 'Friend',
-                                messages,
-                                page.fb_page_id
-                            );
-                            messagesToSend = [{ text: messageToSend }];
-                        } catch {
-                            console.warn('[AI] Using the campaign template fallback');
-                            messagesToSend = [{ text: replaceTemplateVariables(campaign.ai_prompt, placeholderContact) }];
+                    if (needsPersonalization) {
+                        const placeholderContact = {
+                            id: recipient.contact_id, psid: recipient.contact_psid, page_id: campaign.page_id,
+                            name: normalizeContactName(recipient.contact_name), last_interaction_at: null
+                        };
+                        if (useAiMessages && campaign.ai_prompt) {
+                            try {
+                                const messages = await getPersonalizationHistory(
+                                    page.fb_page_id, recipient.contact_psid, page.access_token
+                                );
+                                const text = await generatePersonalizedMessage(
+                                    campaign.ai_prompt, placeholderContact.name || 'Friend', messages, page.fb_page_id
+                                );
+                                messagesToSend = [{ text }];
+                            } catch {
+                                console.warn('[AI] Using the campaign template fallback');
+                                messagesToSend = [{ text: replaceTemplateVariables(campaign.ai_prompt, placeholderContact) }];
+                            }
+                        } else {
+                            messagesToSend = campaignMessageParts.map(message => ({
+                                ...message, text: replaceTemplateVariables(message.text, placeholderContact)
+                            }));
                         }
-                    } else {
-                        messagesToSend = messagesToSend.map((message) => ({
-                            ...message,
-                            text: replaceTemplateVariables(message.text, placeholderContact)
-                        }));
                     }
 
                     if (messagesToSend.length === 0) {
@@ -743,12 +741,13 @@ async function sendCampaignByIdImplementation({
                         const templateLanguage = messagePart.templateLanguage || campaign.template_language || 'en_US';
                         const useTemplate = !!templateName;
                         const messagingType = useTemplate ? 'UTILITY' : 'HUMAN_AGENT';
-                        let bodyParameters: string[] | undefined;
-                        if (useTemplate) {
-                            if (templateArity(templateName!) === 2) {
-                                bodyParameters = [messageToSend, 'Thank you for your attention.'];
-                            } else {
-                                bodyParameters = [messageToSend];
+                        let bodyParameters = staticParameters.get(messageIndex);
+                        if (templateName && !bodyParameters) {
+                            bodyParameters = templateArity(templateName) === 2
+                                ? [messageToSend, 'Thank you for your attention.'] : [messageToSend];
+                            if (!needsPersonalization) {
+                                Object.freeze(bodyParameters);
+                                staticParameters.set(messageIndex, bodyParameters);
                             }
                         }
 

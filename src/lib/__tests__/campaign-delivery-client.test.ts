@@ -132,7 +132,8 @@ describe('automatic bulk delivery continuation', () => {
         await vi.runAllTimersAsync();
         expect(await pending).toMatchObject(done);
         expect(fetch).toHaveBeenCalledTimes(2);
-        expect(JSON.parse(fetch.mock.calls[1][1].body).backgroundOnly).toBe(true);
+        expect(fetch.mock.calls[1][0]).toBe('/api/campaigns/saved/progress');
+        expect(fetch.mock.calls[1][1].body).toBeUndefined();
     });
 
     it('does not exponentially back off when successful requests keep waiting for a healthy worker', async () => {
@@ -150,13 +151,16 @@ describe('automatic bulk delivery continuation', () => {
 
     it('honors a manual Stop after a temporary failure', async () => {
         const fetch = vi.fn().mockResolvedValueOnce(Response.json({ ...slice, queued: true, retryable: true }))
+            .mockResolvedValueOnce(new Response(null, { status: 204 }))
             .mockResolvedValue(Response.json({ success: true, paused: true, retryable: false, remaining: 1 }));
         vi.stubGlobal('fetch', fetch);
         const pending = runCampaignDelivery('saved');
         await vi.runAllTimersAsync();
         expect(await pending).toMatchObject({ paused: true, retryable: false, remaining: 1 });
-        expect(fetch).toHaveBeenCalledTimes(2);
-        expect(JSON.parse(fetch.mock.calls[1][1].body).backgroundOnly).toBe(true);
+        expect(fetch).toHaveBeenCalledTimes(3);
+        expect(fetch.mock.calls[1][0]).toBe('/api/campaigns/saved/progress');
+        expect(fetch.mock.calls[2][0]).toBe('/api/campaigns/saved/send');
+        expect(JSON.parse(fetch.mock.calls[2][1].body).backgroundOnly).toBe(true);
     });
 
     it('immediately cancels a long cooldown wait when the user stops delivery', async () => {
