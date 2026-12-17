@@ -8,11 +8,11 @@ The worker tries up to 64 recipients with a 70-second processing budget, includi
 
 ## Release and rollback
 
-Run the environment checks from the maintained checkout. Run the release tests and type check. Build from the same commit and SDK lockfile as the Vercel release. The generated entrypoint lives in the ignored staging directory. Deploy only that named function. The gateway JWT check is replaced by the mandatory signed request check in this handler. Never deploy an unsigned implementation.
+Run the environment checks from the maintained checkout. Run the release tests and type check. Build from the same commit and SDK lockfile as the Vercel release. The three worker entrypoints live in the ignored staging directory. They run the same code with separate endpoint signatures. Only an explicit 409 from the expected worker permits dispatch to the next one. This handles overlapping Pages and isolates nearing retirement. All attempts share one five-second deadline. The gateway JWT check is replaced by the mandatory signed request check in this handler. Never deploy an unsigned implementation.
 
 ```powershell
 node scripts/build-paced-worker.mjs
-supabase functions deploy tokko-paced-v1 --remote=ucirfbweulbvjxmvtiox --use-api --workdir .vercel/edge --no-verify-jwt
+supabase functions deploy tokko-paced-v1 tokko-paced-b-v1 tokko-paced-c-v1 --remote=ucirfbweulbvjxmvtiox --use-api --workdir .vercel/edge --no-verify-jwt
 ```
 
 For verification use only the GET operation. Unsigned requests must return 401. A signed health request from `paceHeaders(key)` reads zero campaign records and returns 204. Never use a delivery POST to test. Verify normal scheduler activity, receipt counts, Page leases and function errors. When changing the sender, deploy a compatible worker before the application. Version the endpoint for incompatible changes.

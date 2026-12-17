@@ -3,22 +3,23 @@ import deployment from '../../config/deployment.json';
 import { parseCampaignMessageParts } from './campaign-message-sequence';
 
 export const paceOrigin = `https://${deployment.databaseProject}.supabase.co`;
-export const paceFunction = 'tokko-paced-v1';
-const endpoint = `${paceOrigin}/functions/v1/${paceFunction}`;
+export const paceWorkers = ['tokko-paced-v1', 'tokko-paced-b-v1', 'tokko-paced-c-v1'] as const;
+type WorkerName = typeof paceWorkers[number];
+const endpoint = (worker: WorkerName) => `${paceOrigin}/functions/v1/${worker}`;
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 type Revision = { id: string; updated: string };
 
 // Never forward a Page token, message, recipient, or reusable authentication key.
 // Bind the request to one revision. The receiver re-reads it before acquisition.
-function signature(key: string, timestamp: string, revision?: Revision) {
+function signature(key: string, timestamp: string, worker: WorkerName, revision?: Revision) {
     return createHmac('sha256', key).update(JSON.stringify([
-        endpoint, timestamp, revision ? 'deliver' : 'health', revision?.id, revision?.updated
+        endpoint(worker), timestamp, revision ? 'deliver' : 'health', revision?.id, revision?.updated
     ])).digest('hex');
 }
 
-export function paceHeaders(key: string, revision?: Revision) {
+export function paceHeaders(key: string, revision?: Revision, worker: WorkerName = paceWorkers[0]) {
     const timestamp = String(Date.now());
-    const headers = new Headers({ 'x-tokko-issued': timestamp, 'x-tokko-proof': signature(key, timestamp, revision) });
+    const headers = new Headers({ 'x-tokko-issued': timestamp, 'x-tokko-proof': signature(key, timestamp, worker, revision) });
     if (revision) {
         headers.set('x-tokko-campaign', revision.id);
         headers.set('x-tokko-revision', revision.updated);
@@ -26,7 +27,7 @@ export function paceHeaders(key: string, revision?: Revision) {
     return headers;
 }
 
-export function verifyPaceRequest(request: Request, keys: string[]) {
+export function verifyPaceRequest(request: Request, keys: string[], worker: WorkerName = paceWorkers[0]) {
     const timestamp = request.headers.get('x-tokko-issued') || '';
     const proof = request.headers.get('x-tokko-proof') || '';
     if (!/^\d{13}$/.test(timestamp) || Math.abs(Date.now() - Number(timestamp)) > 30_000 ||
@@ -37,7 +38,7 @@ export function verifyPaceRequest(request: Request, keys: string[]) {
     if (revision ? !uuid.test(revision.id) || revision.updated.length > 48 ||
         !Number.isFinite(Date.parse(revision.updated)) : request.method !== 'GET') return null;
     const key = keys.find(k => typeof k === 'string' && k.length >= 32 &&
-        timingSafeEqual(Buffer.from(proof, 'hex'), Buffer.from(signature(k, timestamp, revision), 'hex')));
+        timingSafeEqual(Buffer.from(proof, 'hex'), Buffer.from(signature(k, timestamp, worker, revision), 'hex')));
     return key ? { key, revision } : null;
 }
 
@@ -57,11 +58,18 @@ export async function dispatchPacedCampaign(revision: Revision): Promise<'accept
     const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
     if (!key || process.env.SUPABASE_URL !== paceOrigin || process.env.TOKKO_PACED_WORKER_DISABLED === 'true') return 'local';
     try {
-        const response = await fetch(endpoint, { method: 'POST', headers: paceHeaders(key, revision),
-            signal: AbortSignal.timeout(5000), cache: 'no-store', redirect: 'error' });
-        await response.body?.cancel();
-        if (response.status === 202 && response.headers.get('x-tokko-worker') === paceFunction) return 'accepted';
-        if ([401, 403, 404, 409, 429, 503].includes(response.status)) return 'local';
+        const signal = AbortSignal.timeout(5000);
+        for (const worker of paceWorkers) {
+            const response = await fetch(endpoint(worker), { method: 'POST', headers: paceHeaders(key, revision, worker),
+                signal, cache: 'no-store', redirect: 'error' });
+            await response.body?.cancel();
+            const identified = response.headers.get('x-tokko-worker') === worker;
+            if (response.status === 202 && identified) return 'accepted';
+            // Only our explicit pre-acceptance busy reply permits another dispatch.
+            if (response.status === 409 && identified) continue;
+            return [401, 403, 404, 429, 503].includes(response.status) ? 'local' : 'unknown';
+        }
+        return 'local';
     } catch { /* An acknowledgement can be lost after the other worker has started. */ }
     return 'unknown';
 }

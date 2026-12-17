@@ -32,6 +32,22 @@ describe('paced delivery handoff',()=>{
             expect(eligibleForPacedWorker({...campaign,...change},5)).toBe(false);
         }
     });
+    it('tries a separately signed worker only on a confirmed busy response', async()=>{
+        vi.stubEnv('SUPABASE_URL',paceOrigin);
+        vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY',key);
+        const send=vi.fn().mockResolvedValueOnce(new Response(null,{status:409,headers:{'x-tokko-worker':'tokko-paced-v1'}}))
+            .mockResolvedValueOnce(new Response(null,{status:202,headers:{'x-tokko-worker':'tokko-paced-b-v1'}}))
+            .mockResolvedValueOnce(new Response(null,{status:409}));
+        vi.stubGlobal('fetch',send);
+        expect(await dispatchPacedCampaign(revision)).toBe('accepted');
+        expect(send).toHaveBeenCalledTimes(2);
+        const [url,init]=send.mock.calls[1];
+        const request = new Request(url,init);
+        expect(verifyPaceRequest(request,[key])).toBeNull();
+        expect(verifyPaceRequest(request,[key],'tokko-paced-b-v1')?.revision).toEqual(revision);
+        expect(await dispatchPacedCampaign(revision)).toBe('unknown');
+        expect(send).toHaveBeenCalledTimes(3);
+    });
     it('sends no secret or message and never retries an ambiguous acknowledgement',async()=>{
         vi.stubEnv('SUPABASE_URL',paceOrigin);
         vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY',key);

@@ -5,7 +5,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../',import.meta.url));
-const output = resolve(root,'.vercel/edge/supabase/functions/tokko-paced-v1');
+const workers = ['tokko-paced-v1','tokko-paced-b-v1','tokko-paced-c-v1'];
 const {version} = JSON.parse(await readFile(resolve(root,'node_modules/@supabase/supabase-js/package.json'),'utf8'));
 const sdk = '@supabase/supabase-js';
 const bundle = await rolldown({
@@ -23,7 +23,11 @@ try {
     if(files.length!==1 || files[0].type!=='chunk') throw Error('Unexpected chunk count');
     const code=files[0].code.replaceAll('"'+sdk+'"','"npm:'+sdk+'@'+version+'"');
     if (!code.includes('npm:'+sdk+'@'+version) || /sb_secret_[\w-]{16}|postgres(ql)?:\/\/|require\(['"]crypto/.test(code)) throw Error('Check worker bundle');
-    await mkdir(output,{recursive:true});
-    await writeFile(resolve(output,'index.ts'),code);
-    console.log('Built isolated paced worker',code.length,'bytes.');
+    if (!code.includes('TOKKO_WORKER_INDEX')) throw Error('Missing worker identity');
+    for (const [index,name] of workers.entries()) {
+        const output=resolve(root,'.vercel/edge/supabase/functions',name);
+        await mkdir(output,{recursive:true});
+        await writeFile(resolve(output,'index.ts'),code.replaceAll('TOKKO_WORKER_INDEX', String(index)));
+        console.log('Built',name,code.length,'bytes.');
+    }
 } finally {await bundle.close();}

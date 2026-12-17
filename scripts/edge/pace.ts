@@ -1,12 +1,14 @@
 import { createClient } from '@supabase/supabase-js';
 import { sendCampaignById } from '../../src/lib/campaign-send';
-import { paceFunction, paceOrigin, verifyPaceRequest } from '../../src/lib/pace-dispatch';
+import { paceWorkers, paceOrigin, verifyPaceRequest } from '../../src/lib/pace-dispatch';
 
 declare const Deno: {
     env: { get(name: string): string | undefined };
     serve(fn: (request: Request) => Promise<Response>): void;
 };
 declare const EdgeRuntime: { waitUntil(job: Promise<void>): void };
+declare const TOKKO_WORKER_INDEX: number;
+const paceFunction = paceWorkers[TOKKO_WORKER_INDEX];
 
 const origin = Deno.env.get('SUPABASE_URL');
 const keys = Object.values<string>(JSON.parse(Deno.env.get('SUPABASE_SECRET_KEYS') || '{}'));
@@ -17,7 +19,7 @@ let busy = false;
 
 Deno.serve(async request => {
     if (origin !== paceOrigin) return response(503);
-    const auth = verifyPaceRequest(request, keys);
+    const auth = verifyPaceRequest(request, keys, paceFunction);
     if (!auth) return response(401);
     const supabase = createClient(origin, auth.key, {
         auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
