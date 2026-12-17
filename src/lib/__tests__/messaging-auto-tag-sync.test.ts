@@ -24,6 +24,22 @@ function fixture() {
 }
 
 describe('Page-scoped contact reuse', () => {
+    it('keeps tag-only stage echoes separate from ordered, timestamped inquiry events', async () => {
+        const f = fixture();
+        const at = '2026-12-17T02:00:00Z';
+        expect(await f.tagger('person', [
+            { from: { id: 'fb-page' }, message: 'Lead stage set to Lost' },
+            { id: 'stage', from: { id: 'fb-page' }, message: 'Lead stage set to Converted', created_time: at },
+            { id: 'in', from: { id: 'person' }, message: 'Lead stage set to Qualified', created_time: '2026-12-17T09:59:59+08:00' },
+            { id: 'reply', from: { id: 'fb-page' }, message: 'reply', created_time: at },
+        ])).toBe(true);
+        expect(f.db.rpc.mock.calls[0][1].p_events).toMatchObject([
+            { message_id: 'in', kind: 'inbound' },
+            { message_id: 'stage', kind: 'stage', stage: 'converted' },
+            { message_id: 'reply', kind: 'outbound' }
+        ]);
+        expect(f.assignments).toEqual(['lost', 'converted'].map(tag_id => ({ contact_id: 'contact', tag_id })));
+    });
     it('keeps at most ten tag writes in flight and isolates a failed assignment', async () => {
         const f = fixture();
         const original = f.db.from.getMockImplementation();

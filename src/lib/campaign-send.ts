@@ -2,7 +2,7 @@ import { traceFunction, traceProgress } from './operation-telemetry';
 import { generatePersonalizedMessage } from './ai';
 import { parseCampaignMessageParts } from './campaign-message-sequence';
 import { getPersonalizationHistory, sendMessage, getPageTemplates, takeThreadControl } from './facebook';
-import { getBaseTemplateName, ALL_UTILITY_TEMPLATES as TEMPLATE_DEFS } from './facebook-templates';
+import { templateParameterCount } from './template-parameters';
 import { normalizeContactName } from './contact-names';
 import { replaceTemplateVariables } from './placeholders';
 import {
@@ -596,8 +596,7 @@ async function sendCampaignByIdImplementation({
         const templateArity = (name: string) => {
             const cached = arities.get(name);
             if (cached !== undefined) return cached;
-            const base = getBaseTemplateName(name);
-            const count = TEMPLATE_DEFS.find(t => t.name === base)?.paramCount ?? 1;
+            const count = templateParameterCount(name);
             arities.set(name, count);
             return count;
         };

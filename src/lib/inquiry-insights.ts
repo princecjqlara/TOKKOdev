@@ -1,6 +1,6 @@
 import { traceFunction, traceProgress } from '@/lib/operation-telemetry';
 import { databaseRequest } from './database-request';
-import { classifyMessengerSystemMessage } from './messaging-auto-tag';
+import { classifyMessengerSystemMessage, type MessengerSystemSignal } from './messaging-auto-tag';
 
 export type InquiryEvent = {
     message_id: string;
@@ -64,17 +64,27 @@ async function captureWebhookInquiryImplementation(db: any, pageId: string, page
 async function captureSavedInquiryMessagesImplementation(db: any, page: { id: string; fb_page_id: string }, psid: string,
     messages: { id?: string; message?: string; from?: { id?: string }; created_time?: string }[],
     resolveContact?: () => Promise<{ id: string } | null>,
-    saveGroup?: (contact: string, events: InquiryEvent[]) => Promise<void>): Promise<void> {
-    const events = messages.flatMap(message => {
-        if (!message.id || !message.created_time || ![psid, page.fb_page_id].includes(message.from?.id || '')) return [];
-        const at = Date.parse(message.created_time);if (!Number.isFinite(at)) return [];
-        const parsed = inquiryEventFromWebhook(page.fb_page_id, {
-            sender: { id: message.from!.id }, recipient: { id: message.from!.id === psid ? page.fb_page_id : psid },
-            timestamp: at, message: { mid: message.id, text: message.message }
-        });
-        return parsed ? [{ ...parsed.event, collector: 'saved_history' }] : [];
-    }).sort((a, b) => String(a.occurred_at).localeCompare(String(b.occurred_at)));
-    if (!events.length || !psid || psid === page.fb_page_id) return;
+    saveGroup?: (contact: string, events: InquiryEvent[]) => Promise<void>,
+    signals?: Set<MessengerSystemSignal>): Promise<void> {
+    if (!psid || psid === page.fb_page_id) return;
+    const events: (InquiryEvent & { occurred_at: string; collector: 'saved_history' })[] = [];
+    for (const message of messages) {
+        const sender = message.from?.id;
+        const outbound = sender === page.fb_page_id;
+        if (!outbound && sender !== psid) continue;
+        // A Page stage echo can tag a recent contact even when it lacks the
+        // provider metadata required for a durable inquiry event.
+        const stage = outbound && typeof message.message === 'string' ? classifyMessengerSystemMessage(message.message) : null;
+        if (stage) signals?.add(stage);
+        if (!message.id || typeof message.id !== 'string' || !message.created_time) continue;
+        const at = Date.parse(message.created_time);
+        if (!Number.isFinite(at)) continue;
+        events.push({ message_id: message.id, kind: stage ? 'stage' : outbound ? 'outbound' : 'inbound',
+            source: 'messenger', occurred_at: new Date(at).toISOString(), time_basis: 'provider',
+            collector: 'saved_history', ...(stage ? { stage } : {}) });
+    }
+    if (!events.length) return;
+    events.sort((a, b) => a.occurred_at < b.occurred_at ? -1 : a.occurred_at > b.occurred_at ? 1 : 0);
     const contact = resolveContact ? await resolveContact() : await (async () => {
         const result = await databaseRequest<any>(db.from('contacts').select('id').eq('page_id', page.id).eq('psid', psid).maybeSingle());
         if (result.error) throw result.error;

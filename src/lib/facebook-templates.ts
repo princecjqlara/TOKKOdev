@@ -1,6 +1,8 @@
 import type { UtilityTemplate, TemplateComponent } from './facebook';
 import verifiedTemplates from './facebook-templates-approved.json';
 import { compareTemplates, isRetiredTemplate } from './facebook-template-order';
+import { getBaseTemplateName, MEDIA_TEMPLATE_NAME_PATTERN } from './template-parameters';
+export { getBaseTemplateName };
 
 // Pre-defined utility templates for sending messages outside the 7-day window.
 // Mix of 1-param and 2-param templates with varied message structures.
@@ -28,14 +30,8 @@ const MEDIA_TEMPLATE_SUFFIXES: Record<TemplateMediaType, string> = {
     video: VIDEO_MEDIA_TEMPLATE_SUFFIX
 };
 
-const MEDIA_TEMPLATE_NAME_PATTERN = /_(media|video)_v(\d+)$/;
-
 export function isMediaTemplateName(templateName: string | null | undefined): boolean {
     return typeof templateName === 'string' && MEDIA_TEMPLATE_NAME_PATTERN.test(templateName);
-}
-
-export function getBaseTemplateName(templateName: string): string {
-    return templateName.replace(MEDIA_TEMPLATE_NAME_PATTERN, '');
 }
 
 export function getTemplateMediaTypeFromName(templateName: string | null | undefined): TemplateMediaType | null {

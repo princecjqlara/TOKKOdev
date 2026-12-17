@@ -1,7 +1,7 @@
 import type { getSupabaseAdmin } from './supabase';
 import { databaseRequest } from './database-request';
 import { captureSavedInquiryMessages, type InquiryEvent } from './inquiry-insights';
-import { classifyMessengerSystemMessage, isWithinMessagingAutoTagWindow, MESSENGER_STAGE_TAG_NAMES,
+import { isWithinMessagingAutoTagWindow, MESSENGER_STAGE_TAG_NAMES,
     type MessengerLeadStage, type MessengerSystemSignal } from './messaging-auto-tag';
 
 type Database = ReturnType<typeof getSupabaseAdmin>;
@@ -59,15 +59,9 @@ export function createContactMessagingAutoTagger(db: Database, page: {
     };
 
     const applyTags = async (psid: string, messages: MessengerTagMessage[]): Promise<boolean> => {
-        await captureSavedInquiryMessages(db, page, psid, messages, () => resolveContact(psid), saveGroup);
-        if (page.messaging_auto_tag_enabled === false || !psid || psid === page.fb_page_id) return false;
         const signals = new Set<MessengerSystemSignal>();
-        for (const message of messages) {
-            if (message.from?.id !== page.fb_page_id) continue;
-            const signal = classifyMessengerSystemMessage(message.message || '');
-            if (signal) signals.add(signal);
-        }
-        if (!signals.size) return false;
+        await captureSavedInquiryMessages(db, page, psid, messages, () => resolveContact(psid), saveGroup, signals);
+        if (page.messaging_auto_tag_enabled === false || !signals.size) return false;
         // Contacts are shared by Page. Only a real recent inbound message makes
         // a contact eligible; a stage echo must never open or extend that window.
         const contact = await resolveContact(psid);

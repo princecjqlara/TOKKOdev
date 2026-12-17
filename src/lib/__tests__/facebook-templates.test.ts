@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { templateParameterCount, TWO_PARAMETER_NAMES } from '../template-parameters';
 import {
+    ALL_UTILITY_TEMPLATES,
     buildMediaTemplateVariant,
     getBaseTemplateName,
     getMediaTemplateName,
@@ -20,6 +22,15 @@ const baseTemplate: TemplateDefinition = {
 };
 
 describe('Facebook media templates', () => {
+    it('matches the compact sender lookup to the entire catalog including retired templates', () => {
+        expect([...TWO_PARAMETER_NAMES].sort()).toEqual(
+            ALL_UTILITY_TEMPLATES.filter(t => t.paramCount === 2).map(t => t.name).sort()
+        );
+        for (const suffix of ['', '_media_v2', '_video_v3']) {
+            expect(ALL_UTILITY_TEMPLATES.filter(t => templateParameterCount(t.name + suffix) !== t.paramCount)).toEqual([]);
+        }
+        expect(templateParameterCount('unknown_media_v1')).toBe(1);
+    });
     it('adds an image header without invalid text content', () => {
         const result = buildMediaTemplateVariant(baseTemplate, 'uploaded-image-handle', 'image');
 
