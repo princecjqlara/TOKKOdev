@@ -18,11 +18,13 @@ export async function accountsReady(): Promise<boolean> {
 }
 
 export async function authenticateEmail(credentials: Record<string, unknown> | undefined, ip = 'unknown') {
-    if (!await accountsReady()) throw new AccessError(503, 'Account service is temporarily unavailable.');
     let email: string;
     try { email = normalizeEmail(credentials?.email); } catch { email = ''; }
     await takeAccountRateLimit(`login-ip:${ip}`, 40, 900);
-    await takeAccountRateLimit(`login-email:${email}`, 10, 900);
+    // Keep the IP check first, then overlap independent checks. Never look up
+    // credentials before both limits and the readiness check have passed.
+    const [ready] = await Promise.all([accountsReady(), takeAccountRateLimit(`login-email:${email}`, 10, 900)]);
+    if (!ready) throw new AccessError(503, 'Account service is temporarily unavailable.');
     // Use an exact normalized comparison in SQL; PostgREST ilike patterns can
     // reinterpret unusual but valid email characters as wildcards.
     const { data: rows, error } = email ? await accountRequest(getSupabaseAdmin().rpc('tokko_email_login_record', { p_email: email })) : { data: null, error: null };

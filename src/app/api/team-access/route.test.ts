@@ -30,6 +30,29 @@ beforeEach(() => {
 });
 afterEach(() => { vi.unstubAllEnvs(); });
 describe('manager-only account and Page assignment endpoints', () => {
+    it('only lists active unassigned email accounts created by this verified parent', async () => {
+        mocks.pages.mockResolvedValue([{id: page, name: 'Page'}]);
+        const query: any = {
+            select: vi.fn(() => query), eq: vi.fn(() => query), is: vi.fn(() => query),
+            order: vi.fn().mockResolvedValue({data: [
+                {name:'Member',email:'m@example.com',expires_at:null},
+                {name:'Expired',email:'old@example.com',expires_at:'2020-01-01T00:00:00Z'}
+            ]})
+        };
+        const from = vi.fn(() => query);
+        mocks.db.mockReturnValue({from});
+        const get = () => GET(new NextRequest('https://tokko.example/api/team-access?includeUnassigned=1'));
+        const response = await get();
+        expect((await response.json()).unassigned).toEqual([{name:'Member',email:'m@example.com'}]);
+        expect(query.eq).toHaveBeenCalledWith('created_by','manager');
+        expect(query.eq).toHaveBeenCalledWith('account_kind','email');
+        expect(query.eq).toHaveBeenCalledWith('is_active',true);
+        expect(query.is).toHaveBeenCalledWith('user_pages',null);
+        expect(query.is).toHaveBeenCalledWith('facebook_id',null);
+        mocks.session.mockResolvedValueOnce({user:{id:'other',provider:'credentials'}});
+        expect((await (await get()).json()).unassigned).toBeUndefined();
+        expect(from).toHaveBeenCalledTimes(1);
+    });
     it('keeps password creation and existing-account assignment available when invitation email is unavailable', async () => {
         mocks.mailAvailable.mockReturnValue(false);
         mocks.mailConfig.mockImplementation(() => { throw new AccessError(503, 'Sender missing'); });
@@ -45,6 +68,15 @@ describe('manager-only account and Page assignment endpoints', () => {
         rpc.mockClear();
         expect((await POST(request('POST', { ...body, setupMethod: 'email' }))).status).toBe(503);
         expect(rpc).not.toHaveBeenCalled();
+    });
+    it('keeps a partial identity lookup from producing an editable Page roster', async () => {
+        const from = vi.fn((table:string) => ({select:()=>({eq:async()=>({
+            data:table === 'user_pages' ? [{user_id:account,users:null}] : [],error:null
+        })})}));
+        mocks.db.mockReturnValue({from});
+        const response = await GET(new NextRequest(`https://tokko.example/api/team-access?pageId=${page}`));
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({message:expect.stringContaining('incomplete')});
     });
     it.each([true, false])('lists the assigned members through the membership relationship when provisioning readiness is %s', async ready => {
         mocks.ready.mockResolvedValue(ready);

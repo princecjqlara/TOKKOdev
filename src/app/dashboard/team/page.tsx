@@ -37,10 +37,18 @@ function ExpiryFields({ enabled, value, disabled, preserveExisting, onChange, mo
 
 export default function TeamAccessPage() {
     const { data: session, status } = useSession();
+    if (status === 'loading') return <p>Loading team access…</p>;
+    if (session?.user.provider !== 'facebook' || session.accountType === 'subaccount') return <div className="border-2 border-black p-6"><h1 className="text-2xl font-black">Team subaccounts</h1><p className="mt-4">Your parent user creates subaccounts and assigns their Pages. Use your assigned Pages through the workspace. Original Facebook users continue with Facebook to manage their team.</p></div>;
+
+    return <TeamAccessPanel key={session.user.id} />;
+}
+
+function TeamAccessPanel() {
     const [pages, setPages] = useState<TeamPage[]>([]);
     const [pageId, setPageId] = useState('');
     const [selected, setSelected] = useState<string[]>([]);
     const [members, setMembers] = useState<Member[]>([]);
+    const [unassigned, setUnassigned] = useState<{name: string; email: string}[] | null>([]);
     const [name, setName] = useState('');
     const [email, setEmail] = useState('');
     const [setupMethod, setSetupMethod] = useState<'password' | 'email' | 'existing'>('password');
@@ -65,60 +73,71 @@ export default function TeamAccessPage() {
     const [loading, setLoading] = useState(true);
     const [membersLoading, setMembersLoading] = useState(false);
     const [membersError, setMembersError] = useState('');
+    const [pageRefresh, setPageRefresh] = useState(0);
     const [memberRefresh, setMemberRefresh] = useState(0);
     const requestId = useRef<string | null>(null);
 
-    const loadPages = useCallback(async (signal?: AbortSignal) => {
-        setLoading(true); setLoadError('');
-        try {
-            const response = await fetch('/api/team-access', { signal, cache: 'no-store' });
+    const resetRoster = useCallback(() => {
+        setMembers([]); setEditing(null);
+        setMembersLoading(true); setMembersError('');
+    }, []);
+
+    useEffect(() => {
+        const controller = new AbortController();
+        const { signal } = controller;
+        fetch('/api/team-access?includeUnassigned=1', { signal, cache: 'no-store' }).then(async response => {
             const data = await response.json();
             if (!response.ok) throw Error(data.message || 'Could not load Page access.');
-            if (signal?.aborted) return;
+            if (signal.aborted) return;
             const nextPages: TeamPage[] = data.pages || [];
+            setUnassigned(data.unassigned === null ? null : data.unassigned || []);
             const canSendEmail = Boolean(data.emailConfigured);
             setPages(nextPages); setReady(Boolean(data.ready)); setEmailConfigured(canSendEmail);
             if (!canSendEmail) setSetupMethod(previous => previous === 'email' ? 'password' : previous);
+            resetRoster();
             setPageId(previous => nextPages.some(page => page.id === previous) ? previous : nextPages[0]?.id || '');
-            setSelected(previous => {
-                const kept = previous.filter(id => nextPages.some(page => page.id === id));
-                return kept.length ? kept : nextPages.length ? [nextPages[0].id] : [];
-            });
-            requestId.current = null;
+            // Never substitute a different Page for a selection that was revoked.
+            setSelected(previous => previous.every(id => nextPages.some(page => page.id === id)) ? previous : []);
             setMemberRefresh(previous => previous + 1);
-        } catch (error) {
-            if (!signal?.aborted) { setPages([]); setLoadError(error instanceof Error ? error.message : 'Could not load Page access.'); }
-        } finally { if (!signal?.aborted) setLoading(false); }
-    }, []);
-    useEffect(() => {
-        if (status === 'loading' || session?.user.provider !== 'facebook' || session.accountType === 'subaccount') return;
-        const controller = new AbortController();
-        void loadPages(controller.signal);
+        }).catch(error => {
+            if (!signal.aborted) { setPages([]); setLoadError(error instanceof Error ? error.message : 'Could not load Page access.'); }
+        }).finally(() => { if (!signal.aborted) setLoading(false); });
         return () => controller.abort();
-    }, [status, session?.user.id, session?.user.provider, session?.accountType, loadPages]);
+    }, [resetRoster, pageRefresh]);
 
-    const loadMembers = useCallback(async (signal?: AbortSignal) => {
+    function refreshPages() {
+        setLoading(true); setLoadError('');
+        setPageRefresh(previous => previous + 1);
+    }
+
+    function switchRoster(id: string) {
+        if (id === pageId) return;
+        resetRoster();
+        setPageId(id);
+    }
+
+    function refreshRoster() {
+        resetRoster();
+        setMemberRefresh(previous => previous + 1);
+    }
+
+    useEffect(() => {
         if (!pageId) return;
-        setMembersLoading(true); setMembersError('');
-        try {
-            const response = await fetch(`/api/team-access?pageId=${encodeURIComponent(pageId)}`, { signal, cache: 'no-store' });
+        const controller = new AbortController();
+        const { signal } = controller;
+        fetch(`/api/team-access?pageId=${encodeURIComponent(pageId)}`, { signal, cache: 'no-store' }).then(async response => {
             const data = await response.json();
             if (!response.ok) throw Error(data.message || 'Could not load members.');
-            if (!signal?.aborted) setMembers(data.members || []);
-        } catch (error) {
-            if (!signal?.aborted) setMembersError(error instanceof Error ? error.message : 'Could not load members.');
-            throw error;
-        } finally { if (!signal?.aborted) setMembersLoading(false); }
-    }, [pageId]);
-    useEffect(() => {
-        setMembers([]); setEditing(null);
-        const controller = new AbortController();
-        void loadMembers(controller.signal).catch(() => {});
+            if (!signal.aborted) { setMembersError(''); setMembers(data.members || []); }
+        }).catch(error => {
+            if (!signal.aborted) { setMembers([]); setMembersError(error instanceof Error ? error.message : 'Could not load members.'); }
+        }).finally(() => { if (!signal.aborted) setMembersLoading(false); });
         return () => controller.abort();
-    }, [loadMembers, memberRefresh]);
+    }, [pageId, memberRefresh]);
 
     async function invite(event: React.FormEvent) {
         event.preventDefault(); setMessage('');
+        if (busy || !ready || !selected.length) return;
         if (setupMethod === 'password' && password !== confirmation) { setMessage('The passwords do not match.'); return; }
         setBusy(true);
         if (!requestId.current) requestId.current = crypto.randomUUID();
@@ -130,9 +149,11 @@ export default function TeamAccessPage() {
                     } : {}) }) });
             const data = await response.json(); setMessage(data.message);
             if (response.ok) {
+                setUnassigned(previous => previous?.filter(item => item.email.toLowerCase() !== email.trim().toLowerCase()) ?? null);
                 requestId.current = null; setName(''); setEmail(''); setHasExpiry(false); setExpiryDate('');
-                setPassword(''); setConfirmation('');
-                await loadMembers().catch(() => {});
+                setPassword(''); setConfirmation(''); setSelected([]);
+                if (selected.includes(pageId)) refreshRoster();
+                else switchRoster(selected[0]);
             }
         } catch { setMessage('The request could not be confirmed. Retry to safely check the same request.'); }
         finally { setBusy(false); }
@@ -142,7 +163,9 @@ export default function TeamAccessPage() {
         try {
             const response = await fetch('/api/team-access', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pageId, userId: member.id }) });
             const data = await response.json(); setMessage(data.message);
-            if (response.ok) await loadMembers().catch(() => {});
+            // Removing the final membership can put this account back in the
+            // parent's unassigned list. Reload both lists from the server.
+            if (response.ok) refreshPages();
         } catch { setMessage('Could not revoke access. Please retry.'); }
         finally { setBusy(false); }
     }
@@ -155,7 +178,7 @@ export default function TeamAccessPage() {
                     ...(editLifetimeMode === 'days' ? { lifetimeDays: Number(editLifetimeDays) } : { expiresAt: new Date(editExpiryDate).toISOString() }), deleteAfterExpiry: editDeleteAfterExpiry
                 } : { expiresAt: null, deleteAfterExpiry: false }) }) });
             const data = await response.json(); setMessage(data.message);
-            if (response.ok) { setEditing(null); await loadMembers().catch(() => {}); }
+            if (response.ok) { setEditing(null); refreshRoster(); }
         } catch { setMessage('Could not update account expiry. Please retry.'); }
         finally { setBusy(false); }
     }
@@ -167,14 +190,11 @@ export default function TeamAccessPage() {
             ? 'Set and confirm an initial password in the account form, then save. The existing Page assignments and lifetime will be preserved.'
             : 'Use Create account / assign access to resend this invitation. The current expiry will be preserved.');
     }
-    if (status === 'loading') return <p>Loading team access…</p>;
-    if (session?.user.provider !== 'facebook' || session.accountType === 'subaccount') return <div className="border-2 border-black p-6"><h1 className="text-2xl font-black">Team subaccounts</h1><p className="mt-4">Your parent user creates subaccounts and assigns their Pages. Use your assigned Pages through the workspace. Original Facebook users continue with Facebook to manage their team.</p></div>;
-
     return <div className="max-w-4xl space-y-6">
         <h1 className="text-3xl font-black">Team subaccounts</h1>
         <p>Original users admitted through Facebook Developer invitations are parent users. Create email/password subaccounts for your team and assign one or more Pages. Several subaccounts can share the same Page. Only parent users create and manage subaccounts.</p>
         <div className="flex flex-wrap gap-3">
-            <button type="button" className="btn-wireframe" disabled={busy || loading} onClick={() => void loadPages()}>Refresh Page access</button>
+            <button type="button" className="btn-wireframe" disabled={busy || loading} onClick={() => void refreshPages()}>Refresh Page access</button>
             <button type="button" className="btn-wireframe" disabled={busy} onClick={() => void signIn('facebook', { callbackUrl: facebookSignInCallback('/dashboard/team') }, { auth_type: 'rerequest', scope: FACEBOOK_PERMISSION_SCOPE })}>Reconnect Facebook</button>
             <Link className="btn-wireframe" href="/dashboard/connect">Connect or refresh a Page</Link>
         </div>
@@ -182,6 +202,17 @@ export default function TeamAccessPage() {
         {loadError && <p role="alert" className="border border-red-700 p-4 text-red-700">{loadError}</p>}
         {loading ? <p>Loading your Facebook Page access…</p> : !loadError && !pages.length ? <p>No Pages available for team administration. Connect a Page you manage, then refresh Page access.</p> : pages.length > 0 && <>
             {!ready && <p role="status" className="border border-amber-600 bg-amber-50 p-4">Team account access is awaiting administrator setup.</p>}
+            {unassigned === null && <p role="status">Could not check for accounts without Pages. Refresh Page access to retry.</p>}
+            {!!unassigned?.length && <section className="border-2 border-black p-5 space-y-3">
+                <h2 className="text-xl font-bold">Your accounts without Pages</h2>
+                <p>Choose an account, then select its Pages below. Its password and expiry stay the same.</p>
+                {unassigned.map(item => <button key={item.email} type="button" className="btn-wireframe block" disabled={busy}
+                    onClick={() => {
+                        setName(item.name); setEmail(item.email); setSetupMethod('existing'); setSelected([]);
+                        setPassword(''); setConfirmation(''); setHasExpiry(false); setExpiryDate('');
+                        requestId.current = null; setMessage('Select the Pages for this account, then choose Assign Page access.');
+                    }}>{item.name} · {item.email}</button>)}
+            </section>}
             <form onSubmit={invite} className="border-2 border-black p-6 space-y-4">
                 <h2 className="font-bold text-xl">Create or assign an account</h2>
                 <label className="block font-bold text-sm">Name<input required maxLength={100} className="input-wireframe mt-2" value={name} disabled={busy} onChange={event => { setName(event.target.value); requestId.current = null; }} /></label>
@@ -205,7 +236,7 @@ export default function TeamAccessPage() {
             </form>
             <section className="border-2 border-black p-6 space-y-4">
                 <h2 className="font-bold text-xl">Page members</h2>
-                <label className="block">Page<select className="input-wireframe mt-2" value={pageId} disabled={busy} onChange={event => setPageId(event.target.value)}>{pages.map(page => <option key={page.id} value={page.id}>{page.name}</option>)}</select></label>
+                <label className="block">Page<select className="input-wireframe mt-2" value={pageId} disabled={busy} onChange={event => switchRoster(event.target.value)}>{pages.map(page => <option key={page.id} value={page.id}>{page.name}</option>)}</select></label>
                 {membersError && <p role="alert" className="text-red-700">{membersError}</p>}
                 {membersLoading ? <p>Loading members…</p> : !membersError && !members.length && <p>No members on this Page.</p>}
                 {members.map(member => <div key={member.id} className="border-t border-gray-300 py-4 space-y-4">

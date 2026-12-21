@@ -6,6 +6,8 @@ import { accountMailConfigured, processAccountMail, requireAccountMail } from '@
 import { accountErrorResponse, accountPasswordFingerprint, AccessError, assertSameOrigin, digest, encryptMailToken, hashAccountPassword, newAccountToken, normalizeEmail, validUuid } from '@/lib/account-security';
 import { requireTeamPageAdministrator, teamAdministrationPages } from '@/lib/page-managers';
 import { subaccountLifetime } from '@/lib/subaccount-lifetime';
+import { accountHasExpired } from '@/lib/account-expiry';
+import { accountRequest } from '@/lib/account-request';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -18,17 +20,19 @@ export async function GET(request: NextRequest) {
         await takeAccountRateLimit(`team-read:${session.user.id}`, 100, 900);
         const pageId = request.nextUrl.searchParams.get('pageId');
         const db = getSupabaseAdmin();
-        const ready = await accountsReady();
         if (pageId) {
             if (!validUuid(pageId)) throw new AccessError(400, 'Choose a valid Page.');
-            await requireTeamPageAdministrator(session, [pageId]);
-            const { data, error } = await db.from('user_pages').select('user_id,grant_source,users:users!user_pages_user_id_fkey(id,name,email,is_active,account_kind,created_by,facebook_id,expires_at,delete_after_expiry)').eq('page_id', pageId);
+            const [ready] = await Promise.all([accountsReady(), requireTeamPageAdministrator(session, [pageId])]);
+            const [{ data, error }, { data: managers, error: managerError }] = await Promise.all([
+                accountRequest(db.from('user_pages').select('user_id,grant_source,users:users!user_pages_user_id_fkey(id,name,email,is_active,account_kind,created_by,facebook_id,expires_at,delete_after_expiry)').eq('page_id', pageId)),
+                accountRequest(db.from('tokko_page_managers').select('user_id').eq('page_id', pageId))
+            ]);
             if (error) throw error;
-            const { data: managers, error: managerError } = await db.from('tokko_page_managers').select('user_id').eq('page_id', pageId);
             if (managerError) throw managerError;
             const protectedIds = new Set((managers || []).map(row => row.user_id));
             return NextResponse.json({ members: (data || []).map(row => {
                 const user = Array.isArray(row.users) ? row.users[0] : row.users;
+                if (!user || user.id !== row.user_id) throw new AccessError(503, 'The Page member list is incomplete. Refresh Page access before editing.');
                 return { id: user.id, name: user.name, email: user.email, pending: !user.is_active && user.account_kind === 'invited',
                     active: Boolean(user.is_active), parent: !user.created_by && ['facebook','legacy'].includes(user.account_kind),
                     expiresAt: user.expires_at,
@@ -37,8 +41,24 @@ export async function GET(request: NextRequest) {
                     canRevoke: row.grant_source === 'delegated' && !protectedIds.has(user.id) };
             }), ready }, { headers: { 'Cache-Control': 'no-store' } });
         }
-        const pages = (await teamAdministrationPages(session)).map(page => ({ id: page.id, name: page.name }));
-        return NextResponse.json({ canManageAccounts: pages.length > 0, pages, ready, emailConfigured: accountMailConfigured() }, { headers: { 'Cache-Control': 'no-store' } });
+        const [ready, authorized] = await Promise.all([accountsReady(), teamAdministrationPages(session)]);
+        const pages = authorized.map(page => ({ id: page.id, name: page.name }));
+        let unassigned: {name: string; email: string}[] | null = [];
+        if (pages.length && ready && request.nextUrl.searchParams.get('includeUnassigned') === '1') {
+            // The Page directory cannot show members after their final grant is removed.
+            // Only the verified parent may see their own active, unassigned accounts.
+            try {
+                const result = await accountRequest(db.from('users')
+                    .select('name,email,expires_at,user_pages!user_pages_user_id_fkey()')
+                    .eq('created_by', session.user.id).eq('account_kind', 'email')
+                    .eq('is_active', true).eq('email_login_enabled', true).is('facebook_id', null)
+                    .is('user_pages', null).order('name'));
+                unassigned = result.error ? null : (result.data || [])
+                    .filter(row => row.email && !accountHasExpired(row.expires_at))
+                    .map(row => ({ name: row.name || row.email, email: row.email }));
+            } catch { unassigned = null; }
+        }
+        return NextResponse.json({ canManageAccounts: pages.length > 0, pages, ready, emailConfigured: accountMailConfigured(), unassigned }, { headers: { 'Cache-Control': 'no-store' } });
     } catch (error) { return accountErrorResponse(error); }
 }
 

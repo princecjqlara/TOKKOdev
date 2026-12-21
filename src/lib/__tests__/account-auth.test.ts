@@ -39,6 +39,15 @@ describe('email account identity and live session validation', () => {
         expect(await authenticateEmail({ email: 'member@example.com', password: 'test-password' })).toBeNull();
         expect(mocks.compare).toHaveBeenCalledTimes(1);
     });
+    it('stops a rate-limited login before retrieving the password record', async () => {
+        const rpc = vi.fn(async (name: string,args?: {p_limit:number}) => ({
+            data: name !== 'tokko_take_auth_limit' || args?.p_limit !== 10, error:null
+        }));
+        mocks.db.mockReturnValue({rpc});
+        await expect(authenticateEmail({email:user.email,password:'example'},'test-ip')).rejects.toMatchObject({status:429});
+        expect(rpc.mock.calls.some(([method]) => method === 'tokko_email_login_record')).toBe(false);
+        expect(mocks.compare).not.toHaveBeenCalled();
+    });
     it('disables email login before database finalization', async () => {
         mocks.db.mockReturnValue(database(user, false));
         await expect(authenticateEmail({ email: 'member@example.com', password: 'test-password' })).rejects.toMatchObject({ status: 503 });
