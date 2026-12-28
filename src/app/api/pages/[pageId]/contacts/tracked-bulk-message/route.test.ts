@@ -627,26 +627,27 @@ describe('POST /api/pages/[pageId]/contacts/tracked-bulk-message', () => {
 
     afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
-    it.each(['primary', 'mixed', 'offline', 'full', 'stale', 'wrongPage'])('schedules best-time campaigns with %s storage', async (storage) => {
+    it.each(['primary', 'mixed', 'offline', 'full', 'stale', 'wrongPage', 'db2Offline', 'missing'])('schedules best-time campaigns with %s storage', async (storage) => {
         vi.useFakeTimers();
         vi.setSystemTime(new Date('2026-07-29T02:00:00.000Z'));
         const token = 't'.repeat(22);
-        const fullProfile = ['full','stale','wrongPage'].includes(storage);
+        const fullProfile = ['full','stale','wrongPage','db2Offline','missing'].includes(storage);
         const supabase = createBestTimeSupabaseMock(storage === 'primary' ? undefined : token,fullProfile);
-        const profileRead = vi.fn().mockResolvedValue({error:null,data:[{
+        const profileRows = [{
             version:storage==='stale'?'outdated':token,body:{id:'contact_2',page_id:storage==='wrongPage'?'other':'page_1',
                 best_contact_hours:[{hour:10,count:4},{hour:16,count:3},{hour:21,count:2}]}
-        }]});
+        }];
         vi.stubEnv('TOKKO_SHARDS', JSON.stringify([{ id: 'db2', project: 'b'.repeat(20),
             key: 'sb_secret_' + 'x'.repeat(30), state: 'active', limitMB: 500 }]));
         const read = vi.fn(async (_url: string, init: RequestInit) => {
             const args = JSON.parse(String(init.body));
-            if (storage === 'offline') throw Error('Unavailable');
+            if (storage === 'offline' || storage === 'db2Offline') throw Error('Unavailable');
+            if (fullProfile) return Response.json(storage === 'missing' ? [] : profileRows);
             return Response.json([{ token: args.p_tokens[0], contact_id: 'contact_2',
                 page_id: args.p_page, campaign_id: null, body: [{hour:10,count:4},{hour:16,count:3},{hour:21,count:2}] }]);
         });
         vi.stubGlobal('fetch', read);
-        mocks.getSupabaseAdmin.mockReturnValue({...supabase,rpc:profileRead});
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
 
         const response = await POST(createRequest({
             name: 'Best time bulk',
@@ -670,10 +671,14 @@ describe('POST /api/pages/[pageId]/contacts/tracked-bulk-message', () => {
 
         const body = await response.json();
 
-        expect(read).toHaveBeenCalledTimes(storage === 'primary' || fullProfile ? 0 : 1);
-        expect(profileRead).toHaveBeenCalledTimes(fullProfile ? 1 : 0);
-        if (fullProfile) expect(profileRead).toHaveBeenCalledWith('tokko_contact_profiles',{p_page:'page_1',p_ids:['contact_2']});
-        if (['offline','stale','wrongPage'].includes(storage)) {
+        expect(read).toHaveBeenCalledTimes(storage === 'primary' ? 0 : 1);
+        if (fullProfile) {
+            expect(read.mock.calls[0][0]).toMatch(/\/rpc\/tokko_shard_profiles$/);
+            expect(JSON.parse(String(read.mock.calls[0][1].body))).toMatchObject({
+                p_node:'db2', p_page:'page_1', p_ids:['contact_2'], p_versions:[token]
+            });
+        }
+        if (['offline','stale','wrongPage','db2Offline','missing'].includes(storage)) {
             expect(response.status).toBe(503);
             expect(supabase.campaignsInsert).not.toHaveBeenCalled();
             expect(supabase.campaignRecipientsInsert).not.toHaveBeenCalled();

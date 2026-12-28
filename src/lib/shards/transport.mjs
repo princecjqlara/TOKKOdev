@@ -18,7 +18,7 @@ export function pointer(node, token, kind, body) {
 }
 
 export async function shardRpc(node, operation, args, send = fetch) {
-    if (!['status', 'read', 'store', 'retire', 'verify', 'index_store', 'index_verify', 'search'].includes(operation)) fail();
+    if (!['status', 'read', 'store', 'retire', 'verify', 'index_store', 'index_verify', 'search', 'profiles'].includes(operation)) fail();
     const headers = { apikey: node.key, 'Content-Type': 'application/json' };
     if (node.key.startsWith('eyJ')) headers.Authorization = 'Bearer ' + node.key;
     try {

@@ -757,7 +757,7 @@ export async function POST(
         }
 
         if (deliveryMode === 'best_time_next_day') {
-            const contactsById = new Map<string, ContactBestTimeRow>();
+            const selected = new Map<string, ContactBestTimeRow>();
             for (const batch of chunkArray(contactIds, SUPABASE_IN_FILTER_BATCH_SIZE)) {
                 const { data, error } = await supabase
                     .from('contacts')
@@ -769,9 +769,13 @@ export async function POST(
                     throw error;
                 }
 
-                for (const contact of await readShardDetails(data || [], pageId)) {
-                    contactsById.set(contact.id, contact);
-                }
+                for (const contact of data || []) selected.set(contact.id, contact);
+            }
+
+            // Group the authorized versions across URL-sized primary queries.
+            const contactsById = new Map<string, ContactBestTimeRow>();
+            for (const contact of await readShardDetails([...selected.values()], pageId)) {
+                contactsById.set(contact.id, contact);
             }
 
             const eligibleContacts = contactIds

@@ -1,8 +1,6 @@
 import deployment from '../../../config/deployment.json';
 import { AccessError } from '../account-security';
-import { reference, resolveRows, serverShards } from './transport.mjs';
-import { getSupabaseAdmin } from '../supabase';
-import { databaseRequest } from '../database-request';
+import { reference, resolveRows, serverShards, shardRpc } from './transport.mjs';
 
 type Profile = Record<string, unknown>;
 
@@ -17,11 +15,16 @@ async function profiles<T>(rows: T[], page: string): Promise<T[]> {
     }
     const ids=[...expected.keys()];
     const bodies=new Map<string,Profile>();
-    for (let start=0; start<ids.length; start+=100) {
-        const batch=ids.slice(start,start+100);
-        const {data,error}=await databaseRequest(getSupabaseAdmin().rpc('tokko_contact_profiles',
-            {p_page:page,p_ids:batch}));
-        if (error || !Array.isArray(data) || data.length!==batch.length) throw Error('Incomplete profiles');
+    // The primary query authorizes each ID and pins its immutable version.
+    // Fetch only those versions directly, without opening a new FDW session.
+    const store = ids.length ? serverShards(deployment.databaseProject).find(node => node.id === 'db2') : null;
+    for (let start=0; start<ids.length; start+=500) {
+        if (!store) throw Error('Missing profile store');
+        const batch=ids.slice(start,start+500);
+        const data=await shardRpc(store, 'profiles', {
+            p_page: page, p_ids: batch, p_versions: batch.map(id => expected.get(id)!.profile_version)
+        });
+        if (!Array.isArray(data) || data.length!==batch.length) throw Error('Incomplete profiles');
         for (const {version,body} of data) {
             const row=expected.get(body?.id);
             if (!row || !batch.includes(body.id) || bodies.has(body.id) || row.profile_version!==version ||
