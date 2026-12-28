@@ -1,4 +1,5 @@
 import { readShardDetails } from '@/lib/shards/read';
+import { upsertHorizontalContact, upsertHorizontalContacts } from '@/lib/shards/contact-write';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionFromRequest } from '@/lib/get-session';
 import { getSupabaseAdmin } from '@/lib/supabase';
@@ -417,6 +418,8 @@ export async function POST(
             .filter((contact): contact is NonNullable<typeof contact> => contact !== null);
 
         const BASIC_CONTACT_UPSERT_CHUNK_SIZE = 500;
+        const horizontal = process.env.TOKKO_HORIZONTAL_OWNERS === '1';
+        const existingContactsByPsid = new Map<string, { id?: string; name: string | null; profile_pic: string | null }>();
         const basicContactRowGroups = [
             basicContactRows.filter((contact) => Object.prototype.hasOwnProperty.call(contact, 'name')),
             basicContactRows.filter((contact) => !Object.prototype.hasOwnProperty.call(contact, 'name'))
@@ -425,6 +428,14 @@ export async function POST(
         for (const rows of basicContactRowGroups) {
             for (let i = 0; i < rows.length; i += BASIC_CONTACT_UPSERT_CHUNK_SIZE) {
                 const chunk = rows.slice(i, i + BASIC_CONTACT_UPSERT_CHUNK_SIZE);
+                if (horizontal) {
+                    // The owner already returned the complete profiles. Pin their IDs for enrichment.
+                    const contacts = await upsertHorizontalContacts(supabase, pageId, chunk);
+                    for (const { psid, id, name, profile_pic } of contacts) {
+                        existingContactsByPsid.set(psid, { id, name, profile_pic });
+                    }
+                    continue;
+                }
                 const { error: basicUpsertError } = await databaseRequest(supabase
                     .from('contacts')
                     .upsert(chunk, {
@@ -452,8 +463,7 @@ export async function POST(
 
         // Check which PSIDs are missing from database (deleted contacts)
         let restoredCount = 0;
-        const existingContactsByPsid = new Map<string, { name: string | null; profile_pic: string | null }>();
-        if (conversationPsids.size > 0) {
+        if (!horizontal && conversationPsids.size > 0) {
             try {
                 const existingContacts: Array<{ psid?: string | null; name?: string | null; profile_pic?: string | null }> = [];
                 for (const psidBatch of chunkArray(Array.from(conversationPsids), SUPABASE_IN_FILTER_BATCH_SIZE)) {
@@ -719,47 +729,48 @@ export async function POST(
                         interactionCount = 1;
                     }
 
-                    const { error: upsertError } = await databaseRequest(supabase
-                        .from('contacts')
-                        .upsert({
-                            page_id: pageId,
-                            psid: participant.id,
-                            ...(name ? { name } : existingNameShouldBeCleared ? { name: null } : {}),
-                            ...(profilePic ? { profile_pic: profilePic } : {}),
-                            last_interaction_at: conversation.updated_time,
-                            ...(lastInboundAt ? { last_inbound_at: lastInboundAt } : {}),
-                            best_contact_hour: bestContactHour,
-                            best_contact_confidence: bestContactConfidence,
-                            best_contact_hours: bestContactHours,
-                            interaction_count: interactionCount,
-                            ...(firstInteractionAt && { first_interaction_at: firstInteractionAt }),
-                            updated_at: new Date().toISOString()
-                        }, {
+                    const contactPayload = {
+                        page_id: pageId,
+                        psid: participant.id,
+                        ...(name ? { name } : existingNameShouldBeCleared ? { name: null } : {}),
+                        ...(profilePic ? { profile_pic: profilePic } : {}),
+                        last_interaction_at: conversation.updated_time,
+                        ...(lastInboundAt ? { last_inbound_at: lastInboundAt } : {}),
+                        best_contact_hour: bestContactHour,
+                        best_contact_confidence: bestContactConfidence,
+                        best_contact_hours: bestContactHours,
+                        interaction_count: interactionCount,
+                        ...(firstInteractionAt && { first_interaction_at: firstInteractionAt }),
+                        updated_at: new Date().toISOString()
+                    };
+                    if (horizontal) {
+                        if (!existingContact?.id) throw new Error('Missing contact after basic sync.');
+                        const saved = await upsertHorizontalContact(supabase, pageId, contactPayload, existingContact.id);
+                        existingContactsByPsid.set(participant.id, saved);
+                    } else {
+                        const { error: upsertError } = await databaseRequest(supabase.from('contacts').upsert(contactPayload, {
                             onConflict: 'page_id,psid',
                             ignoreDuplicates: false
                         }));
-
-                    if (!upsertError) {
+                        if (upsertError) {
+                            logError('Error upserting contact', {
+                                psid: participant.id,
+                                conversationId: conversation.id,
+                                error: upsertError.message
+                            });
+                            return { success: false, psid: participant.id, error: upsertError.message };
+                        }
                         existingContactsByPsid.set(participant.id, {
                             name: name || existingContact?.name || null,
                             profile_pic: profilePic || existingContact?.profile_pic || null
                         });
                     }
 
-                    if (upsertError) {
-                        logError('Error upserting contact', {
-                            psid: participant.id,
-                            conversationId: conversation.id,
-                            error: upsertError.message
-                        });
-                        return { success: false, psid: participant.id, error: upsertError.message };
-                    } else {
-                        if (historyError && autoTagEnabled) {
-                            throw new Error('Messenger history could not be checked for lead/order tags. Retry contact sync.');
-                        }
-                        const contactTagged = await applyMessengerTags(participant.id, messages);
-                        return { success: true, psid: participant.id, tagged: contactTagged };
+                    if (historyError && autoTagEnabled) {
+                        throw new Error('Messenger history could not be checked for lead/order tags. Retry contact sync.');
                     }
+                    const contactTagged = await applyMessengerTags(participant.id, messages);
+                    return { success: true, psid: participant.id, tagged: contactTagged };
                 } catch (error) {
                     logError('Unhandled error processing contact', {
                         psid: participant.id,

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { upsertHorizontalChildren } from '@/lib/shards/child-write';
 import { recordPageActivity } from '@/lib/activity-history';
 import { chunkArray } from '@/lib/chunking';
 import { SUPABASE_IN_FILTER_BATCH_SIZE } from '@/lib/supabase-pagination';
@@ -153,9 +154,9 @@ export async function POST(
         if (entries.length > 0) {
             // Use upsert to avoid duplicates
             for (const entryBatch of chunkArray(entries, 500)) {
-                const { error } = await supabase
-                    .from('contact_tags')
-                    .upsert(entryBatch, {
+                const { error } = process.env.TOKKO_HORIZONTAL_OWNERS === '1'
+                    ? await upsertHorizontalChildren(supabase, 'contact_tags', entryBatch)
+                    : await supabase.from('contact_tags').upsert(entryBatch, {
                         onConflict: 'contact_id,tag_id',
                         ignoreDuplicates: true
                     });

@@ -1,8 +1,9 @@
 import { databaseRequest } from './database-request';
+import { upsertHorizontalChildren, type ChildWriter } from './shards/child-write';
 
 export type OutboundMessageSource = 'manual' | 'campaign' | 'automation' | 'welcome';
 
-type SupabaseLike = {
+type SupabaseLike = ChildWriter & {
     from: (table: string) => any;
 };
 
@@ -53,20 +54,23 @@ export async function recordOutboundMessageEvents(
     if (validEvents.length === 0) return true;
 
     try {
-        const { error } = await databaseRequest<{ error: { message?: string } | null }>(supabase
-            .from('outbound_message_events')
-            .upsert(validEvents.map(event => ({
-                page_id: event.pageId,
-                contact_id: event.contactId || null,
-                message_id: event.messageId,
-                source_type: event.sourceType,
-                source_id: event.sourceId || null,
-                source_name: event.sourceName || null,
-                actor_user_id: event.actorUserId || null,
-                actor_name: event.actorName || null,
-                message_kind: event.messageKind || null,
-                sent_at: event.sentAt || new Date().toISOString()
-            })), { onConflict: 'message_id' }));
+        const rows = validEvents.map(event => ({
+            page_id: event.pageId,
+            contact_id: event.contactId || null,
+            message_id: event.messageId,
+            source_type: event.sourceType,
+            source_id: event.sourceId || null,
+            source_name: event.sourceName || null,
+            actor_user_id: event.actorUserId || null,
+            actor_name: event.actorName || null,
+            message_kind: event.messageKind || null,
+            sent_at: event.sentAt || new Date().toISOString()
+        }));
+        const { error } = process.env.TOKKO_HORIZONTAL_OWNERS === '1'
+            ? await upsertHorizontalChildren(supabase, 'outbound_message_events', rows)
+            : await databaseRequest<{ error: { message?: string } | null }>(
+                supabase.from('outbound_message_events').upsert(rows, { onConflict: 'message_id' })
+            );
 
         if (error) {
             warnOnce(error.message);

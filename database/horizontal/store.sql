@@ -34,13 +34,14 @@ BEGIN
             r.best_contact_hour,coalesce(r.best_contact_confidence,'none'),r.tokko_inquiry_origin_mid
         FROM jsonb_populate_record(NULL::horizontal.contacts,x) r
         ON CONFLICT(page_id,psid) DO UPDATE SET
-            name=coalesce(excluded.name,c.name),profile_pic=coalesce(excluded.profile_pic,c.profile_pic),
+            name=CASE WHEN x?'name' THEN excluded.name ELSE c.name END,
+            profile_pic=coalesce(excluded.profile_pic,c.profile_pic),
             last_interaction_at=greatest(c.last_interaction_at,excluded.last_interaction_at),
             last_inbound_at=greatest(c.last_inbound_at,excluded.last_inbound_at),
             first_interaction_at=least(c.first_interaction_at,excluded.first_interaction_at),
             best_contact_hours=CASE WHEN x->>'best_contact_hours' IS NOT NULL THEN excluded.best_contact_hours ELSE c.best_contact_hours END,
             interaction_count=coalesce((x->>'interaction_count')::int,c.interaction_count),
-            best_contact_hour=coalesce(excluded.best_contact_hour,c.best_contact_hour),
+            best_contact_hour=CASE WHEN x?'best_contact_hour' THEN excluded.best_contact_hour ELSE c.best_contact_hour END,
             best_contact_confidence=coalesce(x->>'best_contact_confidence',c.best_contact_confidence),
             tokko_inquiry_origin_mid=coalesce(c.tokko_inquiry_origin_mid,excluded.tokko_inquiry_origin_mid),
             updated_at=now()

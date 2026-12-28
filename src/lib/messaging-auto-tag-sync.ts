@@ -1,5 +1,6 @@
 import type { getSupabaseAdmin } from './supabase';
 import { databaseRequest } from './database-request';
+import { upsertHorizontalChildren } from './shards/child-write';
 import { captureSavedInquiryMessages, type InquiryEvent } from './inquiry-insights';
 import { isWithinMessagingAutoTagWindow, MESSENGER_STAGE_TAG_NAMES,
     type MessengerLeadStage, type MessengerSystemSignal } from './messaging-auto-tag';
@@ -83,10 +84,11 @@ export function createContactMessagingAutoTagger(db: Database, page: {
             return true;
         }
         while (tagWrites.size >= 10) await Promise.race(tagWrites);
-        const write = databaseRequest(db.from('contact_tags').upsert(
-            rows,
-            { onConflict: 'contact_id,tag_id', ignoreDuplicates: true }
-        ));
+        const write = process.env.TOKKO_HORIZONTAL_OWNERS === '1'
+            ? upsertHorizontalChildren(db, 'contact_tags', rows)
+            : databaseRequest(db.from('contact_tags').upsert(rows, {
+                onConflict: 'contact_id,tag_id', ignoreDuplicates: true
+            }));
         // A failed contact releases its slot without rejecting other waiters.
         const slot = write.then(() => {}, () => {}).finally(() => tagWrites.delete(slot));
         tagWrites.add(slot);

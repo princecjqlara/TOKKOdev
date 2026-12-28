@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { parseCampaignMessageParts, parseCampaignMessageSequence } from '../../../lib/campaign-message-sequence';
 
@@ -234,6 +234,7 @@ function createSupabaseMock(options: {
 }
 
 describe('POST /api/campaigns', () => {
+    afterEach(() => { vi.unstubAllEnvs(); });
     beforeEach(() => {
         vi.clearAllMocks();
         mocks.getServerSession.mockResolvedValue({
@@ -386,6 +387,20 @@ describe('POST /api/campaigns', () => {
             })
         );
         expect(supabase.campaignsInsert).not.toHaveBeenCalled();
+        expect(supabase.campaignRecipientsInsert).not.toHaveBeenCalled();
+    });
+
+    it('passes the selected Philippine schedule to the recipient owner', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const supabase = createSupabaseMock({ contactBestTimes: { contact_1: 9 } });
+        supabase.rpc.mockResolvedValueOnce({ data: 1, error: null });
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        const response = await POST(createRequest({ pageId: 'page_1', name: 'Best time', messageText: 'Hello',
+            contactIds: ['contact_1'], useBestTime: true, scheduledDate: '2026-07-30' }));
+        expect(response.status).toBe(200);
+        expect(supabase.rpc).toHaveBeenCalledWith('tokko_horizontal_enqueue_recipients', {
+            p_campaign: 'campaign_1', p_rows: [{ contact_id: 'contact_1', scheduled_at: '2026-07-30T01:00:00.000Z' }]
+        });
         expect(supabase.campaignRecipientsInsert).not.toHaveBeenCalled();
     });
 

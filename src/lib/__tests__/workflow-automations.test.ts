@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
     sendMessage: vi.fn(),
@@ -117,6 +117,7 @@ const automation = {
 };
 
 describe('workflow automations', () => {
+    afterEach(() => vi.unstubAllEnvs());
     beforeEach(() => {
         mocks.sendMessage.mockReset();
         mocks.sendMessengerMediaAttachment.mockReset();
@@ -544,6 +545,26 @@ describe('workflow automations', () => {
         });
         expect(result).toEqual({ checked: 1, stopped: 0, skipped: 1 });
         expect(from).not.toHaveBeenCalledWith('contacts');
+        expect(stateUpserts).toHaveLength(0);
+    });
+
+    it('routes a partial Stop without resetting other fields or retrying missing receipts', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const { supabase, stateUpserts } = createWorkflowSupabaseMock({ automations: [automation] });
+        const rpc = vi.fn().mockResolvedValueOnce({ data: [{ id: 'state' }], error: null })
+            .mockResolvedValueOnce({ data: [], error: null });
+        const now = new Date('2026-07-29T02:00:00.000Z');
+        const stop = () => stopWorkflowAutomationsFromPageMessage({
+            supabase: { ...supabase, rpc }, pageId: 'page_1', contactPsid: 'psid_1', messageText: '#stopauto', now
+        });
+        await expect(stop()).resolves.toMatchObject({ stopped: 1 });
+        expect(rpc).toHaveBeenCalledExactlyOnceWith('tokko_horizontal_upsert_children', {
+            p_relation: 'workflow_automation_states', p_ignore_duplicates: false,
+            p_rows: [{ automation_id: automation.id, contact_id: 'contact_1', status: 'stopped',
+                stopped_at: now.toISOString(), stopped_reason: 'page_stop_code', next_step_at: null,
+                updated_at: expect.any(String) }]
+        });
+        await expect(stop()).rejects.toMatchObject({ status: 503 });
         expect(stateUpserts).toHaveLength(0);
     });
 

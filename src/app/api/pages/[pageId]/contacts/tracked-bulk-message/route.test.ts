@@ -69,6 +69,7 @@ function createSupabaseMock() {
     const campaignsInsert = vi.fn().mockReturnValue({ select: campaignSelect });
     const updateQuery: any = { then: (resolve: (value: unknown) => unknown) => Promise.resolve({ error: null }).then(resolve) };
     updateQuery.eq = vi.fn(() => updateQuery);
+    updateQuery.select = vi.fn(() => ({ single: async () => ({ data: { id: 'campaign_1' }, error: null }) }));
     const campaignsUpdate = vi.fn().mockReturnValue(updateQuery);
 
     const campaignRecipientsInsert = vi.fn().mockResolvedValue({ error: null });
@@ -577,6 +578,28 @@ describe('POST /api/pages/[pageId]/contacts/tracked-bulk-message', () => {
         expect(body.recipients).toBe(205);
         expect(supabase.contactsIn).toHaveBeenCalledTimes(6);
         expect(supabase.contactsIn.mock.calls.every(call => call[1].length <= 100)).toBe(true);
+    });
+
+    it.each([1, 0])('waits for every owner batch before activating a draft (last batch count %d)', async count => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const supabase = createSupabaseMock();
+        supabase.rpc.mockResolvedValueOnce({ data: 500, error: null }).mockResolvedValueOnce({ data: count, error: null });
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        const contactIds = Array.from({ length: 501 }, (_, i) => 'contact_' + i);
+        const response = await POST(createRequest({
+            name: 'Explicit audience', messagePart1: 'Hello', envelopeWrapper: 'none',
+            selection: { mode: 'specific', contactIds }
+        }), { params: Promise.resolve({ pageId: 'page_1' }) });
+        expect(supabase.rpc).toHaveBeenCalledTimes(2);
+        expect(supabase.rpc.mock.calls[0][1].p_rows).toHaveLength(500);
+        expect(supabase.rpc).toHaveBeenLastCalledWith('tokko_horizontal_enqueue_recipients', {
+            p_campaign: 'campaign_1', p_rows: [{ contact_id: 'contact_500' }]
+        });
+        expect(supabase.campaignRecipientsInsert).not.toHaveBeenCalled();
+        expect(response.status).toBe(count ? 200 : 503);
+        expect(supabase.campaignsUpdate).toHaveBeenCalledTimes(count);
+        if (!count) expect(await response.json()).toMatchObject({ campaignId: 'campaign_1', campaignReady: false });
+        expect(mocks.sendCampaignById).not.toHaveBeenCalled();
     });
 
     it('materializes very large campaigns in a few large database batches', async () => {

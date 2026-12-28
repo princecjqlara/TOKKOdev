@@ -1,5 +1,26 @@
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { createImportInquiryWriter, createImportTagWriter } from '../import-inquiry-batch';
+
+afterEach(() => vi.unstubAllEnvs());
+
+it('isolates deleted tags through the owner RPC and never retries a missing receipt on the view', async () => {
+    vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+    const from = vi.fn();
+    const rpc = vi.fn().mockImplementation(async (_name, { p_rows }) => ({
+        data: [], error: p_rows.some((row: { tag_id: string }) => row.tag_id === 'removed') ? { code: '23503' } : null
+    }));
+    const save = createImportTagWriter({ from, rpc } as never);
+    const batch = () => Promise.allSettled(['one', 'removed'].map(tag_id => save([{ contact_id: 'c', tag_id }])));
+    expect((await batch()).map(result => result.status)).toEqual(['fulfilled', 'rejected']);
+    expect(rpc).toHaveBeenNthCalledWith(1, 'tokko_horizontal_upsert_children', {
+        p_relation: 'contact_tags', p_ignore_duplicates: true,
+        p_rows: [{ contact_id: 'c', tag_id: 'one' }, { contact_id: 'c', tag_id: 'removed' }]
+    });
+    rpc.mockClear().mockResolvedValueOnce({ data: null, error: null });
+    expect((await batch()).every(result => result.status === 'rejected')).toBe(true);
+    expect(rpc).toHaveBeenCalledOnce();
+    expect(from).not.toHaveBeenCalled();
+});
 
 it('coalesces 100 import tag assignments into three bounded idempotent writes', async () => {
     const upsert = vi.fn().mockResolvedValue({ error: null });

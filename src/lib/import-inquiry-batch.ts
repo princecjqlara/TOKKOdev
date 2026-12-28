@@ -1,4 +1,5 @@
 import { databaseRequest } from './database-request';
+import { upsertHorizontalChildren } from './shards/child-write';
 import { setImmediate } from 'node:timers';
 import type { InquiryEvent } from './inquiry-insights';
 import type { getSupabaseAdmin } from './supabase';
@@ -16,9 +17,12 @@ export function createImportTagWriter(db: ReturnType<typeof getSupabaseAdmin>) {
     let pending: Assignment[] = [];
     async function write(group: Assignment[]) {
         try {
-            const result = await databaseRequest(db.from('contact_tags').upsert(
-                group.flatMap(item => item.rows), { onConflict: 'contact_id,tag_id', ignoreDuplicates: true }
-            ));
+            const rows = group.flatMap(item => item.rows);
+            const result = process.env.TOKKO_HORIZONTAL_OWNERS === '1'
+                ? await upsertHorizontalChildren(db, 'contact_tags', rows)
+                : await databaseRequest(db.from('contact_tags').upsert(rows, {
+                    onConflict: 'contact_id,tag_id', ignoreDuplicates: true
+                }));
             if (result.error) {
                 // An individual deleted contact or tag must not reject the other contacts.
                 // Never multiply requests during timeouts or database overload.

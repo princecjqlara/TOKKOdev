@@ -9,6 +9,7 @@ import { getPageTemplates } from '@/lib/facebook';
 import { getPhilippinesScheduledAtIso, getTomorrowPhilippinesDateParts } from '@/lib/philippines-time';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { readShardDetails } from '@/lib/shards/read';
+import { enqueueHorizontalRecipients } from '@/lib/shards/recipient-write';
 import { fetchAllSupabaseRows, SUPABASE_IN_FILTER_BATCH_SIZE } from '@/lib/supabase-pagination';
 import { getUtilityTemplateParameterValidationError } from '@/lib/send-errors';
 import { databaseRequest } from '@/lib/database-request';
@@ -69,6 +70,7 @@ async function insertRecipientBatch(
     supabase: ReturnType<typeof getSupabaseAdmin>,
     recipients: CampaignRecipientInsert[]
 ): Promise<void> {
+    if (process.env.TOKKO_HORIZONTAL_OWNERS === '1') return enqueueHorizontalRecipients(supabase, recipients);
     const { error } = await supabase
         .from('campaign_recipients')
         .insert(recipients);
@@ -100,15 +102,18 @@ async function markAudienceMaterialized(
     materializedAt: string,
     queueDelivery = false
 ): Promise<void> {
-    const { error } = await databaseRequest(supabase
+    const update = supabase
         .from('campaigns')
         .update({
             audience_materialized_at: materializedAt,
             updated_at: materializedAt,
             ...(queueDelivery ? { status: 'sending', background_delivery_enabled: true } : {})
         })
-        .eq('id', campaignId));
-
+        .eq('id', campaignId);
+    // A manual Stop can land between the last recipient batch and activation.
+    const { error } = process.env.TOKKO_HORIZONTAL_OWNERS === '1'
+        ? await databaseRequest(update.eq('status', queueDelivery ? 'draft' : 'scheduled').select('id').single())
+        : await databaseRequest(update);
     if (error) throw error;
 }
 

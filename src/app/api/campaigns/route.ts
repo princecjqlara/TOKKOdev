@@ -10,6 +10,7 @@ import { SUPABASE_IN_FILTER_BATCH_SIZE } from '@/lib/supabase-pagination';
 import { PaginatedResponse, Campaign } from '@/types';
 import { recordPageActivity } from '@/lib/activity-history';
 import { databaseRequest } from '@/lib/database-request';
+import { enqueueHorizontalRecipients } from '@/lib/shards/recipient-write';
 
 function normalizeStringArray(value: unknown): string[] {
     if (!Array.isArray(value)) {
@@ -466,14 +467,15 @@ export async function POST(request: NextRequest) {
                     };
                 });
 
+                if (process.env.TOKKO_HORIZONTAL_OWNERS === '1') {
+                    await enqueueHorizontalRecipients(supabase, recipients);
+                    continue;
+                }
                 const { error: insertError } = await supabase
                     .from('campaign_recipients')
                     .insert(recipients);
 
-                if (insertError) {
-                    throw insertError;
-                } else {
-                }
+                if (insertError) throw insertError;
             }
 
         }

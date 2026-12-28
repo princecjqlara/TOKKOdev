@@ -1,6 +1,7 @@
 import { getPageTemplates, sendMessage, sendMessengerMediaAttachment } from './facebook';
 import { ContactRecord, replaceTemplateVariables } from './placeholders';
 import { recordOutboundMessageEvent } from './outbound-message-events';
+import { upsertHorizontalChildren, type ChildWriter } from './shards/child-write';
 import { followUpTemplateError, getFollowUpMessagingType, getFollowUpTemplates, MAX_FOLLOW_UP_DELAY_MINUTES,
     type FollowUpStep, type FollowUpTemplate } from './follow-up-delivery';
 
@@ -37,7 +38,7 @@ type WorkflowAutomationState = {
     last_contact_reply_at?: string | null;
 };
 
-type SupabaseLike = {
+type SupabaseLike = ChildWriter & {
     from: (table: string) => any;
 };
 
@@ -207,17 +208,15 @@ async function upsertAutomationState(
     contactId: string,
     payload: Record<string, unknown>
 ): Promise<boolean> {
-    const { error } = await supabase
-        .from('workflow_automation_states')
-        .upsert(
-            {
-                automation_id: automationId,
-                contact_id: contactId,
-                ...payload,
-                updated_at: new Date().toISOString()
-            },
-            { onConflict: 'automation_id,contact_id' }
-        );
+    const row = {
+        automation_id: automationId,
+        contact_id: contactId,
+        ...payload,
+        updated_at: new Date().toISOString()
+    };
+    const { error } = process.env.TOKKO_HORIZONTAL_OWNERS === '1'
+        ? await upsertHorizontalChildren(supabase, 'workflow_automation_states', [row])
+        : await supabase.from('workflow_automation_states').upsert(row, { onConflict: 'automation_id,contact_id' });
 
     if (error) {
         if (isMissingWorkflowTableError(error)) return false;

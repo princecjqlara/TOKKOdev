@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { upsertHorizontalContact } from '@/lib/shards/contact-write';
 import { databaseErrorDetails, databaseRequest } from '@/lib/database-request';
 import { createContactMessagingAutoTagger } from '@/lib/messaging-auto-tag-sync';
 import { verifyWebhookSignature, sendMessage, getConversationForPsid, getUserProfile } from '@/lib/facebook';
@@ -479,7 +480,7 @@ export async function POST(request: NextRequest) {
                             typeof existingContact?.name === 'string' &&
                             !hasUsableContactName(existingContact.name);
 
-                        const contactPayload: Record<string, unknown> = {
+                        const contactPayload = {
                             page_id: page.id,
                             psid: senderId,
                             ...(resolvedName ? { name: resolvedName } : existingNameShouldBeCleared ? { name: null } : {}),
@@ -495,15 +496,16 @@ export async function POST(request: NextRequest) {
                                 ? { tokko_inquiry_origin_mid: event.message.mid } : {})
                         };
 
-                        let { data: contact, error: contactUpsertError } = await supabase
-                            .from('contacts')
-                            .upsert(contactPayload, {
-                                onConflict: 'page_id,psid'
-                            })
-                            .select('id, name')
-                            .single();
+                        const horizontal = process.env.TOKKO_HORIZONTAL_OWNERS === '1';
+                        let { data: contact, error: contactUpsertError } = horizontal
+                            ? { data: await upsertHorizontalContact(supabase, page.id, contactPayload, existingContact?.id), error: null }
+                            : await supabase.from('contacts')
+                                .upsert(contactPayload, { onConflict: 'page_id,psid' })
+                                .select('id, name')
+                                .single();
 
                         if (
+                            !horizontal &&
                             contactUpsertError &&
                             isNewContact &&
                             Object.prototype.hasOwnProperty.call(contactPayload, 'first_interaction_at') &&
@@ -528,7 +530,7 @@ export async function POST(request: NextRequest) {
                             contactUpsertError = retryResult.error;
                         }
 
-                        if (contactUpsertError && isNewContact) {
+                        if (!horizontal && contactUpsertError && isNewContact) {
                             const { first_interaction_at: _ignored, ...insertContactPayload } = contactPayload;
 
                             logWarn('Upsert failed for new contact, retrying with direct insert', {

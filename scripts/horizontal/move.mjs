@@ -20,16 +20,17 @@ async function transaction(db,run) {
 
 // Preserve bigint IDs, binary fields and fractional timestamps as PostgreSQL
 // JSON text. Do not round-trip through JavaScript numbers.
+// One statement keeps all eight reads on the same snapshot and removes
+// seven network round trips from each source or destination verification.
+const snapshotSQL='WITH people AS MATERIALIZED (SELECT id FROM horizontal.contacts WHERE bucket=$1) SELECT '+
+    relations.map(name=>{
+        const where=name==='contacts'?'bucket=$1':'contact_id IN (SELECT id FROM people)';
+        return `(SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text COLLATE "C"),'[]')::text
+            FROM horizontal.${name} t WHERE ${where}) AS ${name}`;
+    }).join(', ');
 export async function snapshot(db,bucket) {
-    const data={};
-    for(const name of relations) {
-        const where=name==='contacts'?'bucket=$1':
-            'contact_id IN (SELECT id FROM horizontal.contacts WHERE bucket=$1)';
-        const {rows:[r]}=await db.query(`
-            SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text COLLATE "C"),'[]')::text payload
-            FROM horizontal.${name} t WHERE ${where}`,[bucket]);
-        data[name]=r.payload;
-    }
+    const {rows:[data]}=await db.query(snapshotSQL,[bucket]);
+    guard(data && relations.every(name=>typeof data[name]==='string'));
     return data;
 }
 export function fingerprint(data) {

@@ -140,7 +140,7 @@ async function loadRoute() {
 }
 
 describe('POST /api/pages/[pageId]/sync', () => {
-    afterEach(() => { vi.useRealTimers(); });
+    afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
     beforeEach(() => {
         vi.clearAllMocks();
         mocks.getSessionFromRequest.mockResolvedValue({
@@ -215,6 +215,38 @@ describe('POST /api/pages/[pageId]/sync', () => {
         expect(supabase.pageUpdateEq).not.toHaveBeenCalled();
         expect(supabase.rpc).toHaveBeenCalledWith('release_page_sync_lease', expect.objectContaining({ p_page_id: 'page_1' }));
         expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each(['stable', 'changed', 'incomplete'])('checks the owner result before advancing sync (%s)', async mode => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const { POST } = await loadRoute();
+        const supabase = createSupabaseMock();
+        const stored = { page_id: 'page_1', psid: 'contact_psid_1', id: 'contact_row_1', name: 'Jane Contact', profile_pic: 'pic' };
+        const rpc = vi.fn()
+            .mockResolvedValueOnce({ data: true, error: null })
+            .mockResolvedValueOnce({ data: mode === 'incomplete' ? [] : [stored], error: null })
+            .mockResolvedValueOnce({ data: [{ ...stored, id: mode === 'changed' ? 'other' : stored.id }], error: null })
+            .mockResolvedValue({ data: true, error: null });
+        mocks.getSupabaseAdmin.mockReturnValue({ ...supabase, rpc });
+        mocks.getPageConversationsBatch.mockResolvedValueOnce({ conversations: [{ id: 'thread',
+            updated_time: '2026-04-07T02:00:00Z', participants: { data: [{ id: stored.psid }] } }], nextCursor: null });
+        const response = await POST(createRequest(), { params: Promise.resolve({ pageId: 'page_1' }) });
+        const writes = rpc.mock.calls.filter(([name]) => name === 'tokko_horizontal_upsert_contacts');
+        expect(supabase.contactsUpsert).not.toHaveBeenCalled();
+        expect(writes[0][1]).toEqual({ p_page: 'page_1', p_ignore_duplicates: false,
+            p_rows: [expect.objectContaining({ page_id: 'page_1', psid: stored.psid })] });
+        expect(writes[0][1].p_rows[0]).not.toHaveProperty('name');
+        if (mode === 'incomplete') {
+            expect(writes).toHaveLength(1);
+            expect(response.status).toBe(503);
+            expect(mocks.getConversationMessages).not.toHaveBeenCalled();
+        } else {
+            expect(writes).toHaveLength(2);
+            expect(writes[1][1].p_rows[0]).toMatchObject({ name: stored.name, profile_pic: stored.profile_pic });
+            expect(await response.json()).toMatchObject(mode === 'stable' ? { synced: 1, failed: 0 } : { synced: 0, failed: 1 });
+        }
+        if (mode !== 'stable') expect(supabase.pageUpdateEq).not.toHaveBeenCalled();
+        expect(rpc).toHaveBeenCalledWith('release_page_sync_lease', expect.objectContaining({ p_page_id: 'page_1' }));
     });
 
     it('returns a reconnect action when Facebook rejects an expired Page token', async () => {

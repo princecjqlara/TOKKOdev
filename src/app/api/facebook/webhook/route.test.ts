@@ -400,6 +400,53 @@ function createSupabaseMockWithGenericUpsertFailure() {
 }
 
 describe('POST /api/facebook/webhook', () => {
+    it('uses the owner contact for inquiries, workflows and hourly statistics', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const supabase = createSupabaseMock();
+        const saved = { id: 'contact_row_1', page_id: 'page_row_1', psid: 'contact_psid_1', name: 'Jane Contact', profile_pic: null };
+        mocks.getUserProfile.mockResolvedValueOnce({ name: saved.name });
+        supabase.rpc.mockResolvedValueOnce({ data: [saved], error: null });
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        expect((await POST(createWebhookRequest())).status).toBe(200);
+        expect(supabase.rpc).toHaveBeenCalledWith('tokko_horizontal_upsert_contacts', {
+            p_page: saved.page_id, p_ignore_duplicates: false,
+            p_rows: [expect.objectContaining({ page_id: saved.page_id, psid: saved.psid, tokko_inquiry_origin_mid: 'mid.1',
+                first_interaction_at: new Date(1700000000000).toISOString(), last_inbound_at: new Date(1700000000000).toISOString() })]
+        });
+        expect(supabase.contactsUpsert).not.toHaveBeenCalled();
+        expect(mocks.captureWebhookInquiry).toHaveBeenCalledWith(supabase, saved.page_id, 'fb_page_1', expect.anything(), saved.id, true);
+        expect(mocks.handleFollowUpWorkflowContactReply).toHaveBeenCalledWith(expect.objectContaining({
+            contact: expect.objectContaining({ id: saved.id, page_id: saved.page_id, psid: saved.psid, name: saved.name })
+        }));
+        expect(supabase.rpc).toHaveBeenCalledWith('record_inbound_contact_hour', expect.objectContaining({ p_contact: saved.id }));
+    });
+
+    it('requests redelivery on owner failure without retrying a legacy upsert or insert', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const supabase = createSupabaseMockWithGenericUpsertFailure();
+        supabase.rpc.mockResolvedValueOnce({ data: null, error: { message: 'first_interaction_at' } });
+        mocks.getUserProfile.mockResolvedValueOnce({ name: 'Jane Contact' });
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        expect((await POST(createWebhookRequest())).status).toBe(500);
+        expect(supabase.rpc).toHaveBeenCalledOnce();
+        expect(supabase.contactsUpsert).not.toHaveBeenCalled();
+        expect(supabase.contactsInsert).not.toHaveBeenCalled();
+        expect(mocks.captureWebhookInquiry).not.toHaveBeenCalled();
+        expect(mocks.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it.each([{ id: 'other' }, { page_id: 'other' }, { psid: 'other' }])('rejects a mismatched owner contact %j', async changed => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const contact = { id: 'contact_row_1', page_id: 'page_row_1', psid: 'contact_psid_1', name: 'Jane Contact', profile_pic: null };
+        const supabase = createSupabaseMock({ existingContact: contact });
+        supabase.rpc.mockResolvedValueOnce({ data: [{ ...contact, ...changed }], error: null });
+        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        expect((await POST(createWebhookRequest())).status).toBe(500);
+        expect(supabase.rpc).toHaveBeenCalledOnce();
+        expect(mocks.captureWebhookInquiry).not.toHaveBeenCalled();
+        expect(mocks.handleFollowUpWorkflowContactReply).not.toHaveBeenCalled();
+    });
+
     it('records an inbound interaction and recalculates the contact hour in one request', async () => {
         const supabase = createSupabaseMock({ existingContact: { id: 'contact_row_1', name: 'Jane Contact' } });
         mocks.getSupabaseAdmin.mockReturnValue(supabase);

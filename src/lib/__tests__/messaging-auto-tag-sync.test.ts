@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createContactMessagingAutoTagger } from '../messaging-auto-tag-sync';
 
 function fixture() {
@@ -24,6 +24,19 @@ function fixture() {
 }
 
 describe('Page-scoped contact reuse', () => {
+    afterEach(() => vi.unstubAllEnvs());
+    it('routes stage tags to the saved contact without changing inquiry capture', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const f = fixture();
+        f.db.rpc.mockResolvedValueOnce({ data: { accepted: 1 }, error: null })
+            .mockResolvedValueOnce({ data: [], error: null });
+        expect(await f.tagger('person', f.messages)).toBe(true);
+        expect(f.db.rpc).toHaveBeenNthCalledWith(2, 'tokko_horizontal_upsert_children', {
+            p_relation: 'contact_tags', p_ignore_duplicates: true,
+            p_rows: [{ contact_id: 'contact', tag_id: 'qualified' }]
+        });
+        expect(f.assignments).toEqual([]);
+    });
     it('keeps tag-only stage echoes separate from ordered, timestamped inquiry events', async () => {
         const f = fixture();
         const at = '2026-12-17T02:00:00Z';

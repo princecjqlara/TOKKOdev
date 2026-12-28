@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NextRequest } from 'next/server';
 
 const mocks = vi.hoisted(() => ({
@@ -103,6 +103,9 @@ function createSupabaseMock(tagRows = [
 
     return {
         from,
+        rpc: vi.fn().mockResolvedValue({ data: [], error: null }),
+        userPageSingle,
+        contactsEqPage,
         contactsIn,
         upsert,
         activityInsert
@@ -110,6 +113,7 @@ function createSupabaseMock(tagRows = [
 }
 
 describe('POST /api/pages/[pageId]/contacts/bulk-add-tags', () => {
+    afterEach(() => vi.unstubAllEnvs());
     beforeEach(() => {
         vi.clearAllMocks();
     });
@@ -176,7 +180,33 @@ describe('POST /api/pages/[pageId]/contacts/bulk-add-tags', () => {
         expect(supabase.upsert.mock.calls.map((call) => call[0].length)).toEqual([500, 100]);
     });
 
-    it('rejects a tag owned by another page', async () => {
+    it('routes only authorized assignments and keeps the creator even when duplicates are ignored', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        mocks.getServerSession.mockResolvedValue({ user: { id: 'user_1' } });
+        const db = createSupabaseMock();
+        mocks.getSupabaseAdmin.mockReturnValue(db);
+        const post = () => POST(createRequest(), { params: Promise.resolve({ pageId: 'page_1' }) });
+        db.userPageSingle.mockResolvedValueOnce({ data: null });
+        expect((await post()).status).toBe(403);
+        db.contactsEqPage.mockResolvedValueOnce({ data: [], error: null });
+        expect((await post()).status).toBe(403);
+        expect(db.rpc).not.toHaveBeenCalled();
+        expect((await post()).status).toBe(200);
+        expect(db.rpc).toHaveBeenCalledExactlyOnceWith('tokko_horizontal_upsert_children', {
+            p_relation: 'contact_tags', p_ignore_duplicates: true,
+            p_rows: [{ contact_id: 'contact_1', tag_id: 'tag_1', created_by: 'user_1' }]
+        });
+        expect(db.activityInsert).toHaveBeenCalledOnce();
+        db.rpc.mockResolvedValueOnce({ error: { code: 'PGRST202', message: 'private details' } });
+        const failed = await post();
+        expect(failed.status).toBe(503);
+        expect(await failed.text()).not.toContain('private details');
+        expect(db.activityInsert).toHaveBeenCalledOnce();
+        expect(db.upsert).not.toHaveBeenCalled();
+    });
+
+    it.each(['0', '1'])('rejects a tag owned by another page with horizontal owners set to %s', async flag => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', flag);
         mocks.getServerSession.mockResolvedValue({ user: { id: 'user_1' } });
         const supabase = createSupabaseMock([
             { id: 'tag_other', owner_type: 'page', owner_id: 'page_2', page_id: 'page_2', is_shared: false }
@@ -192,5 +222,6 @@ describe('POST /api/pages/[pageId]/contacts/bulk-add-tags', () => {
 
         expect(response.status).toBe(400);
         expect(supabase.upsert).not.toHaveBeenCalled();
+        expect(supabase.rpc).not.toHaveBeenCalled();
     });
 });
