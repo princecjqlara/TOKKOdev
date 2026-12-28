@@ -3,6 +3,7 @@ import { configuration, placementKey, winner, bucket, destination } from '../sha
 import { resolveRows, pointer, shardRpc } from '../shards/transport.mjs';
 import { readShardDetails } from '../shards/read';
 import { indexedContacts } from '../shards/contacts';
+import { searchDirectory } from '../shards/search.mjs';
 
 const primary = 'a'.repeat(20);
 const sample = {id:'east',project:'b'.repeat(20),key:'sb_secret_'+'z'.repeat(30),limitMB:500,state:'active'};
@@ -16,6 +17,15 @@ const item = { token:t,contact_id:'c',page_id:'p',campaign_id:null,body:[{hour:3
 afterEach(()=>{vi.unstubAllEnvs();vi.unstubAllGlobals();});
 
 describe('contact routing',()=>{
+    it('requires explicit full coverage for compact Pages and rejects partial rebuilds',async()=>{
+        const slots=Array.from({length:16},(_,bucket)=>({bucket,bucketCount:16,node:'east',token:String(bucket),total:0}));
+        const rpc=vi.fn().mockResolvedValue({blocks:16,indexed:0,count:0,items:[]});
+        expect(await searchDirectory(slots,[sample],'page','',0,10,rpc)).toEqual({ids:[],count:0});
+        expect(await searchDirectory(slots.slice(1),[sample],'page','',0,10,rpc)).toBeNull();
+        expect(await searchDirectory(slots.map(s=>({...s,bucketCount:256})),[sample],'page','',0,10,rpc)).toBeNull();
+        expect(await searchDirectory(slots.map(({bucketCount,...s})=>s),[sample],'page','',0,10,rpc)).toBeNull();
+        expect(rpc).toHaveBeenCalledTimes(1);
+    });
     it('holds small Pages together and distributes large Pages evenly with minimal movement',()=>{
         const buckets = new Set<number>();
         for (let i=0; i<4096 && buckets.size<256; i++) buckets.add(bucket('page',String(i)));

@@ -136,7 +136,7 @@ function createSupabaseMock() {
     };
 }
 
-function createBestTimeSupabaseMock() {
+function createBestTimeSupabaseMock(remoteToken?: string, fullProfile = false) {
     const userPageSingle = vi.fn().mockResolvedValue({
         data: { page_id: 'page_1' },
         error: null
@@ -208,7 +208,10 @@ function createBestTimeSupabaseMock() {
                         return {
                             eq: () => ({
                                 in: (_column: string, contactIds: string[]) => Promise.resolve({
-                                    data: contactsRows.filter((contact) => contactIds.includes(contact.id)),
+                                    data: contactsRows.filter((contact) => contactIds.includes(contact.id))
+                                        .map(contact => remoteToken && contact.id === 'contact_2'
+                                            ? fullProfile ? {id:contact.id,profile_version:remoteToken,best_contact_hour:10,best_contact_hours:null}
+                                                : { ...contact, best_contact_hours: '@t1:db2:' + remoteToken } : contact),
                                     error: null
                                 })
                             })
@@ -622,11 +625,28 @@ describe('POST /api/pages/[pageId]/contacts/tracked-bulk-message', () => {
         expect(supabase.campaignRecipientsInsert.mock.calls.map((call) => call[0].length)).toEqual([5000, 2500, 2500]);
     });
 
-    it('schedules three best-time campaigns for tomorrow PH time without sending immediately', async () => {
+    afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+
+    it.each(['primary', 'mixed', 'offline', 'full', 'stale', 'wrongPage'])('schedules best-time campaigns with %s storage', async (storage) => {
         vi.useFakeTimers();
         vi.setSystemTime(new Date('2026-07-29T02:00:00.000Z'));
-        const supabase = createBestTimeSupabaseMock();
-        mocks.getSupabaseAdmin.mockReturnValue(supabase);
+        const token = 't'.repeat(22);
+        const fullProfile = ['full','stale','wrongPage'].includes(storage);
+        const supabase = createBestTimeSupabaseMock(storage === 'primary' ? undefined : token,fullProfile);
+        const profileRead = vi.fn().mockResolvedValue({error:null,data:[{
+            version:storage==='stale'?'outdated':token,body:{id:'contact_2',page_id:storage==='wrongPage'?'other':'page_1',
+                best_contact_hours:[{hour:10,count:4},{hour:16,count:3},{hour:21,count:2}]}
+        }]});
+        vi.stubEnv('TOKKO_SHARDS', JSON.stringify([{ id: 'db2', project: 'b'.repeat(20),
+            key: 'sb_secret_' + 'x'.repeat(30), state: 'active', limitMB: 500 }]));
+        const read = vi.fn(async (_url: string, init: RequestInit) => {
+            const args = JSON.parse(String(init.body));
+            if (storage === 'offline') throw Error('Unavailable');
+            return Response.json([{ token: args.p_tokens[0], contact_id: 'contact_2',
+                page_id: args.p_page, campaign_id: null, body: [{hour:10,count:4},{hour:16,count:3},{hour:21,count:2}] }]);
+        });
+        vi.stubGlobal('fetch', read);
+        mocks.getSupabaseAdmin.mockReturnValue({...supabase,rpc:profileRead});
 
         const response = await POST(createRequest({
             name: 'Best time bulk',
@@ -650,6 +670,16 @@ describe('POST /api/pages/[pageId]/contacts/tracked-bulk-message', () => {
 
         const body = await response.json();
 
+        expect(read).toHaveBeenCalledTimes(storage === 'primary' || fullProfile ? 0 : 1);
+        expect(profileRead).toHaveBeenCalledTimes(fullProfile ? 1 : 0);
+        if (fullProfile) expect(profileRead).toHaveBeenCalledWith('tokko_contact_profiles',{p_page:'page_1',p_ids:['contact_2']});
+        if (['offline','stale','wrongPage'].includes(storage)) {
+            expect(response.status).toBe(503);
+            expect(supabase.campaignsInsert).not.toHaveBeenCalled();
+            expect(supabase.campaignRecipientsInsert).not.toHaveBeenCalled();
+            expect(mocks.sendCampaignById).not.toHaveBeenCalled();
+            return;
+        }
         expect(response.status).toBe(200);
         expect(body.mode).toBe('best_time_next_day');
         expect(body.recipients).toBe(2);

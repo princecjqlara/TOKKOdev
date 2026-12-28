@@ -11,11 +11,11 @@ function order(a,b) {
 // remains authoritative. A missing or stale projection never implies zero matches.
 export async function searchDirectory(manifest,nodes,page,search,offset,size,rpc=shardRpc) {
     const limit = offset + size;
-    if (!Array.isArray(manifest) || manifest.length!==256 || !Number.isSafeInteger(offset) || offset<0 ||
+    if (!Array.isArray(manifest) || ![16,256].includes(manifest.length) || !Number.isSafeInteger(offset) || offset<0 ||
         !Number.isSafeInteger(size) || size<1 || size>100 || limit>1000 || search.length>120) return null;
     const groups=new Map();
     for (const [i,slot] of manifest.entries()) {
-        if (slot.bucket!==i || !Number.isSafeInteger(slot.total) || slot.total<0) return null;
+        if (slot.bucket!==i || (slot.bucketCount??256)!==manifest.length || !Number.isSafeInteger(slot.total) || slot.total<0) return null;
         if (!groups.has(slot.node)) groups.set(slot.node,[]);
         groups.get(slot.node).push(slot);
     }

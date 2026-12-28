@@ -1,3 +1,4 @@
+import { readShardDetails } from '@/lib/shards/read';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSessionFromRequest } from '@/lib/get-session';
 import { getSupabaseAdmin } from '@/lib/supabase';
@@ -458,7 +459,7 @@ export async function POST(
                 for (const psidBatch of chunkArray(Array.from(conversationPsids), SUPABASE_IN_FILTER_BATCH_SIZE)) {
                     const { data: batchContacts, error: existingContactsError } = await databaseRequest(supabase
                         .from('contacts')
-                        .select('psid,name,profile_pic')
+                        .select('id,psid,name,profile_pic,profile_version')
                         .eq('page_id', pageId)
                         .in('psid', psidBatch));
 
@@ -466,7 +467,7 @@ export async function POST(
                         throw existingContactsError;
                     }
 
-                    existingContacts.push(...(batchContacts || []));
+                    existingContacts.push(...await readShardDetails(batchContacts || [],pageId));
                 }
 
                 for (const existingContact of existingContacts || []) {

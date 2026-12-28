@@ -761,7 +761,7 @@ export async function POST(
             for (const batch of chunkArray(contactIds, SUPABASE_IN_FILTER_BATCH_SIZE)) {
                 const { data, error } = await supabase
                     .from('contacts')
-                    .select('id, best_contact_hour, best_contact_hours')
+                    .select('id, best_contact_hour, best_contact_hours, profile_version')
                     .eq('page_id', pageId)
                     .in('id', batch);
 
