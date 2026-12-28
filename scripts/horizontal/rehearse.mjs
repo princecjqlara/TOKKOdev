@@ -68,7 +68,7 @@ try {
         phase='DB2 isolated check';
         const empty=async()=> {
             const {rows:[check]}=await db2.query(`SELECT
-                (SELECT max(version) FROM horizontal.schema_migrations)='20261229_001' AND
+                (SELECT max(version) FROM horizontal.schema_migrations) IN ('20261229_001','20261229_002') AND
                 NOT EXISTS (SELECT FROM horizontal.buckets) AND
                 NOT EXISTS (SELECT FROM horizontal.campaign_gates) AND
                 NOT EXISTS (SELECT FROM horizontal.contacts) AS ok`);

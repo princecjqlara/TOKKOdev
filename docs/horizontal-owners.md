@@ -2,7 +2,7 @@
 
 ## Deployment state
 
-DB2 has an empty private schema at `horizontal.schema_migrations` version `20261229_001`. Its application roles have no schema access. It has zero bucket assignments and no active campaign gates. The production app still uses the profile split in [sharding.md](sharding.md). The owner modules in this branch are not connected to the production routes or scheduler.
+DB2 has an empty private schema at `horizontal.schema_migrations` version `20261229_002`. Its application roles have no schema access. It has zero bucket assignments and no active campaign gates. The production app still uses the profile split in [sharding.md](sharding.md). The owner modules in this branch are not connected to the production routes or scheduler.
 
 Do not apply `adopt.sql` to a running installation. It moves the existing relations out of their original schemas, which would interrupt the current dashboard, webhook, imports and queue workers. Deploying the code files alone does not switch data owners.
 
@@ -42,7 +42,7 @@ The size projection uses half the allocated bytes of all eight relations includi
 
 The application flag `TOKKO_HORIZONTAL_OWNERS=1` selects the service RPCs for conflict-aware writes. Keep it unset on the live profile split. The RPCs use the current placement for each contact. A stale placement, missing owner or mismatched Page aborts the operation. Existing list reads use service-only views and computed PostgREST relationships. A contact's profile version is null because its profile is on the same owner.
 
-1. Use `upgradeInactiveOwner()` from `scripts/horizontal/owner-upgrade.mjs` in an explicit rollback transaction on DB2 after verifying the backup and migration ledger. This changes the private upsert function and adds the owner commands for version `20261229_002`. It rejects an assigned DB2 or an unexpected version. Do not rerun the original installation. Install the same `ownerCommands()` after the primary adoption, store and queue steps.
+1. Skip the owner upgrade when cloning DB2 at `20261229_002`. For an unassigned baseline at `20261229_001`, back up the private catalog and upsert definition, rehearse `upgradeInactiveOwner()` and `reverseInactiveOwner()` from `scripts/horizontal/owner-upgrade.mjs` in an explicit rollback transaction and compare the restored catalog before applying the upgrade. Never rerun the original installation. Install the same `ownerCommands()` after the primary adoption, store and queue steps.
 2. Split `link.sql` at the coordinator marker. Bind a new random link secret locally inside each transaction. The new role reads eight live views and writes five command views. The primary verifies the existing TLS target and checks that the column layouts agree. Keep the operator credentials out of the app.
 3. On the coordinator install `compat.sql`, `write-coordinator.sql`, `recipient-coordinator.sql` and the coordinator sections of `claims.sql` and `mutations.sql`. Seed all placements before loading `insights-coordinator.sql`. Add `relationships.sql`, `import.sql`, `audience.sql` and `retention.sql` and reload the PostgREST schema cache. The loop completion function accepts both call shapes through its optional message ID. Removing the old overlapping overload fails if dependencies remain.
 4. Use the existing batch claim path exclusively. It holds Page and campaign locks, checks Stop and cooldown state and uses one token per batch. It claims the globally first eligible members across both owners. The receipt key includes the campaign, token and recipient. Full and partial retries must match the original payload. A foreign commit and the coordinator commit are separate. Reconcile uncertain outcomes before dispatching more messages.
@@ -58,7 +58,7 @@ The read-only inventory planned 147,255 contacts per owner from a snapshot of 29
 
 The primary reported 10 enabled application triggers, two dependent views and 11 foreign keys pointing outside the eight relations. The views are contact interactions and inquiry episode facts. The shared parent tables are Pages, campaigns, tags, users and workflow automations. On DB2 these parent rows are absent. Preserve their authorization and deletion semantics at the coordinator. Rehearse the effect of a shared parent disappearing during a write. In particular, a Page delete on a legacy primary can cascade only to local data.
 
-The DB2 upgrade was run in a rollback-only transaction. The check confirmed that the baseline ledger, upsert definition, view count, zero assignments and empty horizontal contacts table were unchanged afterward. The existing profile store was separate from this rehearsal.
+The DB2 upgrade was installed after a rollback rehearsal and a separate reverse migration check. All 107 baseline catalog entries matched after reversal. Postflight confirmed 13 views, zero assignments, zero horizontal contacts and no application access. The existing profile store remained separate.
 
 ## Remaining production dependencies
 
