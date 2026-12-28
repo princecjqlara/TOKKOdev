@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { ownerCommands,upgradeInactiveOwner } from './owner-upgrade.mjs';
 import { moveBucket } from './move.mjs';
+import { checkVolume } from './volume-fixture.mjs';
 const sql=name=>readFileSync(new URL('../../database/horizontal/'+name+'.sql',import.meta.url),'utf8');
 const split=name=>sql(name).split('-- COORDINATOR ONLY');
 const [ownerLink,coordLink]=split('link');
@@ -125,6 +126,10 @@ try{
     assert.equal((await main.query('SELECT FROM public.campaign_recipients')).rowCount,0);
     assert.equal((await main.query('SELECT FROM public.campaign_delivery_failures WHERE attempt_count=1')).rowCount,2);
     console.log('PASS real PostgreSQL FDW, owner counts',sizes,'sync, changes, rollback, two concurrent claimers, replay-safe accounting');
+    if(process.argv.includes('--volume')){
+        step='synthetic volume';
+        await checkVolume(main,peer,coordinator);
+    }
 }catch(e){
     console.error('Failed',step,e.code,e.message.replaceAll(secret,'[redacted]'),e.where?.split('\n').filter(x=>x.includes('function ')).slice(-3));
     process.exitCode=1;
