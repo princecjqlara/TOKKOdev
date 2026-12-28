@@ -36,13 +36,15 @@ async function profiles<T>(rows: T[], page: string): Promise<T[]> {
     return rows.map(raw=>{
         const row={...raw} as Profile;
         delete row.profile_version;
+        delete row.profile_pending;
         const profile=bodies.get(row.id as string);
         if (profile) {
             // Only restore fields requested by the original authorized query.
             for (const key of ['profile_pic','best_contact_hours','best_contact_confidence','interaction_count']) {
                 if (key in row) {
                     if (!(key in profile)) throw Error('Incomplete profile');
-                    row[key]=profile[key];
+                    // Unflushed edits on the primary take precedence, including 0 and [].
+                    row[key] ??= profile[key];
                 }
             }
         }

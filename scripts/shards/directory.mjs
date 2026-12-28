@@ -13,18 +13,18 @@ export async function indexStep(db,nodes,mode,rpc=shardRpc,limit=8) {
     if (!state.indexing) return { indexed:0,idle:true };
     const targets=nodes.filter(n=>n.id!==PRIMARY && n.state==='active' && !state.restricted.includes(n.id));
     if (!targets.length || targets.some(n=>!n.healthy || n.usedMB>=n.limitMB*0.85)) return { indexed:0,idle:true };
-    const pages=(await db.query('SELECT page_id FROM app_private.shard_split_pages ORDER BY page_id')).rows;
+    const pages=(await db.query('SELECT * FROM app_private.shard_split_pages ORDER BY page_id')).rows;
     const tasks=[];
-    for (const {page_id:page} of pages) {
+    for (const {page_id:page,bucket_count:width=256} of pages) {
         const existing=(await db.query(`SELECT bucket,node,EXISTS(SELECT FROM app_private.shard_dirty d
             WHERE d.page_id=s.page_id AND d.bucket=s.bucket) AS dirty
             FROM app_private.shard_directory s WHERE page_id=$1`,[page])).rows;
         const byBucket=new Map(existing.map(row=>[row.bucket,row]));
-        for(let b=0;b<256;b++) {
+        for(let b=0;b<width;b++) {
             const owner=winner(page+':'+b,targets);
             const current=byBucket.get(b);
             if (!current || current.node!==owner || current.dirty) {
-                tasks.push({page,bucket:b,node:owner,token:randomBytes(16).toString('base64url'),
+                tasks.push({page,width,bucket:b,node:owner,token:randomBytes(16).toString('base64url'),
                     priority:current ? (current.node===owner?2:1) : 0});
             }
         }
@@ -38,10 +38,13 @@ export async function indexStep(db,nodes,mode,rpc=shardRpc,limit=8) {
     const buckets=batch.map(t=>t.bucket);
     const dirty=(await db.query(`SELECT id FROM app_private.shard_dirty WHERE page_id=$1 AND bucket=ANY($2::int[])`,
         [page,buckets])).rows.map(r=>r.id);
-    const rows=(await db.query(`SELECT id,name,(extract(epoch FROM last_interaction_at)*1000000)::bigint::text AS stamp,
-        app_private.shard_bucket(page_id,psid) AS bucket FROM public.contacts
-        WHERE page_id=$1 AND app_private.shard_bucket(page_id,psid)=ANY($2::int[]) ORDER BY id`,
-        [page,buckets])).rows;
+    // The installed store sorts descending, with SQL nulls first. Encode
+    // missing times below every real contact timestamp to match the app.
+    const rows=(await db.query(`SELECT id,name,coalesce((extract(epoch FROM last_interaction_at)*1000000)::bigint::text,
+            '-9223372036854775808') AS stamp,
+        app_private.shard_bucket(page_id,psid)%$3::int AS bucket FROM public.contacts
+        WHERE page_id=$1 AND app_private.shard_bucket(page_id,psid)%$3::int=ANY($2::int[]) ORDER BY id`,
+        [page,buckets,rotated[0].width])).rows;
     await db.query(`INSERT INTO app_private.shard_retired(node,token,eligible_at)
         SELECT node,token,now()+interval '15 minutes' FROM jsonb_to_recordset($1::jsonb) v(node text,token text)`,
         [JSON.stringify(batch)]);
@@ -56,7 +59,7 @@ export async function indexStep(db,nodes,mode,rpc=shardRpc,limit=8) {
         }));
     }
     await transaction(db,async()=>{
-        const result=await db.query(`UPDATE app_private.shard_progress SET generation=generation+1
+        const result=await db.query(`UPDATE app_private.shard_progress SET generation=generation+1,last_run=now()
             WHERE generation=$1 RETURNING generation`,[state.generation]);
         if (!result.rows.length) throw Error('Competing directory writer');
         const released=await db.query(`DELETE FROM app_private.shard_retired r USING

@@ -83,6 +83,14 @@ try {
     await db.query('INSERT INTO app_private.shard_split_pages VALUES($1)',[page]);
     const before = await list(), beforeFailures = await failure();
     const two = nodes.slice(0,2);
+    await register(db,two,'directory',{expectedLayout:''});
+    await assert.rejects(register(db,two,'balance',{expectedLayout:''}),/Layout changed/);
+    await indexStep(db,two,'directory',rpc,16);
+    assert.equal(await one(db,'SELECT count(*)::int v FROM app_private.shard_directory'),16);
+    assert.equal(await directory(),null);
+    assert.deepEqual(await list(),before);
+    assert.deepEqual(await failure(),beforeFailures);
+    assert.equal(await one(db,'SELECT count(*)::int v FROM app_private.shard_pending'),0);
     await register(db,two,'growth');
     await scan(two,'growth');
     assert.deepEqual(await list(),before);
@@ -125,7 +133,7 @@ try {
     assert.equal(new Set(manifest.map(b=>b.node)).size,2);
     for (const q of ['','match','missing']) {
         const hits=await searchDirectory(manifest,nodes,page,q,10,25,rpc);
-        const expected=(await db.query(`SELECT id FROM contacts WHERE name ILIKE $1 ORDER BY last_interaction_at DESC,id`,['%'+q+'%'])).rows;
+        const expected=(await db.query(`SELECT id FROM contacts WHERE name ILIKE $1 ORDER BY last_interaction_at DESC NULLS LAST,id`,['%'+q+'%'])).rows;
         assert.deepEqual(hits,{ids:expected.slice(10,35).map(r=>r.id),count:expected.length});
     }
     await db.query("UPDATE contacts SET name='Changed' WHERE id=$1",[id]);

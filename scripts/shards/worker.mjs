@@ -23,11 +23,13 @@ export function fingerprint(nodes, mode) {
 }
 
 // Layout changes are explicit. A stale worker cannot reactivate an earlier layout.
-export async function register(db, nodes, mode) {
-    if (!['growth','balance','restore'].includes(mode) || !nodes.every(n => n.healthy)) throw Error('Invalid layout');
+export async function register(db, nodes, mode, { expectedLayout } = {}) {
+    if (!['growth','balance','restore','directory'].includes(mode) || !nodes.every(n => n.healthy)) throw Error('Invalid layout');
     const layout = fingerprint(nodes, mode);
     return transaction(db, async () => {
         const state = (await db.query('SELECT * FROM app_private.shard_progress FOR UPDATE')).rows[0];
+        if (expectedLayout !== undefined && (state.layout !== expectedLayout ||
+            !['disabled','directory'].includes(state.mode))) throw Error('Layout changed');
         const known = (await db.query('SELECT node,project FROM app_private.shard_registry')).rows;
         for (const item of known) {
             if (!nodes.some(n => n.id === item.node && n.project === item.project)) throw Error('Missing or replaced store');
@@ -39,17 +41,18 @@ export async function register(db, nodes, mode) {
         if (layout === state.layout) return false;
         await db.query(`INSERT INTO app_private.shard_split_pages(page_id)
             SELECT page_id FROM public.contacts GROUP BY page_id HAVING count(*)>=10000 ON CONFLICT DO NOTHING`);
-        if (mode!=='balance') {
+        const indexing = mode==='balance' || mode==='directory';
+        if (!indexing) {
             await db.query('DELETE FROM app_private.shard_directory');
             await db.query('DELETE FROM app_private.shard_dirty');
         }
         // Drain pre-registration writers before the first contact index can be published.
         // A 750 ms lock timeout aborts this layout change if the table is busy.
-        if (mode==='balance') await db.query('LOCK TABLE public.contacts IN SHARE MODE');
+        if (indexing) await db.query('LOCK TABLE public.contacts IN SHARE MODE');
         await db.query(`UPDATE app_private.shard_progress SET layout=$1, generation=generation+1,contacts_after=NULL,
             indexing=$3,mode=$4,
             next_size_check=now()+interval '1 day',
-            failure_campaign=NULL,failure_after=NULL,contacts_done=$2,failures_done=$2`, [layout,mode==='growth',mode==='balance',mode]);
+            failure_campaign=NULL,failure_after=NULL,contacts_done=$2,failures_done=$2`, [layout,mode==='growth'||mode==='directory',indexing,mode]);
         return true;
     });
 }
@@ -202,7 +205,7 @@ async function publish(db, moves, state, jobs) {
 
 // Use different admission and recovery thresholds. Transient latency or an outage
 // suspends work instead of remapping a database whose records cannot be checked.
-async function refreshPlacement(db, nodes, mode) {
+export async function refreshPlacement(db, nodes, mode) {
     const state = (await db.query('SELECT *,next_size_check<=now() AS check_size FROM app_private.shard_progress')).rows[0];
     if (state.layout !== fingerprint(nodes,mode)) throw Error('Register layout first');
     if (!nodes.every(n => n.healthy && Number.isFinite(n.usedMB))) throw Error('Health check required');
@@ -220,7 +223,7 @@ async function refreshPlacement(db, nodes, mode) {
             SELECT page_id FROM public.contacts GROUP BY page_id HAVING count(*)>=10000
             ON CONFLICT DO NOTHING RETURNING page_id`)).rows.length : 0;
         const scan = mode==='balance' && (added>0 || !isDeepStrictEqual(restricted,state.restricted));
-        if (added && mode==='balance') await db.query('LOCK TABLE public.contacts IN SHARE MODE');
+        if (added && (mode==='balance'||mode==='directory')) await db.query('LOCK TABLE public.contacts IN SHARE MODE');
         const fresh = (await db.query(`UPDATE app_private.shard_progress SET restricted=$1,
             next_size_check=CASE WHEN next_size_check<=now() THEN now()+interval '1 day' ELSE next_size_check END,
             contacts_after=CASE WHEN $2 THEN NULL ELSE contacts_after END,

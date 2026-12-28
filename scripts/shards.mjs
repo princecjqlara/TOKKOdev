@@ -6,8 +6,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { validateUsageAuditTarget } from './audit-database-usage.mjs';
 import { PRIMARY } from '../src/lib/shards/placement.mjs';
 import { serverShards, shardRpc } from '../src/lib/shards/transport.mjs';
-import { collect, fingerprint, register, step, transaction } from './shards/worker.mjs';
+import { collect, register, step, transaction } from './shards/worker.mjs';
 import { indexStep } from './shards/directory.mjs';
+import { automatic } from './shards/automatic.mjs';
+import { compactIdleIndex } from './shards/maintenance.mjs';
+import { verifyDirectory } from './shards/verify-directory.mjs';
 
 const project = JSON.parse(fs.readFileSync(new URL('../config/deployment.json',import.meta.url),'utf8')).databaseProject;
 const env = process.env;
@@ -19,7 +22,10 @@ const report = data => console.log(JSON.stringify(data));
 let connection;
 async function connect(ref, url) {
     stage = 'validate SQL project';
-    const cfg = ref===project ? env : {NEXT_PUBLIC_SUPABASE_URL:'https://'+ref+'.supabase.co',DATABASE_URL:url};
+    const writer = ['run','register','collect','auto'].includes(action);
+    if (writer) ensure(env.DATABASE_POOLER_URL_5432 && new URL(env.DATABASE_POOLER_URL_5432).port==='5432');
+    const cfg = writer ? {...env,DATABASE_POOLER_URL_6543:undefined} :
+        ref===project ? env : {NEXT_PUBLIC_SUPABASE_URL:'https://'+ref+'.supabase.co',DATABASE_URL:url};
     const { connectionString } = validateUsageAuditTarget(cfg,ref);
     const parsed = new URL(connectionString);
     ensure(parsed.pathname==='/postgres' && !parsed.search && !parsed.hash);
@@ -27,9 +33,32 @@ async function connect(ref, url) {
     const ca = env.TOKKO_SQL_CA_FILE || '.vercel/tokko-shard-prod-ca-2021.crt';
     if (env.TOKKO_SQL_CA_FILE || fs.existsSync(ca)) ssl.ca = fs.readFileSync(resolve(ca),'utf8');
     stage = 'verified TLS connection';
-    connection = new pg.Client({connectionString,ssl,connectionTimeoutMillis:8000,query_timeout:20000});
+    // A complete ownership audit scans DB2 locators in bounded FDW fetches.
+    // Keep normal operator commands on their shorter deadline.
+    connection = new pg.Client({connectionString,ssl,connectionTimeoutMillis:8000,
+        query_timeout:action==='profile-status'?190000:20000});
     connection.on('error',()=>{});
     await connection.connect();
+    if (writer) {
+        stage='operator lock';
+        const lock=await connection.query("SELECT pg_try_advisory_lock(hashtextextended('tokko.shards.auto',0)) acquired");
+        ensure(lock.rows[0].acquired);
+        stage='check hosted operator';
+        const hosted=await connection.query("SELECT to_regclass('tokko_operator.pending') IS NOT NULL AS installed");
+        if (hosted.rows[0].installed) {
+            const running=await connection.query(`SELECT EXISTS(SELECT FROM cron.job WHERE jobname='tokko-db2-directory' AND active)
+                OR EXISTS(SELECT FROM tokko_operator.pending) AS busy`);
+            ensure(!running.rows[0].busy);
+            const {rows:[profile]}=await connection.query("SELECT to_regclass('tokko_operator.profile_control') IS NOT NULL AS installed");
+            if (profile.installed) {
+                const {rows:[owner]}=await connection.query(`SELECT mode='off' AND NOT readers_verified
+                    AND NOT EXISTS(SELECT FROM public.contacts WHERE profile_version IS NOT NULL)
+                    AND NOT EXISTS(SELECT FROM cron.job WHERE jobname='tokko-contact-ownership' AND active)
+                    AS safe FROM tokko_operator.profile_control`);
+                ensure(owner?.safe);
+            }
+        }
+    }
     return connection;
 }
 
@@ -74,6 +103,124 @@ async function main() {
         ensure(node && (!opt || opt==='--apply'));
         return install(node,opt==='--apply');
     }
+    if (action==='verify-directory') {
+        ensure(!arg && !opt);
+        const db=await connect(project);
+        stage='read-only directory comparison';
+        const result=await verifyDirectory(db,shards);
+        report(result);
+        if (!result.pages || result.ready!==result.pages) process.exitCode=2;
+        return;
+    }
+    if (action==='profile-status') {
+        ensure(!arg && !opt);
+        const db=await connect(project);
+        stage='read-only profile ownership audit';
+        async function auditOnce() {
+            await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+            try {
+                await db.query("SET LOCAL statement_timeout='180s'");
+                const {rows:[control]}=await db.query(`SELECT c.mode,c.activated,c.readers_verified,c.last_run,c.moved,c.restored,
+                    j.active,j.schedule, EXISTS(SELECT FROM app_private.shard_registry r WHERE r.node='db2'
+                        AND r.project=$1 AND 'host=db.'||r.project||'.supabase.co'=ANY(f.srvoptions)
+                        AND 'sslmode=verify-full'=ANY(f.srvoptions)) AS bound,
+                    (SELECT count(*)::int FROM cron.job_run_details d WHERE d.jobid=j.jobid
+                        AND d.status='failed' AND d.start_time>=now()-interval '24 hours') failed_runs_24h
+                    FROM tokko_operator.profile_control c CROSS JOIN pg_foreign_server f
+                    LEFT JOIN cron.job j ON j.jobname='tokko-contact-ownership'
+                    WHERE f.srvname='tokko_profile_store'`,[shards.find(n=>n.id==='db2')?.project]);
+                ensure(control?.bound);
+                const {rows:[counts]}=await db.query(`SELECT count(*)::int contacts,
+                    (count(*)-count(DISTINCT (page_id,psid)))::int duplicate_identities,
+                    count(*) FILTER(WHERE profile_version IS NULL)::int primary_owned,
+                    count(profile_version)::int db2_owned,
+                    (count(profile_version)-count(DISTINCT profile_version))::int duplicate_versions,
+                    count(*) FILTER(WHERE profile_pending)::int pending_edits,
+                    (count(*) FILTER(WHERE page_id IS NOT NULL AND psid<>''
+                        AND jsonb_typeof(best_contact_hours) IS DISTINCT FROM 'string')/2)::int db2_target,
+                    (SELECT count(*)::int FROM public.campaign_recipients) queued
+                    FROM public.contacts`);
+                const {rows:[audit]}=await db.query(`WITH remote AS MATERIALIZED (
+                    SELECT version,contact_id,page_id,psid FROM tokko_operator.remote_profiles
+                ), owners AS (
+                    SELECT id,page_id,psid,profile_version FROM public.contacts WHERE profile_version IS NOT NULL
+                ) SELECT count(*) FILTER(WHERE o.id IS NOT NULL AND
+                    (r.contact_id,r.page_id,r.psid) IS DISTINCT FROM (o.id,o.page_id,o.psid))::int broken_references,
+                    count(*) FILTER(WHERE o.id IS NULL AND t.version IS NULL)::int unreferenced,
+                    count(*) FILTER(WHERE t.version IS NOT NULL AND o.id IS NOT NULL)::int retired_but_live,
+                    count(*) FILTER(WHERE t.version IS NOT NULL)::int retired
+                    FROM owners o FULL JOIN remote r ON r.version=o.profile_version
+                    LEFT JOIN tokko_operator.profile_retired t ON t.version=r.version`);
+                return {...control,...counts,...audit};
+            } finally { await db.query('ROLLBACK'); }
+        }
+        // The first FDW statement can see a newer DB2 snapshot than the
+        // primary. Recheck a discrepancy in a fresh transaction, without
+        // holding up the writer or suppressing a persistent mismatch.
+        let result=await auditOnce();
+        const retried=!!(result.unreferenced || result.broken_references || result.retired_but_live);
+        if (retried) {
+            await sleep(1500);
+            result=await auditOnce();
+        }
+        report({readOnly:true,retried,...result});
+        if (result.duplicate_identities || result.duplicate_versions || result.broken_references ||
+            result.unreferenced || result.retired_but_live || result.failed_runs_24h ||
+            (result.active && (!result.readers_verified || result.mode==='off'))) process.exitCode=2;
+        return;
+    }
+    if (action==='hosted-status') {
+        ensure(!arg && !opt);
+        const db=await connect(project);
+        stage='hosted directory status';
+        const result=(await db.query(`SELECT j.active, j.schedule, s.activated, s.last_status,
+            s.last_ok, s.failures, s.refreshed, s.retry_after, s.store_bytes,
+            p.mode, p.indexing, p.layout=s.layout AS matches,
+            EXISTS(SELECT FROM app_private.shard_registry WHERE node='db2' AND project=s.project
+                AND project=$1) AS bound,
+            pg_database_size(current_database()) AS primary_bytes,
+            (SELECT count(*) FROM app_private.shard_directory) AS buckets,
+            (SELECT coalesce(sum(total),0) FROM app_private.shard_directory) AS indexed_contacts,
+            (SELECT count(*) FROM app_private.shard_split_pages) AS pages,
+            (SELECT count(*) FROM app_private.shard_dirty) AS outstanding_edits,
+            (SELECT count(*) FROM app_private.shard_retired WHERE eligible_at<=now()) AS expired,
+            (SELECT sent FROM tokko_operator.pending) AS pending_since,
+            (SELECT r.status FROM cron.job_run_details r WHERE r.jobid=j.jobid
+                ORDER BY start_time DESC LIMIT 1) AS last_cron_result,
+            (SELECT count(*) FROM cron.job_run_details r WHERE r.jobid=j.jobid
+                AND r.status='failed' AND start_time>=now()-interval '24 hours') AS failed_runs_24h,
+            coalesce(s.last_ok<now()-interval '13 hours',true) AS stale
+            FROM tokko_operator.state s CROSS JOIN app_private.shard_progress p
+            LEFT JOIN cron.job j ON j.jobname='tokko-db2-directory'`,
+            [shards.find(node=>node.id==='db2')?.project])).rows[0];
+        ensure(result);
+        report({readOnly:true,...result});
+        if (!result.active || !result.matches || !result.bound || result.mode!=='directory' ||
+            !result.indexing || result.failures || result.last_cron_result==='failed' ||
+            (result.activated && (result.stale || result.last_status!=='verified'))) process.exitCode=2;
+        return;
+    }
+    if (action==='auto') {
+        ensure(!arg && !opt);
+        const db=await connect(project);
+        stage='automatic maintenance';
+        await db.query("SET lock_timeout='750ms'; SET statement_timeout='15s'");
+        const maintenance=await compactIdleIndex(db,primary.limitMB).catch(()=>'check-index-health');
+        stage='automatic sharding';
+        const result=await automatic(db,primary,shards,{
+            ready:env.TOKKO_SHARD_READERS_READY, token:env.TOKKO_DB2_MANAGEMENT_TOKEN,
+            rpc:async (store,operation,args)=>{
+                stage='store '+operation;
+                const value=await shardRpc(store,operation,args,(url,init)=>
+                    fetch(url,{...init,signal:AbortSignal.timeout(20000)}));
+                stage='automatic sharding';
+                return value;
+            }
+        });
+        report({maintenance,...result});
+        if (!['below-threshold','idle','in-progress','directory-only','restore-requested','restoring'].includes(result.status)) process.exitCode=2;
+        return;
+    }
     ensure(['check','register','run','collect'].includes(action));
     if (action==='check' || action==='collect') ensure(!arg && !opt);
     else ensure(['balance','growth','restore'].includes(arg));
@@ -97,27 +244,8 @@ async function main() {
             nodes.push({...store,healthy:true,usedMB:status.usedBytes/1e6});
         }
         if (action==='check') {
-            stage='verify shard registry and worker state';
-            const status=meta.ready ? (await db.query(`SELECT mode,layout,restricted,last_run,moved,
-                (SELECT count(*)::int FROM app_private.shard_pending) AS pending,
-                (SELECT count(*)::int FROM app_private.shard_directory) AS buckets,
-                (SELECT coalesce(jsonb_object_agg(node,project),'{}') FROM app_private.shard_registry) AS registry
-                FROM app_private.shard_progress`)).rows[0] : null;
-            ensure(!meta.ready || status);
-            const mode=status?.mode ?? 'disabled';
-            const registryMatches=Boolean(status && Object.keys(status.registry).length===shards.length &&
-                shards.every(n=>status.registry[n.id]===n.project));
-            const layoutMatches=mode==='disabled' ? null : status.layout===fingerprint(nodes,mode);
-            const enabled=registryMatches && layoutMatches && ['growth','balance'].includes(mode);
-            report({readOnly:true,coordinatorInstalled:meta.ready,mode,registryMatches,layoutMatches,
-                lastRun:status?.last_run ?? null,moved:status?.moved ?? 0,pending:status?.pending ?? 0,
-                searchBuckets:status?.buckets ?? 0,nodes:nodes.map(({id,usedMB,limitMB,state})=>{
-                    const threshold=status?.restricted.includes(id) ? 0.75 : 0.85;
-                    const capacityAvailable=state==='active' && usedMB<limitMB*threshold;
-                    return {id,usedMB,limitMB,state,capacityAvailable,
-                        accepting:Boolean(enabled && capacityAvailable)};
-                })});
-            if (meta.ready && (!registryMatches || layoutMatches===false)) process.exitCode=1;
+            report({readOnly:true,coordinatorInstalled:meta.ready,nodes:nodes.map(({id,usedMB,limitMB,state})=>
+                ({id,usedMB,limitMB,state,accepting:state==='active' && usedMB<limitMB*0.85}))});
             return;
         }
         stage='coordinator ledger';
@@ -134,5 +262,9 @@ async function main() {
     }
 }
 try { await main(); }
-catch { console.error('Shard operation stopped during '+stage+'. Check the private configuration and docs/sharding.md.'); process.exitCode=1; }
+catch (error) {
+    const code = /^[0-9A-Z]{5}$/.test(error?.code) ? ' ('+error.code+')' : '';
+    console.error('Shard operation stopped during '+stage+code+'. Check the private configuration and docs/sharding.md.');
+    process.exitCode=1;
+}
 finally { if(connection) await connection.end().catch(()=>{}); }

@@ -17,6 +17,17 @@ const item = { token:t,contact_id:'c',page_id:'p',campaign_id:null,body:[{hour:3
 afterEach(()=>{vi.unstubAllEnvs();vi.unstubAllGlobals();});
 
 describe('contact routing',()=>{
+    it('merges pending resync edits without reviving stale fields or exposing ownership', async()=>{
+        vi.stubEnv('TOKKO_SHARDS',JSON.stringify([{...sample,id:'db2'}]));
+        vi.stubGlobal('fetch',vi.fn(async()=>Response.json([{version:'v',body:{
+            id:'c',page_id:'p',psid:'u',best_contact_hours:[{hour:8}],interaction_count:9,
+            profile_pic:'before',best_contact_confidence:'old'
+        }}])));
+        const rows=await readShardDetails([{id:'c',page_id:'p',psid:'u',profile_version:'v',
+            profile_pending:true,best_contact_hours:[],interaction_count:0,profile_pic:null,best_contact_confidence:'new'}],'p');
+        expect(rows).toEqual([{id:'c',page_id:'p',psid:'u',best_contact_hours:[],interaction_count:0,
+            profile_pic:'before',best_contact_confidence:'new'}]);
+    });
     it('requires explicit full coverage for compact Pages and rejects partial rebuilds',async()=>{
         const slots=Array.from({length:16},(_,bucket)=>({bucket,bucketCount:16,node:'east',token:String(bucket),total:0}));
         const rpc=vi.fn().mockResolvedValue({blocks:16,indexed:0,count:0,items:[]});
