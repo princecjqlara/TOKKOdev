@@ -621,11 +621,15 @@ export async function DELETE(request: NextRequest) {
             );
         }
 
-        // Delete recipients first
-        await supabase
-            .from('campaign_recipients')
-            .delete()
-            .eq('campaign_id', id);
+        // In owner mode the campaign trigger checks both queues before it
+        // removes terminal history. A separate delete can lose a manual Stop.
+        const horizontal = process.env.TOKKO_HORIZONTAL_OWNERS === '1';
+        if (!horizontal) {
+            await supabase
+                .from('campaign_recipients')
+                .delete()
+                .eq('campaign_id', id);
+        }
 
         // Delete campaign
         const { error } = await supabase
@@ -633,6 +637,10 @@ export async function DELETE(request: NextRequest) {
             .delete()
             .eq('id', id);
 
+        if (horizontal && error?.code === '23503') {
+            throw new AccessError(409, 'This campaign has active work or queued recipients. Its queue is unchanged.');
+        }
+        if (horizontal && error) throw new AccessError(503, 'Could not confirm campaign deletion. Refresh before retrying.');
         if (error) throw error;
 
         await recordPageActivity(supabase, {

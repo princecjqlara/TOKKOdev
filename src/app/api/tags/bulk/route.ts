@@ -85,11 +85,13 @@ export async function DELETE(request: NextRequest) {
             );
         }
 
-        // Delete contact_tags first
-        await supabase
-            .from('contact_tags')
-            .delete()
-            .in('tag_id', allowedTagIds);
+        // The shared parent trigger removes links from both owners.
+        if (process.env.TOKKO_HORIZONTAL_OWNERS !== '1') {
+            await supabase
+                .from('contact_tags')
+                .delete()
+                .in('tag_id', allowedTagIds);
+        }
 
         // Delete tags
         const { error } = await supabase

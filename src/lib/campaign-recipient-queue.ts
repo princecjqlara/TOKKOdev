@@ -28,22 +28,65 @@ export type CampaignRecipientResult = {
 
 function validBatch(data: unknown, batchSize: number): ClaimedCampaignRecipient[] {
     if (!Array.isArray(data) || data.length > batchSize || data.some(row =>
-        typeof row?.contact_id !== 'string' || !row.contact_id || typeof row?.claim_token !== 'string' || !row.claim_token)) {
+        typeof row?.contact_id !== 'string' || !row.contact_id || typeof row?.claim_token !== 'string' || !row.claim_token)
+        || new Set(data.map(row => row.contact_id)).size !== data.length) {
         throw new Error('Database did not return a valid campaign recipient batch.');
     }
     return data as ClaimedCampaignRecipient[];
 }
 
-export async function claimCampaignSlice({ supabase, campaignId, batchSize, dueAt, includeUnscheduledRecipients = false }: {
-    supabase: SupabaseAdmin; campaignId: string; batchSize: number; dueAt?: string; includeUnscheduledRecipients?: boolean;
+export async function claimCampaignSlice({ supabase, campaignId, batchSize, dueAt, includeUnscheduledRecipients = false, pageOwner }: {
+    supabase: SupabaseAdmin; campaignId: string; batchSize: number; dueAt?: string; includeUnscheduledRecipients?: boolean; pageOwner?: string;
 }) {
-    const { data, error } = await databaseRequest(supabase.rpc('tokko_claim_campaign_slice', {
+    const horizontal = process.env.TOKKO_HORIZONTAL_OWNERS === '1';
+    if (horizontal && !pageOwner) throw new Error('Missing Page delivery lease.');
+    const { data, error } = await databaseRequest(supabase.rpc(horizontal ? 'tokko_horizontal_claim_campaign_slice' : 'tokko_claim_campaign_slice', {
         p_campaign_id: campaignId, p_batch_size: batchSize, p_due_at: dueAt || null,
+        ...(horizontal ? { p_page_owner: pageOwner } : {}),
         p_include_unscheduled: includeUnscheduledRecipients
     }));
     if (error) throw error;
     if (typeof data?.status !== 'string' || !data.status) throw new Error('Database did not return a campaign state.');
-    return { status: data.status as string, batch: validBatch(data.batch, batchSize) };
+    const batch = validBatch(data.batch, batchSize);
+    if (batch.some(row => row.claim_token !== batch[0].claim_token) || (batch.length && data.status !== 'sending')) {
+        throw new Error('Database returned inconsistent campaign claims.');
+    }
+    return { status: data.status as string, batch };
+}
+
+// Coalesce only concurrent starts for this batch. Never cache a positive
+// authorization for later starts, multipart messages or provider retries.
+export function createDispatchGuard(supabase: SupabaseAdmin, campaignId: string, pageOwner: string, claimToken: string) {
+    type Start = { id: string; resolve: (allowed: boolean) => void };
+    const ready: Start[] = [];
+    let active = false;
+    let denied = false;
+    async function flush() {
+        while (ready.length) {
+            const group = ready.splice(0, 100);
+            if (!denied) {
+                try {
+                    const { data, error } = await databaseRequest(supabase.rpc('tokko_horizontal_check_dispatch', {
+                        p_campaign_id: campaignId, p_page_owner: pageOwner, p_claim_token: claimToken,
+                        p_contacts: group.map(item => item.id)
+                    }));
+                    denied = Boolean(error) || data !== true;
+                } catch {
+                    denied = true;
+                }
+            }
+            for (const start of group) start.resolve(!denied);
+        }
+        active = false;
+    }
+    return (id: string) => new Promise<boolean>(resolve => {
+        if (denied) { resolve(false); return; }
+        ready.push({ id, resolve });
+        if (!active) {
+            active = true;
+            queueMicrotask(() => void flush());
+        }
+    });
 }
 
 export async function claimCampaignRecipients({
@@ -152,6 +195,15 @@ export async function releaseCampaignRecipientBatch({
     // Keep recoverable page/template/service failures pending. The claim-token
     // guard prevents an expired worker from releasing a newer worker's claim.
     for (let offset = 0; offset < contactIds.length; offset += 100) {
+        const contacts = contactIds.slice(offset, offset + 100);
+        if (process.env.TOKKO_HORIZONTAL_OWNERS === '1') {
+            const { data, error } = await databaseRequest(supabase.rpc('tokko_horizontal_release_campaign_claims', {
+                p_campaign_id: campaignId, p_claim_token: claimToken, p_contacts: contacts
+            }));
+            if (error) throw error;
+            if (data !== contacts.length) throw new Error('Could not confirm every claim release.');
+            continue;
+        }
         const { error } = await databaseRequest(supabase
             .from('campaign_recipients')
             .update({
@@ -163,7 +215,7 @@ export async function releaseCampaignRecipientBatch({
             .eq('campaign_id', campaignId)
             .eq('status', 'processing')
             .eq('claim_token', claimToken)
-            .in('contact_id', contactIds.slice(offset, offset + 100)));
+            .in('contact_id', contacts));
 
         if (error) throw error;
     }

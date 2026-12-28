@@ -77,28 +77,31 @@ async function catalog(){
           'pause_campaign_delivery','finish_contact_import_slice') ORDER BY 1`);
     return {grants,source};
 }
-async function validateRole(){
-    phase='verify DB2 read restrictions';
+const commands=['claim_batch','mutate','recipient_batch','write_batch','write_insight'];
+async function validateRole(writable=false){
+    phase='verify DB2 privileges';
     const g=await one(peer,`SELECT rolcanlogin AND NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb
         AND NOT rolinherit AND NOT rolbypassrls AND rolconnlimit=8
-        AND rolconfig @> ARRAY['default_transaction_read_only=on']
+        AND coalesce(rolconfig @> ARRAY['default_transaction_read_only=on'],false)=(NOT $1::boolean)
         AND NOT EXISTS(SELECT FROM pg_auth_members WHERE member=r.oid)
         AND NOT EXISTS(SELECT FROM pg_class c WHERE c.relnamespace='horizontal'::regnamespace
-            AND (has_table_privilege(r.oid,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+            AND (has_table_privilege(r.oid,c.oid,'UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                OR has_table_privilege(r.oid,c.oid,'INSERT') IS DISTINCT FROM ($1 AND c.relname=ANY($2::text[]))
                 OR (c.relkind<>'v' AND has_table_privilege(r.oid,c.oid,'SELECT'))))
         AND NOT EXISTS(SELECT FROM pg_proc p WHERE p.pronamespace='horizontal'::regnamespace
             AND has_function_privilege(r.oid,p.oid,'EXECUTE'))
         AND (SELECT count(*) FROM pg_class c WHERE c.relnamespace='horizontal'::regnamespace
             AND relkind='v' AND has_table_privilege(r.oid,c.oid,'SELECT'))=13
-        AND (SELECT array_agg(version ORDER BY version) FROM horizontal.routing_migrations)=ARRAY['20261229_001']
-        AS valid FROM pg_roles r WHERE rolname='tokko_horizontal_link'`);
+        AND (SELECT array_agg(version ORDER BY version) FROM horizontal.routing_migrations)=$3::text[]
+        AS valid FROM pg_roles r WHERE rolname='tokko_horizontal_link'`,
+        [writable,commands,writable?['20261229_001','20261229_002']:['20261229_001']]);
     ensure(g.valid);
 }
-async function verify(){
-    await validateRole();
+async function verify(writable=false){
+    await validateRole(writable);
     phase='verify foreign link and schema access';
     const policy=await one(main,`SELECT (SELECT array_agg(version ORDER BY version) FROM horizontal.routing_migrations)
-        =ARRAY['20261229_001','20261229_002']
+        =$1::text[]
         AND NOT EXISTS(SELECT FROM unnest(ARRAY['anon','authenticated','service_role']) r
             WHERE has_schema_privilege(r,'horizontal','USAGE') OR has_schema_privilege(r,'horizontal_peer','USAGE')
             OR has_server_privilege(r,'tokko_horizontal_store','USAGE'))
@@ -107,8 +110,9 @@ async function verify(){
             'sslmode=verify-full','sslrootcert=/etc/ssl/certs/postgres/ca.crt','updatable=false','truncatable=false'])
         AND (SELECT count(*) FROM pg_user_mappings WHERE srvname='tokko_horizontal_store')=1
         AND NOT EXISTS(SELECT FROM pg_foreign_table f JOIN pg_class c ON c.oid=f.ftrelid
-            WHERE c.relnamespace='horizontal_peer'::regnamespace AND f.ftoptions @> ARRAY['updatable=true'])
-        AS valid`);
+            WHERE c.relnamespace='horizontal_peer'::regnamespace AND
+            ((f.ftoptions @> ARRAY['updatable=true']) IS DISTINCT FROM ($2 AND c.relname=ANY($3::text[]))))
+        AS valid`,[writable?['20261229_001','20261229_002','20261229_003']:['20261229_001','20261229_002'],writable,commands]);
     ensure(policy.valid);
     phase='compare foreign view columns';
     const layout=(schema,kind)=>`SELECT c.relname,a.attname,format_type(a.atttypid,a.atttypmod) kind,a.attnum
@@ -144,9 +148,99 @@ async function verify(){
     ensure(queue.differences===0&&queue.memberships===queue.recipients);
     return {buckets:count.n,contacts:c.routed,foreignViews:13,queue};
 }
+async function enableWrites(){
+    const [db2Up,primaryUp]=sql('enable-writes').split('-- COORDINATOR ONLY');
+    const [primaryDown,db2Down]=sql('disable-writes').split('-- DB2 ONLY');
+    ensure(primaryUp&&db2Down);
+    phase='capture read link settings';
+    async function snapshot(){
+        const role=await rows(peer,"SELECT rolconfig FROM pg_roles WHERE rolname='tokko_horizontal_link'");
+        const link=await rows(main,`SELECT c.relname,f.ftoptions,c.relacl FROM pg_foreign_table f
+            JOIN pg_class c ON c.oid=f.ftrelid WHERE c.relnamespace='horizontal_peer'::regnamespace ORDER BY c.relname`);
+        return JSON.stringify({role,link,backup:await catalog()});
+    }
+    const before=await snapshot();
+    const dir='.vercel/private-backups/horizontal-write-link-'+Date.now();
+    fs.mkdirSync(dir,{mode:0o700});
+    fs.writeFileSync(dir+'/baseline.json',before,{mode:0o600,flag:'wx'});
+    fs.writeFileSync(dir+'/reverse.sql',sql('disable-writes'),{mode:0o600,flag:'wx'});
+    ensure(fs.readFileSync(dir+'/baseline.json','utf8')===before);
+    phase='DB2 write rehearsal';
+    await begin(peer);
+    await peer.query(db2Up);
+    await validateRole(true);
+    await peer.query(sql('probe-owner'));
+    await peer.query('ROLLBACK');
+    phase='DB2 write reversal';
+    await begin(peer);
+    await peer.query(db2Up);
+    await peer.query(db2Down);
+    await validateRole();
+    await peer.query('ROLLBACK');
+    phase='primary write reversal';
+    await begin(main);
+    await main.query(primaryUp);
+    await main.query(primaryDown);
+    await main.query('ROLLBACK');
+    ensure(before===await snapshot());
+    console.log({readLinkBackedUp:true,reversed:true,ownerProbeRolledBack:true});
+    let peerCommitted=false,commitAttempt=false;
+    try{
+        phase='activate DB2 command grants';
+        await begin(peer);
+        await peer.query(db2Up);
+        await validateRole(true);
+        await peer.query('COMMIT');
+        peerCommitted=true;
+        phase='test remote command and rollback';
+        await begin(main);
+        await main.query(primaryUp);
+        // Empty synthetic scope exercises the foreign INSERT/RETURNING and
+        // transaction fence. This never dispatches or claims a real recipient.
+        const {id}=await one(main,'SELECT gen_random_uuid() id');
+        const probe=await one(main,`INSERT INTO horizontal_peer.claim_batch(campaign_id,page_id,generation,
+            authorized_until,token,batch_size,include_unscheduled,stale_before)
+            VALUES($1,gen_random_uuid(),1,clock_timestamp()+interval '60 seconds',gen_random_uuid(),
+                1,true,clock_timestamp()-interval '10 minutes') RETURNING result`,[id]);
+        ensure(Array.isArray(probe.result)&&probe.result.length===0);
+        await main.query('ROLLBACK');
+        ensure(!(await one(peer,'SELECT EXISTS(SELECT FROM horizontal.claim_fences WHERE campaign_id=$1) found',[id])).found);
+        phase='verify unassigned writes are rejected';
+        await begin(main);
+        await main.query(primaryUp);
+        const page='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+        const {bucket}=await one(main,"SELECT horizontal.bucket_for($1,'synthetic-link') bucket",[page]);
+        let rejected=false;
+        try{
+            await main.query(`INSERT INTO horizontal_peer.write_batch(relation_name,page_id,items,operation)
+                VALUES('contacts',$1,$2,'merge') RETURNING result`,[page,JSON.stringify([{page_id:page,psid:'synthetic-link',bucket,epoch:1}])]);
+        }catch(e){if(e.code!=='40001')throw e;rejected=true;}
+        await main.query('ROLLBACK');
+        ensure(rejected);
+        phase='activate guarded command tables';
+        await begin(main);
+        await main.query(primaryUp);
+        commitAttempt=true;
+        await main.query('COMMIT');
+        ensure((await baseline()).installed);
+        await begin(main);
+        const audit=await verify(true);
+        await main.query('ROLLBACK');
+        console.log({writable:true,scope:'five private command views',remoteRollback:true,unassignedRejected:true,...audit});
+    }catch(e){
+        await main.query('ROLLBACK').catch(()=>{});
+        if(peerCommitted&&!commitAttempt){
+            await begin(peer);
+            await peer.query(db2Down);
+            await peer.query('COMMIT');
+            console.log({peerReadOnlyRestored:true});
+        }
+        throw e;
+    }
+}
 async function run(){
     const arg=process.argv[2]??'--check';
-    ensure(['--check','--install'].includes(arg)&&process.argv.length<=3&&init&&views&&peerDown&&split>0&&verifyAt>split);
+    ensure(['--check','--install','--enable-writes'].includes(arg)&&process.argv.length<=3&&init&&views&&peerDown&&split>0&&verifyAt>split);
     phase='verified SQL connections';
     const {connectionString}=validateUsageAuditTarget({...process.env,DATABASE_POOLER_URL_6543:null},primaryRef);
     main=await connect(primaryRef,connectionString);
@@ -154,12 +248,15 @@ async function run(){
     for(const db of clients)ensure((await one(db,"SELECT pg_try_advisory_lock(hashtextextended('tokko.routing.install',0)) locked")).locked);
     const initial=await baseline();
     if(initial.installed){
+        const writable=(await one(main,'SELECT max(version) v FROM horizontal.routing_migrations')).v==='20261229_003';
         await begin(main);
-        const audit=await verify();
+        const audit=await verify(writable);
         await main.query('ROLLBACK');
-        console.log({installed:true,readOnly:true,...audit});
+        console.log({installed:true,audit:true,writable,...audit});
+        if(arg==='--enable-writes'&&!writable)await enableWrites();
         return;
     }
+    ensure(arg!=='--enable-writes');
     if(arg==='--check'){console.log({installed:false,readOnly:true,baseline:initial});return;}
     phase='backup';
     const backup=await catalog();

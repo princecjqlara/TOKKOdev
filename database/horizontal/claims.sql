@@ -104,13 +104,33 @@ REVOKE ALL ON horizontal.claim_batch FROM PUBLIC,anon,authenticated,service_role
 REVOKE ALL ON FUNCTION horizontal.accept_claim() FROM PUBLIC,anon,authenticated,service_role;
 
 -- COORDINATOR ONLY
--- Install in the conversion transaction after compat.sql and the FDW link.
+-- Install in the conversion transaction after compat.sql, the FDW link
+-- and recipient-coordinator.sql. The release RPC also needs mutations.sql.
 -- Never reset this sequence or truncate the corresponding owner fences.
 CREATE SEQUENCE horizontal.claim_generation;
 REVOKE ALL ON SEQUENCE horizontal.claim_generation FROM PUBLIC,anon,authenticated,service_role;
 
-CREATE OR REPLACE FUNCTION public.claim_campaign_recipients(
-    p_campaign_id uuid,p_batch_size integer DEFAULT 25,p_due_at timestamptz DEFAULT NULL,
+-- Before an external dispatch, commit an opaque hold matching the receipt
+-- key used by finish_campaign_recipient_batch. Never expire a hold simply
+-- because a worker or lease disappeared. Reconcile unknown outcomes against
+-- provider evidence before saving the matching receipt or releasing the claim.
+CREATE TABLE horizontal.dispatch_holds (
+    member_key bytea PRIMARY KEY,receipt bytea UNIQUE NOT NULL,
+    started_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+REVOKE ALL ON horizontal.dispatch_holds FROM PUBLIC,anon,authenticated,service_role;
+CREATE FUNCTION horizontal.clear_dispatch_hold() RETURNS trigger
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+    DELETE FROM horizontal.dispatch_holds WHERE receipt=NEW.receipt;
+    RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION horizontal.clear_dispatch_hold() FROM PUBLIC,anon,authenticated,service_role;
+CREATE TRIGGER clear_dispatch_hold AFTER INSERT ON horizontal.accounted_receipts
+    FOR EACH ROW EXECUTE FUNCTION horizontal.clear_dispatch_hold();
+
+CREATE FUNCTION horizontal.claim_recipients(
+    p_campaign_id uuid,p_page_owner uuid,p_batch_size integer DEFAULT 25,p_due_at timestamptz DEFAULT NULL,
     p_include_unscheduled boolean DEFAULT false,p_lease interval DEFAULT interval '10 minutes')
 RETURNS TABLE(contact_id uuid,contact_psid text,contact_name text,contact_best_hour integer,claim_token uuid)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
@@ -133,8 +153,8 @@ BEGIN
     WHERE c.id=p_campaign_id AND (c.next_attempt_at IS NULL OR c.next_attempt_at<=clock_timestamp())
       AND (p.campaign_delivery_cooldown_until IS NULL OR p.campaign_delivery_cooldown_until<=clock_timestamp())
       AND ((NOT coalesce(c.is_loop,false) AND c.status='sending'
-            AND p.campaign_delivery_owner IS NOT NULL AND p.campaign_delivery_lease_until>clock_timestamp())
-        OR (c.is_loop AND c.loop_status='active' AND c.status IN ('scheduled','sending')
+            AND p.campaign_delivery_owner=p_page_owner AND p.campaign_delivery_lease_until>clock_timestamp())
+        OR (p_page_owner IS NULL AND c.is_loop AND c.loop_status='active' AND c.status IN ('scheduled','sending')
             AND (p.campaign_delivery_lease_until IS NULL OR p.campaign_delivery_lease_until<=clock_timestamp())))
     FOR SHARE OF c,p;
     IF NOT FOUND THEN RETURN; END IF;
@@ -187,6 +207,8 @@ BEGIN
             THEN RAISE EXCEPTION 'Stale or ambiguous owner' USING ERRCODE='40001'; END IF;
             SELECT coalesce(jsonb_agg(k),'[]') INTO chosen FROM (
                 SELECT x.* FROM jsonb_to_recordset(pool) AS x(contact_id uuid,node text,priority timestamptz)
+                WHERE NOT EXISTS(SELECT FROM horizontal.dispatch_holds h
+                    WHERE h.member_key=sha256(uuid_send(p_campaign_id)||uuid_send(x.contact_id)))
                 ORDER BY x.priority,x.contact_id LIMIT p_batch_size
             ) k;
         END IF;
@@ -200,7 +222,126 @@ BEGIN
         JOIN jsonb_to_recordset(chosen) AS k(contact_id uuid,priority timestamptz) ON k.contact_id=r.contact_id
         ORDER BY k.priority,k.contact_id;
 END $$;
+REVOKE ALL ON FUNCTION horizontal.claim_recipients(uuid,uuid,integer,timestamptz,boolean,interval)
+    FROM PUBLIC,anon,authenticated,service_role;
+
+-- The loop scheduler never has a Page lease. Its legacy signature cannot
+-- authorize a normal campaign even when another worker has a valid lease.
+CREATE OR REPLACE FUNCTION public.claim_campaign_recipients(
+    p_campaign_id uuid,p_batch_size integer DEFAULT 25,p_due_at timestamptz DEFAULT NULL,
+    p_include_unscheduled boolean DEFAULT false,p_lease interval DEFAULT interval '10 minutes')
+RETURNS TABLE(contact_id uuid,contact_psid text,contact_name text,contact_best_hour integer,claim_token uuid)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM horizontal.claim_recipients($1,NULL,$2,$3,$4,$5)
+$$;
 REVOKE ALL ON FUNCTION public.claim_campaign_recipients(uuid,integer,timestamptz,boolean,interval)
     FROM PUBLIC,anon,authenticated;
 GRANT EXECUTE ON FUNCTION public.claim_campaign_recipients(uuid,integer,timestamptz,boolean,interval)
     TO service_role;
+
+-- The existing primary-only gateway lacks a Page owner argument. Prevent a
+-- stale binary from interpreting a rejected claim as a drained audience.
+DO $old$
+BEGIN
+    IF to_regprocedure('public.tokko_claim_campaign_slice(uuid,integer,timestamptz,boolean)') IS NOT NULL THEN
+        REVOKE ALL ON FUNCTION public.tokko_claim_campaign_slice(uuid,integer,timestamptz,boolean)
+            FROM PUBLIC,anon,authenticated,service_role;
+    END IF;
+END $old$;
+
+CREATE FUNCTION horizontal.delivery_state(p_campaign_id uuid,p_page_owner uuid)
+RETURNS text LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE state text;
+BEGIN
+    SELECT CASE WHEN c.status IN ('draft','cancelled','completed') THEN c.status
+        WHEN NOT coalesce(c.is_loop,false) AND c.status='sending'
+            AND p.campaign_delivery_owner=p_page_owner AND p.campaign_delivery_lease_until>clock_timestamp()
+            AND (c.next_attempt_at IS NULL OR c.next_attempt_at<=clock_timestamp())
+            AND (p.campaign_delivery_cooldown_until IS NULL OR p.campaign_delivery_cooldown_until<=clock_timestamp())
+        THEN 'sending' ELSE 'deferred' END INTO STRICT state
+    FROM public.campaigns c JOIN public.pages p ON p.id=c.page_id
+    WHERE c.id=p_campaign_id FOR SHARE OF c,p;
+    RETURN state;
+END $$;
+REVOKE ALL ON FUNCTION horizontal.delivery_state(uuid,uuid) FROM PUBLIC,anon,authenticated,service_role;
+
+CREATE FUNCTION public.tokko_horizontal_claim_campaign_slice(
+    p_campaign_id uuid,p_page_owner uuid,p_batch_size integer,p_due_at timestamptz,p_include_unscheduled boolean)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE state text; batch jsonb:='[]';
+BEGIN
+    IF p_page_owner IS NULL THEN RAISE EXCEPTION 'Missing Page lease'; END IF;
+    state:=horizontal.delivery_state(p_campaign_id,p_page_owner);
+    IF state='sending' THEN
+        SELECT coalesce(jsonb_agg(r),'[]'::jsonb) INTO batch
+        FROM horizontal.claim_recipients(p_campaign_id,p_page_owner,p_batch_size,p_due_at,p_include_unscheduled) r;
+        IF horizontal.delivery_state(p_campaign_id,p_page_owner)<>'sending' THEN
+            RAISE EXCEPTION 'Page lease expired during claim' USING ERRCODE='40001';
+        END IF;
+    END IF;
+    RETURN jsonb_build_object('status',state,'batch',batch);
+END $$;
+
+-- Validate only recipients ready to start, after personalization and the
+-- adaptive pacing delay. In-flight requests can still save after a Stop.
+CREATE FUNCTION public.tokko_horizontal_check_dispatch(
+    p_campaign_id uuid,p_page_owner uuid,p_claim_token uuid,p_contacts uuid[])
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE matched integer; unique_count integer; confirmed integer;
+BEGIN
+    IF p_page_owner IS NULL OR p_claim_token IS NULL OR p_contacts IS NULL
+       OR cardinality(p_contacts) NOT BETWEEN 1 AND 100
+       OR (SELECT count(DISTINCT v) FROM unnest(p_contacts) v)<>cardinality(p_contacts)
+    THEN RETURN false; END IF;
+    IF horizontal.delivery_state(p_campaign_id,p_page_owner)<>'sending' THEN RETURN false; END IF;
+    SELECT count(*), count(DISTINCT contact_id) INTO matched,unique_count
+    FROM public.campaign_recipients WHERE campaign_id=p_campaign_id AND contact_id=ANY(p_contacts)
+        AND status='processing' AND claim_token=p_claim_token
+        AND claimed_at>clock_timestamp()-interval '10 minutes';
+    IF matched<>cardinality(p_contacts) OR unique_count<>matched THEN RETURN false; END IF;
+    -- Rechecking the same token is valid for multipart delivery. A stale
+    -- process must never replace a different claim's hold.
+    INSERT INTO horizontal.dispatch_holds AS h(member_key,receipt)
+        SELECT sha256(uuid_send(p_campaign_id)||uuid_send(id)),
+            sha256(uuid_send(p_campaign_id)||uuid_send(p_claim_token)||uuid_send(id))
+        FROM unnest(p_contacts) id ORDER BY id
+        ON CONFLICT(member_key) DO UPDATE SET receipt=excluded.receipt WHERE h.receipt=excluded.receipt;
+    GET DIAGNOSTICS confirmed=ROW_COUNT;
+    IF confirmed<>matched OR horizontal.delivery_state(p_campaign_id,p_page_owner)<>'sending'
+    THEN RAISE EXCEPTION 'Dispatch hold or Page lease changed' USING ERRCODE='40001'; END IF;
+    RETURN true;
+END $$;
+
+-- Release only provably unsent claims. A failed cross-store transaction may
+-- already have released a peer row. A retry can clear only its own receipt
+-- hash and only if that row remains pending and unclaimed.
+CREATE FUNCTION public.tokko_horizontal_release_campaign_claims(
+    p_campaign_id uuid,p_claim_token uuid,p_contacts uuid[])
+RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE confirmed integer;
+BEGIN
+    IF p_campaign_id IS NULL OR p_claim_token IS NULL OR p_contacts IS NULL
+       OR cardinality(p_contacts) NOT BETWEEN 1 AND 100
+       OR (SELECT count(DISTINCT id) FROM unnest(p_contacts) id)<>cardinality(p_contacts)
+    THEN RAISE EXCEPTION 'Invalid claim release'; END IF;
+    PERFORM 1 FROM public.campaigns WHERE id=p_campaign_id FOR UPDATE;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Unknown campaign'; END IF;
+    UPDATE public.campaign_recipients SET status='pending',claim_token=NULL,claimed_at=NULL,error_message=NULL
+    WHERE campaign_id=p_campaign_id AND contact_id=ANY(p_contacts)
+        AND status='processing' AND claim_token=p_claim_token;
+    SELECT count(DISTINCT contact_id) INTO confirmed FROM public.campaign_recipients
+        WHERE campaign_id=p_campaign_id AND contact_id=ANY(p_contacts)
+        AND status='pending' AND claim_token IS NULL AND claimed_at IS NULL;
+    IF confirmed<>cardinality(p_contacts) THEN
+        RAISE EXCEPTION 'Claim changed before release' USING ERRCODE='40001';
+    END IF;
+    DELETE FROM horizontal.dispatch_holds h USING unnest(p_contacts) id
+        WHERE h.receipt=sha256(uuid_send(p_campaign_id)||uuid_send(p_claim_token)||uuid_send(id));
+    RETURN confirmed;
+END $$;
+REVOKE ALL ON FUNCTION public.tokko_horizontal_claim_campaign_slice(uuid,uuid,integer,timestamptz,boolean),
+    public.tokko_horizontal_release_campaign_claims(uuid,uuid,uuid[]),
+    public.tokko_horizontal_check_dispatch(uuid,uuid,uuid,uuid[]) FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION public.tokko_horizontal_claim_campaign_slice(uuid,uuid,integer,timestamptz,boolean),
+    public.tokko_horizontal_release_campaign_claims(uuid,uuid,uuid[]),
+    public.tokko_horizontal_check_dispatch(uuid,uuid,uuid,uuid[]) TO service_role;

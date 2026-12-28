@@ -133,7 +133,7 @@ function createSupabaseMock(
             concurrency: args.p_concurrency ?? options.deliveryBatchSize ?? 10,
             interval_ms: args.p_interval_ms ?? options.deliveryIntervalMs ?? 0, retry_at: options.deliveryRetryAt || null,
             growth_after: options.deliveryGrowthAfter || null }, error: null };
-        if (name === 'tokko_claim_campaign_slice') {
+        if (name === 'tokko_claim_campaign_slice' || name === 'tokko_horizontal_claim_campaign_slice') {
             if (campaignRecord.status !== 'sending') return { data: { status: campaignRecord.status, batch: [] }, error: null };
             claimRpc(args);
             if (options.claimStalls) return new Promise<never>(() => {});
@@ -159,6 +159,10 @@ function createSupabaseMock(
             }
             if (options.stopAfterFirstBatch) campaignRecord.status = 'draft';
             return { data: { completed: args.p_results.length, status: campaignRecord.status }, error: null };
+        }
+        if (name === 'tokko_horizontal_release_campaign_claims') {
+            releaseBatchUpdate(args.p_contacts);
+            return {data:args.p_contacts.length,error:null};
         }
 
         if (name === 'get_campaign_delivery_progress') {
@@ -246,6 +250,75 @@ describe('sendCampaignById', () => {
             { name: 'general_msg_v1_media_v1', language: 'en_US', status: 'APPROVED' },
             { name: 'general_notice_v1_media_v1', language: 'en_US', status: 'APPROVED' }
         ]);
+    });
+
+    it('checks the acquired Page lease again after pacing and preserves a Stop before dispatch', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const db = createSupabaseMock('sending', {
+            recipients:[{id:'r1',contact_id:'first',contacts:{psid:'one'}},{id:'r2',contact_id:'second',contacts:{psid:'two'}}],
+            deliveryBatchSize:1
+        });
+        const original = db.rpc.getMockImplementation()!;
+        let checked = 0;
+        db.rpc.mockImplementation(async (name,args) => {
+            if (name === 'tokko_horizontal_check_dispatch') {
+                if (++checked===2) db.campaignRecord.status='draft';
+                return {data:checked===1,error:null} as never;
+            }
+            if (name === 'tokko_horizontal_upsert_children') return {data:args.p_rows,error:null};
+            return original(name,args);
+        });
+        vi.mocked(sendMessage).mockResolvedValue({message_id:'mock-accepted'});
+        const result = await sendCampaignById({ campaignId:'campaign_1', supabase:db as never,backgroundOnly:true });
+        const owner=db.rpc.mock.calls.find(([name])=>name==='acquire_page_campaign_delivery_v2')![1].p_owner;
+        expect(owner).toBeTruthy();
+        expect(db.claimRpc).toHaveBeenCalledWith(expect.objectContaining({p_page_owner:owner}));
+        expect(db.rpc.mock.calls.filter(([name])=>name==='tokko_horizontal_check_dispatch').map(([,args])=>args))
+            .toEqual(['first','second'].map(id=>({p_campaign_id:'campaign_1',p_page_owner:owner,p_claim_token:'claim_token_1',p_contacts:[id]})));
+        expect(vi.mocked(sendMessage)).toHaveBeenCalledTimes(1);
+        expect(db.finishBatchRpc).toHaveBeenCalledWith(expect.objectContaining({
+            p_results:[{contact_id:'first',success:true,error_message:null}]
+        }));
+        expect(db.rpc).toHaveBeenCalledWith('tokko_horizontal_release_campaign_claims', {
+            p_campaign_id:'campaign_1',p_claim_token:'claim_token_1',p_contacts:['second']
+        });
+        expect(db.campaignRecord.status).toBe('draft');
+        expect(result.body).toMatchObject({ paused:true,queued:false });
+    });
+
+    it('holds a horizontal dispatch after an ambiguous provider timeout', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS','1');
+        const db = createSupabaseMock('sending', {
+            recipients:[{id:'r1',contact_id:'first',contacts:{psid:'one'}}]
+        });
+        const original=db.rpc.getMockImplementation()!;
+        db.rpc.mockImplementation(async (name,args) => name==='tokko_horizontal_check_dispatch'
+            ? {data:true,error:null} as never : original(name,args));
+        vi.mocked(sendMessage).mockRejectedValueOnce(new Error('fetch failed'));
+        const result=await sendCampaignById({campaignId:'campaign_1',supabase:db as never,backgroundOnly:true});
+        expect(result.body).toMatchObject({retryable:false,paused:true,remaining:1});
+        expect(vi.mocked(sendMessage)).toHaveBeenCalledTimes(1);
+        expect(db.finishBatchRpc).not.toHaveBeenCalled();
+        expect(db.releaseBatchUpdate).not.toHaveBeenCalled();
+        expect(db.campaignRecord.status).toBe('draft');
+    });
+
+    it('does not mark a deferred horizontal claim complete or reset a saved cooldown', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const db = createSupabaseMock('sending', { remainingPendingCount:4 });
+        const original = db.rpc.getMockImplementation()!;
+        db.rpc.mockImplementation(async (name,args) => {
+            if(name==='tokko_horizontal_claim_campaign_slice') {
+                db.campaignRecord.next_attempt_at='2027-01-01T00:00:00Z';
+                return {data:{status:'deferred',batch:[]},error:null};
+            }
+            return original(name,args);
+        });
+        const result = await sendCampaignById({ campaignId:'campaign_1', supabase:db as never, backgroundOnly:true });
+        expect(result.body).toMatchObject({queued:true,remaining:4,nextAttemptAt:'2027-01-01T00:00:00Z'});
+        expect(db.campaignRecord.status).toBe('sending');
+        expect(vi.mocked(sendMessage)).not.toHaveBeenCalled();
+        expect(db.rpc.mock.calls.some(([name])=>name==='get_campaign_delivery_progress')).toBe(false);
     });
 
     it.each([375, 500, 5000])('continues paced recovery at %i ms without an artificial cooldown', async interval => {

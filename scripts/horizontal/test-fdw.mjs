@@ -110,12 +110,29 @@ try{
     assert.equal(await enqueue(),0);
     step='concurrent claims';
     const worker=await connect(prefix+'_primary');
-    const claim=async db=>(await db.query('SELECT * FROM public.claim_campaign_recipients($1,50)',[campaign])).rows;
+    const {campaign_delivery_owner:lease}=(await main.query('SELECT campaign_delivery_owner FROM public.pages WHERE id=$1',[page])).rows[0];
+    const claim=async db=>(await db.query('SELECT public.tokko_horizontal_claim_campaign_slice($1,$2,50,NULL,false) AS result',[campaign,lease])).rows[0].result.batch;
     const batches=await Promise.all([main,worker].map(async db=>{
         for(let retry=0;;retry++)try{return await claim(db)}catch(e){if(e.code!=='40001'||retry>=2)throw e;}
     }));
     assert.equal(new Set(batches.flat().map(r=>r.contact_id)).size,100);
     assert(batches.every(b=>b.length===50&&new Set(b.map(r=>r.claim_token)).size===1));
+    for(const batch of batches){
+        const {ok}=(await main.query('SELECT public.tokko_horizontal_check_dispatch($1,$2,$3,$4) AS ok',
+            [campaign,lease,batch[0].claim_token,batch.map(r=>r.contact_id)])).rows[0];
+        assert.equal(ok,true);
+    }
+    assert.equal((await main.query('SELECT FROM horizontal.dispatch_holds')).rowCount,100);
+    step='release and rollback';
+    await main.query('BEGIN');
+    for(const batch of batches){
+        const {n}=(await main.query('SELECT public.tokko_horizontal_release_campaign_claims($1,$2,$3) AS n',
+            [campaign,batch[0].claim_token,batch.map(r=>r.contact_id)])).rows[0];
+        assert.equal(n,batch.length);
+    }
+    assert.equal((await main.query('SELECT FROM horizontal.dispatch_holds')).rowCount,0);
+    await main.query('ROLLBACK');
+    assert.equal((await main.query('SELECT FROM horizontal.dispatch_holds')).rowCount,100);
     step='retry receipts';
     for(const batch of batches){
         const results=batch.map(({contact_id},i)=>({contact_id,success:i!==0}));
@@ -124,6 +141,7 @@ try{
     }
     assert.equal((await main.query('SELECT FROM public.campaigns WHERE sent_count=98 AND failed_count=2')).rowCount,1);
     assert.equal((await main.query('SELECT FROM public.campaign_recipients')).rowCount,0);
+    assert.equal((await main.query('SELECT FROM horizontal.dispatch_holds')).rowCount,0);
     assert.equal((await main.query('SELECT FROM public.campaign_delivery_failures WHERE attempt_count=1')).rowCount,2);
     console.log('PASS real PostgreSQL FDW, owner counts',sizes,'sync, changes, rollback, two concurrent claimers, replay-safe accounting');
     if(process.argv.includes('--volume')){

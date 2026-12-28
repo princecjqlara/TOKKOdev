@@ -10,16 +10,22 @@ const { PGlite } = require('@electric-sql/pglite');
 const db = await PGlite.create();
 const sql = name => readFileSync(new URL('../../database/horizontal/' + name + '.sql', import.meta.url), 'utf8');
 const [owner, coordinator] = sql('claims').split('-- COORDINATOR ONLY');
+const [mutate,mutateCoordinator]=sql('mutations').split('-- COORDINATOR ONLY');
 const query = async (text, args = []) => (await db.query(text, args)).rows;
 const page = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
 const other = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
 const campaign = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
 const id = n => '00000000-0000-0000-0000-' + String(n).padStart(12, '0');
-const claim = (size = 25, due = null, unscheduled = false, lease = '10 minutes') =>
-    query('SELECT * FROM public.claim_campaign_recipients($1,$2,$3,$4,$5)',
-        [campaign, size, due, unscheduled, lease]);
+const worker=id(1000);
+const gateway=async (size=25,due=null,unscheduled=false,leaseOwner=worker)=>
+    (await query('SELECT public.tokko_horizontal_claim_campaign_slice($1,$2,$3,$4,$5) response',
+        [campaign,leaseOwner,size,due,unscheduled]))[0].response;
+const claim=async (...args)=>(await gateway(...args)).batch;
+const loop=async (at=null)=>query('SELECT * FROM public.claim_campaign_recipients($1,25,$2)',[campaign,at]);
+const dispatch=async (token,ids,leaseOwner=worker)=>
+    (await query('SELECT public.tokko_horizontal_check_dispatch($1,$2,$3,$4) ok',[campaign,leaseOwner,token,ids]))[0].ok;
 const due = '2026-04-01T00:00:00Z';
-const activate = `UPDATE public.pages SET campaign_delivery_owner=gen_random_uuid(),
+const activate = `UPDATE public.pages SET campaign_delivery_owner='${worker}',
     campaign_delivery_lease_until=now()+interval '10 minutes',campaign_delivery_cooldown_until=NULL`;
 const processing = async () => (await query(`SELECT contact_id FROM public.campaign_recipients
     WHERE status='processing' ORDER BY contact_id`)).map(r => r.contact_id);
@@ -28,15 +34,20 @@ try {
         CREATE TABLE public.pages(id uuid PRIMARY KEY,campaign_delivery_owner uuid,
             campaign_delivery_lease_until timestamptz,campaign_delivery_cooldown_until timestamptz);
         CREATE TABLE public.campaigns(id uuid PRIMARY KEY,page_id uuid,status text,
-            next_attempt_at timestamptz,is_loop boolean,loop_status text);
+            next_attempt_at timestamptz,is_loop boolean,loop_status text,recurrence text DEFAULT 'none',
+            sent_count integer DEFAULT 0,failed_count integer DEFAULT 0,failure_counts jsonb DEFAULT '{}',updated_at timestamptz);
+        CREATE FUNCTION app_private.classify_delivery_failure(text) RETURNS text LANGUAGE sql AS $$ SELECT 'unknown'::text $$;
         INSERT INTO public.pages(id) VALUES('${page}');
         INSERT INTO public.campaigns VALUES('${campaign}','${page}','sending',NULL,false,'stopped');`);
     for (const schema of ['horizontal','horizontal_peer']) {
-        for (const part of [...['bootstrap','relations','store','queue','visible'].map(sql), owner]) {
+        for (const part of [...['bootstrap','relations','store','queue','visible','recipient-owner'].map(sql), owner,mutate]) {
             await db.exec(part.replace(/\bhorizontal\b/g, schema));
         }
     }
-    await db.exec(sql('coordinator') + sql('compat') + coordinator);
+    await db.exec(`CREATE FUNCTION public.tokko_claim_campaign_slice(uuid,integer,timestamptz,boolean)
+        RETURNS jsonb LANGUAGE sql AS $$ SELECT '{}'::jsonb $$;
+        GRANT EXECUTE ON FUNCTION public.tokko_claim_campaign_slice(uuid,integer,timestamptz,boolean) TO service_role;`);
+    await db.exec(sql('coordinator') + sql('compat') + sql('recipient-coordinator') + coordinator + mutateCoordinator);
     const fixtures = [
         // Interleave owner, UUID and due order. Include both scheduling columns.
         [1, '2026-03-30'], [2, '2026-03-20'], [3, null, '2026-03-10'],
@@ -68,17 +79,26 @@ try {
     for (const role of ['anon','authenticated']) {
         await db.exec('SET ROLE ' + role);
         await assert.rejects(claim(), /permission denied/);
+        await assert.rejects(dispatch(worker,[id(1)]), /permission denied/);
         await db.exec('RESET ROLE');
     }
     await db.exec('SET ROLE service_role');
     await assert.rejects(query('INSERT INTO horizontal_peer.claim_batch DEFAULT VALUES'), /permission denied/);
+    await assert.rejects(query("SELECT public.tokko_claim_campaign_slice($1,1,NULL,false)",[campaign]),/permission denied/);
+    await assert.rejects(query("SELECT * FROM horizontal.claim_recipients($1,$2)",[campaign,worker]),/permission denied/);
+    await assert.rejects(gateway(1,null,false,null),/Missing Page lease/);
+    assert.deepEqual(await gateway(),{status:'deferred',batch:[]});
+    await db.exec(`RESET ROLE; ${activate}; SET ROLE service_role`);
+    assert.deepEqual(await gateway(1,null,false,other),{status:'deferred',batch:[]});
+    assert.deepEqual(await loop(),[]); // no normal claims through the loop API
     await assert.rejects(claim(501), /p_batch_size/);
     await assert.rejects(claim(null), /p_batch_size/);
-    await assert.rejects(claim(10, null, false, '59 seconds'), /p_lease/);
-    await assert.rejects(claim(10, null, false, '61 minutes'), /p_lease/);
-    assert.deepEqual(await claim(), []); // no Page lease
-    await db.exec(`RESET ROLE; ${activate}; UPDATE public.campaigns SET status='draft'`);
-    assert.deepEqual(await claim(), []);
+    for (const interval of ['59 seconds','61 minutes']) await assert.rejects(
+        query('SELECT * FROM public.claim_campaign_recipients($1,10,NULL,false,$2)',[campaign,interval]), /p_lease/);
+    await db.exec("RESET ROLE; UPDATE public.pages SET campaign_delivery_lease_until=now()-interval '1 second'");
+    assert.deepEqual(await gateway(),{status:'deferred',batch:[]});
+    await db.exec(`${activate}; UPDATE public.campaigns SET status='draft'`);
+    assert.deepEqual(await gateway(),{status:'draft',batch:[]});
     await db.exec("UPDATE public.campaigns SET status='sending',next_attempt_at=now()+interval '1 hour'");
     assert.deepEqual(await claim(), []);
     await db.exec("UPDATE public.campaigns SET next_attempt_at=NULL; UPDATE public.pages SET campaign_delivery_cooldown_until=now()+interval '1 hour'");
@@ -107,6 +127,20 @@ try {
     const batch = await claim(2, due);
     assert.deepEqual(batch.map(r => r.contact_id), [6,3].map(id));
     assert.equal(new Set(batch.map(r => r.claim_token)).size, 1);
+    const token=batch[0].claim_token;
+    const pair=[6,3].map(id);
+    assert.equal(await dispatch(token,pair),true);
+    assert.equal(await dispatch(token,pair,other),false);
+    assert.equal(await dispatch(other,pair),false);
+    assert.equal(await dispatch(token,[id(6),id(6)]),false);
+    assert.equal(await dispatch(token,[id(1),id(6)]),false);
+    await db.exec("RESET ROLE; UPDATE public.campaigns SET status='draft'");
+    assert.equal(await dispatch(token,pair),false);
+    await db.exec("UPDATE public.campaigns SET status='sending'; UPDATE public.pages SET campaign_delivery_cooldown_until=now()+interval '1 hour'");
+    assert.equal(await dispatch(token,pair),false);
+    await db.exec(`${activate}; UPDATE public.pages SET campaign_delivery_owner=gen_random_uuid()`);
+    assert.equal(await dispatch(token,pair),false);
+    await db.exec(`${activate}; SET ROLE service_role`);
     assert.equal((await query('SELECT FROM public.campaign_recipients WHERE claim_token=$1',
         [batch[0].claim_token])).length, 2);
     assert.deepEqual(batch[1], {contact_id:id(3), contact_psid:'3', contact_name:'test3',
@@ -115,22 +149,50 @@ try {
     assert.deepEqual((await claim(25, due)).map(r => r.contact_id), [2,1].map(id));
     assert.deepEqual(await claim(25, due), []);
     assert.deepEqual((await claim(25, due, true)).map(r => r.contact_id), [id(4)]);
-    assert.deepEqual((await claim(25, due, true, '1 minute')).map(r => r.contact_id), [id(7)]);
+    await db.exec("RESET ROLE; UPDATE horizontal.campaign_recipients SET claimed_at=now()-interval '11 minutes' WHERE contact_id='"+id(7)+"'");
+    assert.deepEqual((await claim(25, due, true)).map(r => r.contact_id), [id(7)]);
     await db.exec(`RESET ROLE; UPDATE public.campaigns SET status='scheduled',is_loop=true,loop_status='active'`);
     assert.deepEqual(await query('SELECT FROM horizontal.campaign_gates UNION ALL SELECT FROM horizontal_peer.campaign_gates'), []);
     await assert.rejects(db.exec(`INSERT INTO horizontal_peer.claim_batch(campaign_id,page_id,generation,
         authorized_until,token,batch_size,include_unscheduled,stale_before,selected)
         SELECT campaign_id,page_id,generation,clock_timestamp()+interval '30 seconds',gen_random_uuid(),25,true,
             now()-interval '10 minutes',ARRAY['${id(5)}'::uuid] FROM horizontal_peer.claim_fences`), /authorization rejected/);
-    assert.deepEqual(await claim(), []); // another Page worker still active
+    assert.deepEqual(await loop(), []); // another Page worker still active
     await db.exec("UPDATE public.pages SET campaign_delivery_lease_until=NULL; UPDATE public.campaigns SET loop_status='stopped'");
-    assert.deepEqual(await claim(), []);
+    assert.deepEqual(await loop(), []);
     await db.exec("UPDATE public.campaigns SET loop_status='active'");
-    assert.deepEqual(await claim(25, due), []);
+    assert.deepEqual(await loop(due), []);
     assert.deepEqual((await query('SELECT * FROM public.claim_campaign_recipients($1)', [campaign])).map(r => r.contact_id), [id(5)]);
-    assert.deepEqual(await claim(), []);
+    assert.deepEqual(await loop(), []);
     assert.deepEqual(await processing(), [1,2,3,4,5,6,7,8].map(id));
-    console.log('PASS globally ordered batch claims, shared token, leases, Stops, loops, permissions and peer rollback');
+    // Simulate a worker disappearing after dispatch. Neither owner may
+    // reclaim its unknown result, even when a new Page lease is acquired.
+    await db.exec(`UPDATE public.campaigns SET status='sending',is_loop=false; ${activate};
+        UPDATE public.campaign_recipients SET claimed_at=now()-interval '20 minutes' WHERE claim_token='${token}'`);
+    const holds=async ()=>(await query('SELECT count(*)::int n FROM horizontal.dispatch_holds'))[0].n;
+    assert.equal(await holds(),2);
+    assert.deepEqual(await claim(),[]);
+    const release=(t,ids)=>query('SELECT public.tokko_horizontal_release_campaign_claims($1,$2,$3) n',[campaign,t,ids]);
+    await assert.rejects(release(other,pair),/Claim changed/);
+    assert.equal(await holds(),2);
+    await db.exec("UPDATE public.campaigns SET status='draft';SET ROLE service_role");
+    const finish=()=>query('SELECT public.finish_campaign_recipient_batch($1,$2,$3) n',
+        [campaign,token,JSON.stringify([{contact_id:id(3),success:true}])]);
+    assert.deepEqual(await finish(),[{n:1}]);
+    assert.deepEqual(await finish(),[{n:1}]);
+    await db.exec("RESET ROLE");
+    assert.equal(await holds(),1);
+    assert.deepEqual(await query('SELECT sent_count,status FROM public.campaigns'),[{sent_count:1,status:'draft'}]);
+    assert.deepEqual(await release(token,[id(6)]),[{n:1}]);
+    assert.deepEqual(await release(token,[id(6)]),[{n:1}]);
+    assert.equal(await holds(),0);
+    assert.deepEqual(await claim(),[]);
+    await db.exec("UPDATE public.campaigns SET status='sending'");
+    const resumed=await claim();
+    assert.deepEqual(resumed.map(c=>c.contact_id),[id(6)]);
+    assert.notEqual(resumed[0].claim_token,token);
+    await assert.rejects(release(token,[id(6)]),/Claim changed/);
+    console.log('PASS globally ordered claims, exact leases, Stops, dispatch holds, receipt replay, release, loops and peer rollback');
 } catch (error) {
     console.error(error.message, error.where, error.stack?.split('\n').filter(line => line.includes('test-claims')));
     process.exitCode = 1;

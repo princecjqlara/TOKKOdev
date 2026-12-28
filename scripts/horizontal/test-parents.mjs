@@ -1,0 +1,133 @@
+// Isolated synthetic coordinator and simulated peer. No worker or provider calls.
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import assert from 'node:assert/strict';
+import { horizontalBucket } from '../../src/lib/shards/horizontal.mjs';
+const require=createRequire(resolve(process.env.TOKKO_TEST_TOOLS||'outputs/campaign-scale-tools/package.json'));
+const {PGlite}=require('@electric-sql/pglite');
+const db=await PGlite.create();
+const sql=name=>readFileSync(new URL('../../database/horizontal/'+name+'.sql',import.meta.url),'utf8');
+const one=async(q,args=[])=> (await db.query(q,args)).rows[0].v;
+const page='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+const tag='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+const actor='cccccccc-cccc-cccc-cccc-cccccccccccc';
+const other='dddddddd-dddd-dddd-dddd-dddddddddddd';
+const missing='eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee';
+const campaign='ffffffff-ffff-ffff-ffff-ffffffffffff';
+const slot=horizontalBucket(page,'remote');
+const contacts=(target,ids)=>one('SELECT public.tokko_horizontal_upsert_contacts($1,$2,false) v',
+    [target,JSON.stringify(ids.map(psid=>({page_id:target,psid})))]);
+const children=(type,items)=>one('SELECT public.tokko_horizontal_upsert_children($1,$2,false) v',[type,JSON.stringify(items)]);
+const erase=(target,ids)=>one('SELECT public.tokko_horizontal_delete_contacts($1,$2) v',[target,ids]);
+const count=table=>one('SELECT count(*)::int v FROM public.'+table);
+try {
+    await db.exec(`
+        CREATE ROLE anon; CREATE ROLE authenticated; CREATE ROLE service_role; CREATE SCHEMA app_private;
+        CREATE TABLE public.pages(id uuid PRIMARY KEY,campaign_delivery_lease_until timestamptz,messaging_auto_tag_lease_until timestamptz);
+        CREATE TABLE public.campaigns(id uuid PRIMARY KEY,page_id uuid,status text,loop_status text);
+        CREATE TABLE public.users(id uuid PRIMARY KEY);
+        CREATE TABLE public.tags(id uuid PRIMARY KEY,page_id uuid,owner_type text,owner_id uuid);
+        CREATE TABLE public.workflow_automations(id uuid PRIMARY KEY,page_id uuid);
+        CREATE TABLE public.tokko_insight_settings(page_id uuid PRIMARY KEY,started_at timestamptz,returning_after_days int);
+        CREATE FUNCTION public.record_tokko_inquiry_events(uuid,uuid,jsonb,boolean) RETURNS void LANGUAGE sql AS $$ SELECT $$;
+        INSERT INTO public.pages VALUES('${page}'),('${other}');
+        INSERT INTO public.campaigns VALUES('${campaign}','${page}','draft','stopped');
+        INSERT INTO public.users VALUES('${actor}');
+        INSERT INTO public.workflow_automations VALUES('${tag}','${page}'),('${other}','${other}');
+        INSERT INTO public.tags VALUES('${tag}',NULL,'page','${page}'),('${other}','${other}','business','${other}');
+    `);
+    const [owner,coordinator]=sql('mutations').split('-- COORDINATOR ONLY');
+    for(const node of ['horizontal','horizontal_peer']){
+        for(const f of ['bootstrap','relations','store','visible','write-owner','recipient-owner','insights'])
+            await db.exec(sql(f).replace(/\bhorizontal\b/g,node));
+        await db.exec(owner.replace(/\bhorizontal\b/g,node));
+    }
+    await db.exec(sql('coordinator')+sql('compat')+sql('write-coordinator')+sql('recipient-coordinator')+coordinator);
+    await db.exec(`
+        INSERT INTO horizontal.owners(bucket,node,epoch,state)
+            SELECT b,CASE WHEN b=${slot} THEN 'db2' ELSE 'primary' END,1,'ready' FROM generate_series(0,4095)b;
+        INSERT INTO horizontal.buckets SELECT bucket,epoch,true FROM horizontal.owners WHERE node='primary';
+        INSERT INTO horizontal_peer.buckets VALUES(${slot},1,true);
+        ALTER TABLE horizontal.contacts ADD FOREIGN KEY(page_id) REFERENCES public.pages ON DELETE CASCADE;
+        ALTER TABLE horizontal.contact_tags ADD FOREIGN KEY(tag_id) REFERENCES public.tags ON DELETE CASCADE;
+        ALTER TABLE horizontal.contact_tags ADD FOREIGN KEY(created_by) REFERENCES public.users ON DELETE SET NULL;
+        ALTER TABLE horizontal.workflow_automation_states ADD FOREIGN KEY(automation_id) REFERENCES public.workflow_automations ON DELETE CASCADE;
+        ALTER TABLE horizontal.campaign_recipients ADD FOREIGN KEY(campaign_id) REFERENCES public.campaigns ON DELETE CASCADE;
+    `);
+    await db.exec(sql('insights-coordinator')+sql('parents'));
+    await db.exec('SET ROLE service_role');
+    await assert.rejects(contacts(missing,['ghost']),/Missing Page/);
+    const rows=await contacts(page,['local','remote']);
+    const ids=rows.map(c=>c.id);
+    const links=ids.map(contact_id=>({contact_id,tag_id:tag,created_by:actor}));
+    const states=ids.map(contact_id=>({contact_id,automation_id:tag,status:'stopped'}));
+    const messages=ids.map((contact_id,i)=>({page_id:page,contact_id,message_id:'message-'+i,source_type:'manual',actor_user_id:actor}));
+    await assert.rejects(children('contact_tags',[links[0],{...links[1],tag_id:other}]),/Tag outside/);
+    await assert.rejects(children('contact_tags',[{...links[1],created_by:missing}]),/Missing actor/);
+    await assert.rejects(children('workflow_automation_states',[{...states[0],automation_id:other}]),/Automation outside/);
+    await assert.rejects(children('outbound_message_events',[{...messages[0],actor_user_id:missing}]),/Missing actor/);
+    await assert.rejects(children('outbound_message_events',[{...messages[0],contact_id:null,page_id:missing}]),/Missing Page/);
+    assert.equal(await count('contact_tags'),0);
+    assert.equal((await children('contact_tags',links)).length,2);
+    assert.equal((await children('workflow_automation_states',states)).length,2);
+    assert.equal((await children('outbound_message_events',messages)).length,2);
+    await children('outbound_message_events',[{...messages[0],contact_id:null,message_id:'page-only'}]);
+    await assert.rejects(db.exec(`UPDATE public.contact_tags SET created_by='${missing}'`),/Missing actor/);
+    await assert.rejects(db.exec('DELETE FROM public.contacts'),/permission denied/);
+    await db.exec('RESET ROLE');
+    assert.equal(await one('SELECT count(*)::int v FROM horizontal_peer.contact_tags'),1);
+    await assert.rejects(db.exec(`UPDATE public.tags SET page_id='${other}' WHERE id='${tag}'`),/cannot change owner/);
+    await assert.rejects(db.exec(`UPDATE public.campaigns SET page_id='${other}'`),/cannot change owner/);
+    await assert.rejects(db.exec(`DELETE FROM public.pages WHERE id='${page}'`),/active work or contacts/);
+    const enqueue=async id=>one("SELECT horizontal.route_recipients($1,NULL,$2,'enqueue') v",
+        [id,JSON.stringify(ids.map(contact_id=>({contact_id})))]);
+    await assert.rejects(enqueue(missing),/Missing campaign/);
+    assert.equal(await enqueue(campaign),2);
+    await assert.rejects(db.exec('DELETE FROM public.campaigns'),/queued or claimed/);
+    await assert.rejects(db.exec('DELETE FROM public.campaign_recipients'),/Queued or claimed/);
+    await assert.rejects(db.exec("UPDATE public.campaign_recipients SET status='sent'"),/owner claim/);
+    await assert.rejects(erase(page,ids),/queued or claimed/);
+    assert.equal(await count('campaign_recipients'),2);
+    assert.equal(await count('contact_tags'),2);
+    await db.exec("UPDATE horizontal.campaign_recipients SET status='sent';UPDATE horizontal_peer.campaign_recipients SET status='processing',claim_token=gen_random_uuid(),claimed_at=now()");
+    await assert.rejects(db.exec('DELETE FROM public.campaigns'),/queued or claimed/);
+    await assert.rejects(erase(page,ids),/queued or claimed/);
+    assert.equal(await count('campaign_recipients'),2);
+    await db.exec("UPDATE public.campaign_recipients SET status='pending',claim_token=NULL,claimed_at=NULL WHERE status='processing' AND claim_token IS NOT NULL");
+    assert.equal(await one("SELECT count(*)::int v FROM public.campaign_recipients WHERE status='pending' AND claim_token IS NULL"),1);
+    await db.exec("UPDATE horizontal_peer.campaign_recipients SET status='sent'");
+    await db.exec('BEGIN');
+    await db.exec('DELETE FROM public.users');
+    assert.equal(await one('SELECT count(*)::int v FROM public.contact_tags WHERE created_by IS NULL'),2);
+    await db.exec('DELETE FROM public.tags; DELETE FROM public.workflow_automations; DELETE FROM public.campaigns');
+    assert.equal(await count('campaign_recipients'),0);
+    assert.equal(await count('contact_tags'),0);
+    assert.equal(await count('workflow_automation_states'),0);
+    assert.equal(await one('SELECT count(*)::int v FROM public.outbound_message_events WHERE actor_user_id IS NULL'),3);
+    await db.exec('ROLLBACK');
+    assert.equal(await count('contact_tags'),2);
+    assert.equal(await count('campaign_recipients'),2);
+    assert.equal(await count('workflow_automation_states'),2);
+    await assert.rejects(erase(other,ids),/left Page/);
+    await assert.rejects(erase(page,[ids[0],ids[0]]),/Invalid contact selection/);
+    await db.exec('SET ROLE anon');
+    await assert.rejects(erase(page,ids),/permission denied/);
+    await db.exec('RESET ROLE;SET ROLE service_role');
+    assert.equal(await erase(page,ids),2);
+    await db.exec('RESET ROLE');
+    assert.equal(await count('contacts'),0);
+    assert.equal(await count('contact_tags'),0);
+    assert.equal(await count('campaign_recipients'),0);
+    assert.equal(await count('workflow_automation_states'),0);
+    assert.equal(await one('SELECT count(*)::int v FROM public.outbound_message_events WHERE contact_id IS NULL'),3);
+    await db.exec("UPDATE public.pages SET campaign_delivery_lease_until=now()+interval '1 minute'");
+    await assert.rejects(db.exec(`DELETE FROM public.pages WHERE id='${page}'`),/active work or contacts/);
+    await db.exec('UPDATE public.pages SET campaign_delivery_lease_until=NULL');
+    await db.exec(`DELETE FROM public.pages WHERE id='${page}'`);
+    assert.equal(await count('outbound_message_events'),0);
+    console.log('PASS parent locks, both owner scopes, pending and claimed records, terminal cleanup, actor nulling, attribution, rollback and role restrictions');
+} catch(e) {
+    console.error(e.message,e.where,e.stack?.split('\n').filter(s=>s.includes('test-parents')).join('\n'));
+    process.exitCode=1;
+} finally {await db.close();}

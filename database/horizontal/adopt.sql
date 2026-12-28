@@ -36,7 +36,7 @@ BEGIN
             AND convalidated AND contype='f')<>7
     THEN RAISE EXCEPTION 'Unresolved detail, claim, dependency or identity'; END IF;
 END $$;
-DROP FUNCTION horizontal.backfill_slots(uuid);
+DROP FUNCTION IF EXISTS horizontal.backfill_slots(uuid);
 ALTER TABLE horizontal.contacts RENAME COLUMN horizontal_slot TO bucket;
 ALTER TABLE horizontal.contacts DROP COLUMN profile_version, DROP COLUMN profile_pending,
     ALTER COLUMN page_id SET NOT NULL, ALTER COLUMN bucket SET NOT NULL,

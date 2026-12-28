@@ -6,6 +6,7 @@ import { recordPageActivity } from '@/lib/activity-history';
 import { SUPABASE_IN_FILTER_BATCH_SIZE } from '@/lib/supabase-pagination';
 import { assertContactsOnPage } from '@/lib/page-access';
 import { AccessError } from '@/lib/account-security';
+import { databaseRequest } from '@/lib/database-request';
 
 const CHUNK_SIZE = SUPABASE_IN_FILTER_BATCH_SIZE;
 
@@ -60,16 +61,19 @@ export async function DELETE(
 
         const deletedContacts: Array<{ id: string; name: string | null; psid: string }> = [];
         let deletedCount = 0;
+        const horizontal = process.env.TOKKO_HORIZONTAL_OWNERS === '1';
 
-        // Delete related rows in manageable chunks, scoping to verified page
+        // Retain the audit sample. On the horizontal path all selections go
+        // through one guarded RPC, including those spanning multiple chunks.
         for (const chunk of chunks) {
             // First verify these contacts belong to this page
-            const { data: validContacts } = await supabase
+            const { data: validContacts, error: readError } = await supabase
                 .from('contacts')
                 .select('id, name, psid')
                 .in('id', chunk)
                 .eq('page_id', pageId);
 
+            if (horizontal && readError) throw new AccessError(503, 'Could not verify the contact selection.');
             const validIds = (validContacts || []).map(c => c.id);
             if (!validIds.length) continue;
             deletedCount += validIds.length;
@@ -77,6 +81,7 @@ export async function DELETE(
                 deletedContacts.push(...(validContacts || []).slice(0, 100 - deletedContacts.length));
             }
 
+            if (horizontal) continue;
             await supabase.from('contact_tags').delete().in('contact_id', validIds);
             await supabase.from('campaign_recipients').delete().in('contact_id', validIds);
             const { error } = await supabase
@@ -85,6 +90,20 @@ export async function DELETE(
                 .in('id', validIds)
                 .eq('page_id', pageId);
             if (error) throw error;
+        }
+
+        if (horizontal) {
+            const ids = [...new Set(contactIds)];
+            const { data, error } = await databaseRequest(supabase.rpc('tokko_horizontal_delete_contacts', {
+                p_page: pageId, p_ids: ids
+            }));
+            if (error?.code === '23503') {
+                throw new AccessError(409, 'The selection changed or contains queued recipients. No contacts were removed.');
+            }
+            if (error || data !== ids.length) {
+                throw new AccessError(503, 'Could not confirm contact deletion. Refresh before retrying.');
+            }
+            deletedCount = ids.length;
         }
 
         await recordPageActivity(supabase, {

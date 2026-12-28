@@ -14,6 +14,7 @@ import {
 import { getSupabaseAdmin } from './supabase';
 import {
     claimCampaignSlice,
+    createDispatchGuard,
     finishCampaignRecipientBatch,
     getCampaignDeliveryProgress,
     releaseCampaignRecipientBatch
@@ -647,8 +648,13 @@ async function sendCampaignByIdImplementation({
                 : prefetch;
             const currentCampaign = await claimCampaignSlice({
                 supabase, campaignId, batchSize: Math.min(Math.max(1, claimSize), MAX_RECIPIENTS - processedThisRun),
-                dueAt, includeUnscheduledRecipients
+                dueAt, includeUnscheduledRecipients, pageOwner: delivery.owner
             });
+            if (currentCampaign.status === 'deferred') {
+                // A replacement worker or cooldown owns the next action.
+                recoveryStatus = undefined;
+                return await resolveStateConflict();
+            }
             if (currentCampaign.status !== 'sending') {
                 const progress = await getCampaignDeliveryProgress(supabase, campaignId);
                 return {
@@ -673,6 +679,11 @@ async function sendCampaignByIdImplementation({
 
             const { batch } = currentCampaign;
             if (batch.length === 0) break;
+            const dispatchGuard = process.env.TOKKO_HORIZONTAL_OWNERS === '1'
+                ? createDispatchGuard(supabase, campaignId, delivery.owner, batch[0].claim_token)
+                : undefined;
+            let dispatchDenied = false;
+            const heldForReview = new Set<string>();
 
             const outboundEvents: OutboundMessageEventInput[] = [];
             let batchPause: DeliveryInterruption | null = null;
@@ -773,8 +784,40 @@ async function sendCampaignByIdImplementation({
                                 }
 
                                 const sendResult = await adaptive!.run(async () => {
+                                    if (dispatchGuard) {
+                                        if (!await dispatchGuard(recipient.contact_id)) {
+                                            dispatchDenied = true;
+                                            recoveryStatus = undefined;
+                                            throw new CampaignDeliveryInterruptedError({
+                                                error: 'Campaign delivery authorization changed. Unsent recipients remain queued.',
+                                                retryable: true
+                                            });
+                                        }
+                                        const pause = getBatchPause();
+                                        if (pause && !(recipientStarted && pause.yielded)) {
+                                            throw new CampaignDeliveryInterruptedError(pause);
+                                        }
+                                    }
                                     recipientStarted = true;
-                                    const result = await sendMessage(...sendArgs);
+                                    let result;
+                                    try {
+                                        result = await sendMessage(...sendArgs);
+                                    } catch (sendError) {
+                                        // A disconnected transport can mask an accepted request.
+                                        // Never automatically retry or release that claim. An
+                                        // earlier accepted multipart segment must also stay held.
+                                        if (dispatchGuard && (messageIndex > 0 || categorizeSendError(sendError) === 'transient')) {
+                                            heldForReview.add(recipient.contact_id);
+                                            throw new CampaignDeliveryInterruptedError({
+                                                error: 'Delivery could not be confirmed. Review provider history before resuming this claim.',
+                                                retryable: false
+                                            });
+                                        }
+                                        throw sendError;
+                                    }
+                                    if (dispatchGuard && messageIndex + 1 < messagesToSend.length) {
+                                        heldForReview.add(recipient.contact_id);
+                                    }
                                     adaptive!.observeSuccess(result.deliveryFeedback);
                                     return result;
                                 }, () => {
@@ -994,7 +1037,7 @@ async function sendCampaignByIdImplementation({
                     supabase,
                     campaignId,
                     claimToken: batch[0].claim_token,
-                    contactIds: pausedResults.map(result => result.contactId)
+                    contactIds: pausedResults.map(result => result.contactId).filter(id => !heldForReview.has(id))
                 });
             }
 
@@ -1002,6 +1045,7 @@ async function sendCampaignByIdImplementation({
             // audit table must not leave accepted sends eligible for replay.
             if (!attributionUnavailable) pendingOutboundEvents.push(...outboundEvents);
             if (saveFailed) throw saveError;
+            if (dispatchDenied) return await resolveStateConflict();
             if (pendingOutboundEvents.length >= OUTBOUND_AUDIT_BATCH_SIZE) await flushOutboundEvents();
 
             for (const result of batchResults) {

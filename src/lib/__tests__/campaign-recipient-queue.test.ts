@@ -1,11 +1,50 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DATABASE_REQUEST_TIMEOUT_MS } from '../database-request';
-import { claimCampaignSlice, claimCampaignRecipients, finishCampaignRecipientBatch, getCampaignDeliveryProgress } from '../campaign-recipient-queue';
+import { claimCampaignSlice, claimCampaignRecipients, createDispatchGuard, finishCampaignRecipientBatch, getCampaignDeliveryProgress } from '../campaign-recipient-queue';
 
 vi.mock('../supabase', () => ({ getSupabaseAdmin: vi.fn() }));
 
 const results = [{ contact_id: 'contact', success: true, error_message: null }];
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
+
+describe('horizontal campaign leases', () => {
+    it('never falls back to a tokenless claim', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS','1');
+        const rpc = vi.fn().mockResolvedValue({ error: new Error('offline') });
+        const args = { supabase: { rpc } as never, campaignId:'campaign', batchSize:5 };
+        await expect(claimCampaignSlice(args)).rejects.toThrow('Page delivery lease');
+        expect(rpc).not.toHaveBeenCalled();
+        await expect(claimCampaignSlice({ ...args, pageOwner:'lease' })).rejects.toThrow('offline');
+        expect(rpc).toHaveBeenCalledExactlyOnceWith('tokko_horizontal_claim_campaign_slice', {
+            p_campaign_id:'campaign', p_page_owner:'lease', p_due_at:null, p_batch_size:5, p_include_unscheduled:false
+        });
+    });
+
+    it('rejects mixed tokens, duplicate members and claims after a manual Stop', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS','1');
+        const row = { contact_id:'one',claim_token:'batch' };
+        for (const data of [
+            { status:'sending', batch:[row, { contact_id:'two',claim_token:'other' }] },
+            { status:'sending', batch:[row,row] },
+            { status:'draft', batch:[row] }
+        ]) {
+            const rpc = vi.fn().mockResolvedValue({ data });
+            await expect(claimCampaignSlice({ supabase:{ rpc } as never, campaignId:'campaign', pageOwner:'lease', batchSize:5 })).rejects.toThrow();
+        }
+    });
+
+    it('batches current starts and closes the batch when the next authorization fails', async () => {
+        const rpc = vi.fn().mockResolvedValueOnce({ data:true }).mockRejectedValueOnce(new Error('unavailable'));
+        const check = createDispatchGuard({ rpc } as never,'campaign','lease','token');
+        expect(await Promise.all(['a','b','c'].map(check))).toEqual([true,true,true]);
+        expect(rpc).toHaveBeenCalledExactlyOnceWith('tokko_horizontal_check_dispatch',{
+            p_campaign_id:'campaign', p_page_owner:'lease',p_claim_token:'token', p_contacts:['a','b','c']
+        });
+        expect(await check('a')).toBe(false);
+        expect(await check('d')).toBe(false);
+        expect(rpc).toHaveBeenCalledTimes(2);
+    });
+});
 
 describe('saving campaign delivery results', () => {
     it.each([null, [], {}, [{ sent_count: 1, failed_count: 0 }], [{ sent_count: -1, failed_count: 0, remaining_count: 0 }]])(
