@@ -95,6 +95,10 @@ async function install(node,commit) {
 
 async function main() {
     ensure(!extra);
+    if (env.TOKKO_HORIZONTAL_OWNERS==='1' && !['profile-status','check'].includes(action)) {
+        stage='legacy shard operations disabled on horizontal owners';
+        throw Error('Unsupported legacy operation');
+    }
     const shards=serverShards(project);
     const primary = {id:PRIMARY,project,state:'active',limitMB:Number(env.TOKKO_PRIMARY_LIMIT_MB||500)};
     ensure(Number.isSafeInteger(primary.limitMB) && primary.limitMB>0);
@@ -120,6 +124,33 @@ async function main() {
             await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
             try {
                 await db.query("SET LOCAL statement_timeout='180s'");
+                const {rows:[layout]}=await db.query("SELECT relkind='v' AS routed FROM pg_class WHERE oid='public.contacts'::regclass");
+                if (layout.routed) {
+                    stage='read-only horizontal ownership audit';
+                    const {rows:[summary]}=await db.query(`WITH contacts AS MATERIALIZED (
+                        SELECT id,page_id,psid,owner_node,bucket,epoch FROM horizontal.all_contacts
+                    ), members AS MATERIALIZED (
+                        SELECT campaign_id,contact_id,'primary' node FROM horizontal.live_campaign_recipients
+                        UNION ALL SELECT campaign_id,contact_id,'db2' node FROM horizontal_peer.live_campaign_recipients
+                    )
+                    SELECT 'horizontal' AS mode, horizontal.assert_layout() AS active,
+                        count(*)::int contacts,
+                        count(*) FILTER(WHERE owner_node='primary')::int primary_owned,
+                        count(*) FILTER(WHERE owner_node='db2')::int db2_owned,
+                        (count(*)-count(DISTINCT (page_id,psid)))::int duplicate_identities,
+                        (count(*)-count(DISTINCT id))::int duplicate_ids,
+                        count(*) FILTER(WHERE o.node IS DISTINCT FROM c.owner_node OR
+                            c.bucket<>horizontal.bucket_for(page_id,psid))::int misplaced,
+                        (SELECT count(*)::int FROM members) queued,
+                        (SELECT (count(*)-count(DISTINCT (campaign_id,contact_id)))::int FROM members) duplicate_memberships,
+                        (SELECT count(*)::int FROM members m LEFT JOIN contacts a ON m.contact_id=a.id
+                            LEFT JOIN public.campaigns g ON m.campaign_id=g.id
+                            WHERE a.owner_node IS DISTINCT FROM m.node OR a.page_id IS DISTINCT FROM g.page_id) broken_references,
+                        (SELECT count(*)::int FROM horizontal.dispatch_holds) dispatch_holds
+                        FROM contacts c LEFT JOIN horizontal.owners o USING(bucket,epoch)`);
+                    return summary;
+                }
+                ensure(env.TOKKO_HORIZONTAL_OWNERS!=='1');
                 const {rows:[control]}=await db.query(`SELECT c.mode,c.activated,c.readers_verified,c.last_run,c.moved,c.restored,
                     j.active,j.schedule, EXISTS(SELECT FROM app_private.shard_registry r WHERE r.node='db2'
                         AND r.project=$1 AND 'host=db.'||r.project||'.supabase.co'=ANY(f.srvoptions)
@@ -164,9 +195,10 @@ async function main() {
             result=await auditOnce();
         }
         report({readOnly:true,retried,...result});
-        if (result.duplicate_identities || result.duplicate_versions || result.broken_references ||
+        if (result.duplicate_identities || result.duplicate_ids || result.duplicate_memberships || result.misplaced ||
+            result.duplicate_versions || result.broken_references ||
             result.unreferenced || result.retired_but_live || result.failed_runs_24h ||
-            (result.active && (!result.readers_verified || result.mode==='off'))) process.exitCode=2;
+            (result.mode!=='horizontal' && result.active && (!result.readers_verified || result.mode==='off'))) process.exitCode=2;
         return;
     }
     if (action==='hosted-status') {

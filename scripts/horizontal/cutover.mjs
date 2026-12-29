@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {validateUsageAuditTarget} from '../audit-database-usage.mjs';
 import {authenticate,openArchive} from './backup-pair.mjs';
-import {ensure} from './clone-client.mjs';
+import {ensure,sql} from './clone-client.mjs';
 import {relations} from './move.mjs';
 import {split,signature} from './split-pair.mjs';
 
@@ -41,7 +41,7 @@ async function run(){
     const ledger=async db=>(await one(db,'SELECT max(version) version FROM horizontal.routing_migrations')).version;
     const state=async()=>one(p,"SELECT (SELECT relkind FROM pg_class WHERE oid='public.contacts'::regclass) kind,(SELECT count(*)::int FROM horizontal.owners WHERE state='ready' AND node='primary') local");
     const before=async()=>{const s=await state();ensure(s.kind==='r'&&s.local===4096&&await ledger(p)==='20261229_003')};
-    const after=async()=>{const s=await state();ensure(s.kind==='v'&&s.local===2048&&await ledger(p)==='20261229_004'&&await ledger(b)==='20261229_003')};
+    const after=async()=>{const s=await state();ensure(s.kind==='v'&&s.local===2048&&['20261229_004/20261229_003','20261229_005/20261229_004'].includes(await ledger(p)+'/'+await ledger(b)))};
     const running=async()=>rows(p,"SELECT jobname,active FROM cron.job WHERE jobname=ANY($1) ORDER BY 1",[paused]);
     const idle=async()=>one(p,"SELECT (SELECT count(*) FROM public.pages WHERE campaign_delivery_lease_until>now() OR messaging_auto_tag_lease_until>now()) pages,(SELECT count(*) FROM public.page_contact_imports WHERE lease_until>now()) imports,(SELECT count(*) FROM public.page_sync_leases WHERE expires_at>now()) sync,(SELECT count(*) FROM public.campaigns WHERE status IN ('sending','scheduled') OR loop_status='active') campaigns,(SELECT count(*) FROM net.http_request_queue) net,(SELECT count(*) FROM cron.job_run_details d JOIN cron.job j USING(jobid) WHERE j.jobname=ANY($1) AND d.status='running') jobs",[paused]);
     const gate=async()=>{
@@ -86,6 +86,26 @@ async function run(){
     }
     await gate();
     ensure((await one(p,"SELECT pg_try_advisory_lock(hashtextextended('tokko.owner.cutover',0)) ok")).ok);
+    if(action==='page-count'){
+        await after();
+        for(const x of manifest)await authenticate(dir,x);
+        const [a,z]=await Promise.all([readMeta('primary'),readMeta('db2')]);
+        ensure(a.routing.at(-1).version==='20261229_004'&&z.routing.at(-1).version==='20261229_003');
+        ensure(Number(z.counts[0].owned)>0&&Number(z.counts[0].profiles)===0);
+        const [peer,main]=sql('page-count').split('-- COORDINATOR ONLY');
+        for(const [db,ddl] of [[b,peer],[p,main]]){
+            await db.query('BEGIN');await db.query(ddl);await db.query('ROLLBACK');
+        }
+        const page=(await one(p,'SELECT page_id FROM horizontal.contacts GROUP BY page_id ORDER BY count(*) DESC LIMIT 1')).page_id;
+        const count=async db=>Number((await one(db,'SELECT count(*) n FROM horizontal.contacts WHERE page_id=$1',[page])).n);
+        const expected=await count(p)+await count(b);
+        await b.query('BEGIN');await b.query(peer);await b.query('COMMIT');
+        await p.query('BEGIN');await p.query(main);
+        await p.query('SET LOCAL ROLE service_role');
+        ensure(Number((await one(p,'SELECT public.tokko_horizontal_page_count($1) n',[page])).n)===expected);
+        await p.query('RESET ROLE;COMMIT');
+        console.log({pageCount:true,rollbackTested:true});return;
+    }
     const idxFile=path.join(dir,'contact-indexes.json'),stageFile=path.join(dir,'owner-stage.json');
     const indexList=async()=>rows(p,"SELECT c.relname name, pg_get_indexdef(c.oid) ddl FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE i.indrelid=coalesce(to_regclass('horizontal.contacts'),to_regclass('public.contacts')) AND c.relname=ANY($1) AND NOT i.indisunique AND i.indisvalid AND NOT i.indisreplident ORDER BY 1",[indexes]);
     if(action==='indexes'){

@@ -1,5 +1,7 @@
 # Expanding TOKKO with additional Supabase projects
 
+> Production now uses [horizontal ownership](horizontal-owners.md). The following procedures describe the earlier profile split. Keep the old profile and directory writers disabled on the converted pair.
+
 With no stores configured the application uses the original project. Installing the coordinator sets the mode to disabled. An operator process registers the layout and runs batches. No public route starts a migration, creates a project, handles database passwords or calls a sender.
 
 ## Full contact ownership

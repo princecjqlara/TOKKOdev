@@ -2,9 +2,11 @@
 
 ## Deployment state
 
-The private routing coordinator and five guarded DB2 commands were installed on 29 December 2026 PHT. The primary has `horizontal.routing_migrations` through `20261229_003`. DB2 has the routing ledger through `20261229_002` and the separate owner ledger `horizontal.schema_migrations` through `20261229_002`. All 4,096 contact buckets start on primary at epoch 1. The production app still uses the profile split in [sharding.md](sharding.md). The public contact and recipient tables remain physical. Keep `TOKKO_HORIZONTAL_OWNERS` off until the owner write and worker migrations are complete.
+The coordinated production cutover on 29 December 2026 PHT installed routing migration `20261229_004` on the primary and `20261229_003` on DB2. The subsequent Page count migration advanced those ledgers to `20261229_005` and `20261229_004` respectively. DB2's owner schema remains at `20261229_002`. Each owner holds 2,048 buckets. Public contacts and recipients are now combined views. Use `TOKKO_HORIZONTAL_OWNERS=1` on the web app and build all four paced workers and the import worker with `--horizontal`. The legacy directory and profile jobs must remain disabled. Do not reinstall the old queue functions or revert to legacy workers on this schema.
 
-### Verify routing before cutover
+Run `node --env-file=.env.local scripts/shards.mjs check` for storage or `node --env-file=.env.local scripts/shards.mjs profile-status` for an aggregate identity and queue audit. The latter reads both stores. New inserts route automatically with no Vercel cron. The separately deployed horizontal-balance function is disabled. A future relocation of existing buckets needs a reviewed maintenance window and a separately provisioned login and schedule.
+
+### Historical pre-cutover checks
 
 Run `node --env-file=.env.local scripts/horizontal/install-routing.mjs --check` from the maintained root with the deployed revision. The checker expects the pre-cutover layout. It checks both ledgers and the verified TLS link, compares 13 foreign view definitions by column, reconciles every contact and compares membership keys, statuses, leases and schedules for every recipient. Use this full scan for operator verification only. Normal identity lookups use `horizontal.resolve_owner(page_id,psid)`. The private `horizontal.contact_routes` and `horizontal.recipient_routes` views are for audits. Application roles have no access to either routing schema. The DB2 link role has SELECT on 13 views and INSERT only on the five command views. Physical tables remain private. DB2 rejects writes to unassigned buckets.
 
@@ -83,7 +85,7 @@ Use a new ACL-restricted `rehearsal` subdirectory of the backup with a SCRAM-onl
 
 The December 29 rehearsal split 294,512 identities and 81,370 pending memberships equally, with 58,727 manually stopped memberships. All 37,750 legacy profile bodies matched. A separate 1,000-recipient draft used both databases and rolled back. The first successful compaction measured 221.85 MB on primary and 182.21 MB on DB2. These are snapshot measurements on an isolated restore. Live storage, WAL, available disk and table bloat differ.
 
-## Remaining production dependencies
+## Rehearsal checklist for a future installation
 
 - Repeat the paired restore with fresh snapshots. Confirm peak space and lock duration, including index rewrites. Check managed permissions and the two rebound views. Coordinate a write pause that covers inbound webhooks, imports, workers, user writes, verification and recovery. The application switch requires the same `TOKKO_HORIZONTAL_OWNERS=1` on the web and worker deployments. Keep the old schedules disabled after adoption.
 - Verify hosted service permissions and filters through PostgREST. Benchmark the row-by-row guarded mutations and retention at production volume. Exercise distributed commit interruption and reconcile claims with dispatch disabled. Horizontal workers use the exact Page lease token for claims and the final batched dispatch check. An uncertain delivery retains a hold pending reconciliation. Never reset holds or re-arm recipients without evidence of the provider outcome.

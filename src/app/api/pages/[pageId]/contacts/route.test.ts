@@ -36,6 +36,7 @@ function createSupabaseMock(options?: {
     contactsData?: Array<Record<string, unknown>>;
     tagRows?: any[];
     tagError?: any;
+    tagDetailsError?: any;
     hasAccess?: boolean;
     accessError?: any;
 }) {
@@ -83,6 +84,7 @@ function createSupabaseMock(options?: {
         is: vi.fn(() => contactsBuilder),
         not: vi.fn(() => contactsBuilder),
         neq: vi.fn(() => contactsBuilder),
+        ilike: vi.fn(() => contactsBuilder),
         gt: vi.fn(() => contactsBuilder),
         gte: vi.fn(() => contactsBuilder),
         lte: vi.fn(() => contactsBuilder),
@@ -148,8 +150,13 @@ function createSupabaseMock(options?: {
         return { in: contactTagsIn };
     });
 
+    const tagDetailsIn = vi.fn(async (_column: string, ids: string[]) => ({
+        data: contactTagRows.filter(row => ids.includes(row.tag_id)).map(row => row.tags).filter(Boolean),
+        error: options?.tagDetailsError ?? null
+    }));
     const from = vi.fn((table: string) => {
-        if (table === 'tags') return { select: () => ({ in: async (_column: string, ids: string[]) => ({
+        if (table === 'tags') return { select: (columns: string) => columns === '*,tag_shares(shared_with_user_id)'
+            ? { in: tagDetailsIn } : ({ in: async (_column: string, ids: string[]) => ({
             data: ids.map(id => ({ id, owner_type: 'page', owner_id: 'page_1', page_id: 'page_1' })), error: null
         }) }) };
         if (table === 'user_pages') {
@@ -193,16 +200,104 @@ function createSupabaseMock(options?: {
         contactsOrder: contactsBuilder.order,
         contactTagsIn,
         contactTagRowsIn,
+        contactTagsSelect, tagDetailsIn,
         tagRanges, tagBatches,
         contactTagsEq
     };
 }
 
 describe('GET /api/pages/[pageId]/contacts', () => {
-    afterEach(() => { vi.useRealTimers(); });
+    afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
     beforeEach(() => {
         vi.clearAllMocks();
         mocks.autoTag.mockResolvedValue({ pages: 0, conversations: 0, tagged: 0 });
+    });
+
+    describe('horizontal Page counts', () => {
+        function setup(hasAccess = true) {
+            vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+            mocks.getServerSession.mockResolvedValue({ user: { id: 'user_1' } });
+            const db = { ...createSupabaseMock({ hasAccess }), rpc: vi.fn() };
+            mocks.getSupabaseAdmin.mockReturnValue(db);
+            const read = (query = '') => GET(createRequest('http://localhost/api/pages/page_1/contacts?' + query),
+                { params: Promise.resolve({ pageId: 'page_1' }) });
+            return { db, read };
+        }
+        it.each(['page=2', 'sendable=true'])('runs a separate owner count alongside the list for %s', async query => {
+            const { db, read } = setup();
+            let finish!: () => void;
+            db.contactsRange.mockReturnValueOnce(new Promise(resolve => {
+                finish = () => resolve({ data: [{ id: 'c' }], error: null, count: null });
+            }));
+            db.rpc.mockImplementation(async () => {
+                finish();
+                return { data: 60000, error: null };
+            });
+            const response = await read(query);
+            expect(await response.json()).toMatchObject({ items: [{ id: 'c' }], total: 60000 });
+            expect(db.contactsSelect).toHaveBeenCalledWith('*');
+            expect(db.rpc).toHaveBeenCalledWith('tokko_horizontal_page_count', { p_page: 'page_1' });
+        });
+        it.each(['search=test', 'tagId=t', 'excludeTagId=t', 'dateFrom=2026-01-01', 'dateTo=2026-01-01',
+            'humanAgentWindow=true'])('keeps the filtered exact count for %s', async query => {
+            const { db, read } = setup();
+            const response = await read(query);
+            expect(await response.json()).toMatchObject({ total: 1 });
+            expect(db.contactsSelect).toHaveBeenCalledWith(expect.any(String), { count: 'exact' });
+            expect(db.rpc).not.toHaveBeenCalled();
+        });
+        it('skips both counts when omitted', async () => {
+            const { db, read } = setup();
+            expect(await (await read('includeCount=false')).json()).toMatchObject({ total: null });
+            expect(db.contactsSelect).toHaveBeenCalledWith('*');
+            expect(db.rpc).not.toHaveBeenCalled();
+        });
+        it('requires Page access before counting', async () => {
+            const { db, read } = setup(false);
+            expect((await read()).status).toBe(403);
+            expect(db.rpc).not.toHaveBeenCalled();
+        });
+        it.each([{ data: 0, error: { code: '57014' } }, { data: null, error: null }, { data: -1, error: null }])
+            ('rejects failed or invalid count results', async result => {
+                const { db, read } = setup();
+                db.rpc.mockResolvedValue(result);
+                expect((await read()).status).toBe(503);
+            });
+    });
+
+    it('loads distinct horizontal tag details in batches while retaining pagination, visibility and attribution', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        mocks.getServerSession.mockResolvedValue({ user: { id: 'user_1' } });
+        const shared = { id: 'shared', owner_type: 'user', owner_id: 'user_2', page_id: 'page_1',
+            is_shared: true, tag_shares: [{ shared_with_user_id: 'user_1' }] };
+        const db = createSupabaseMock({
+            contactsData: [{ id: 'a' }, { id: 'b' }],
+            tagRows: [
+                ...['a', 'b'].map(contact_id => ({ contact_id, tag_id: 'shared', created_by: 'user_2', tags: shared })),
+                { contact_id: 'a', tag_id: 'hidden', tags: { ...shared, id: 'hidden', tag_shares: [{ shared_with_user_id: 'other' }] } },
+                { contact_id: 'a', tag_id: 'foreign', tags: { ...shared, id: 'foreign', page_id: 'another' } },
+                ...Array.from({ length: 1001 }, (_, i) => ({ contact_id: 'b', tag_id: 'tag-' + i,
+                    tags: { id: 'tag-' + i, owner_type: 'page', owner_id: 'page_1' } }))
+            ]
+        });
+        mocks.getSupabaseAdmin.mockReturnValue(db);
+        const body = await (await GET(createRequest('http://localhost/api/pages/page_1/contacts?includeCount=false'),
+            { params: Promise.resolve({ pageId: 'page_1' }) })).json();
+        expect(db.contactTagsSelect).toHaveBeenCalledWith('contact_id, tag_id, created_by');
+        expect(db.tagRanges).toEqual([[0, 999], [1000, 1999]]);
+        expect(db.tagDetailsIn.mock.calls.map(([, ids]) => ids.length)).toEqual([...Array(10).fill(100), 4]);
+        expect(body.items[0].tags).toEqual([expect.objectContaining({ id: 'shared', tagged_by_name: 'Teammate A' })]);
+        expect(body.items[0].tags[0]).not.toHaveProperty('tag_shares');
+        expect(body.items[1].tags).toHaveLength(1002);
+    });
+
+    it('fails closed on horizontal tag detail lookup errors', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        mocks.getServerSession.mockResolvedValue({ user: { id: 'user_1' } });
+        mocks.getSupabaseAdmin.mockReturnValue(createSupabaseMock({ tagDetailsError: { code: '57014' } }));
+        const response = await GET(createRequest('http://localhost/api/pages/page_1/contacts?includeCount=false'),
+            { params: Promise.resolve({ pageId: 'page_1' }) });
+        expect(response.status).toBe(503);
     });
 
     it('reads the next ID batch without counts or tag hydration', async () => {

@@ -4,13 +4,9 @@ import { unstable_doesMiddlewareMatch } from 'next/experimental/testing/server';
 import { config, proxy } from './proxy';
 afterEach(() => { vi.unstubAllEnvs(); });
 describe('API origins and worker routing', () => {
-    it('fences worker and regular routes during maintenance', () => {
+    it('routes cron workers directly and keeps neighboring API paths behind proxy', () => {
         const matches = (url: string) => unstable_doesMiddlewareMatch({ config, nextConfig: {}, url });
-        expect(matches('/api/cron/sync')).toBe(true);
-        vi.stubEnv('NODE_ENV','production');
-        for (const url of ['/api/cron/sync','/api/facebook/webhook','/api/contacts']) {
-            expect(proxy(new NextRequest('https://tokko.example'+url,{method:'POST'})).status).toBe(503);
-        }
+        expect(matches('/api/cron/sync')).toBe(false);
         expect(matches('/api/cron-settings')).toBe(true);
         expect(matches('/api/tags')).toBe(true);
     });

@@ -161,7 +161,13 @@ async function GETImplementation(
         const columns = idsOnly ? 'id' : selection ? 'id,name,last_inbound_at,updated_at' : '*';
         const contactSelect = [columns, tagFilterSelect].filter(Boolean).join(',') as '*';
         const contactsTable = supabase.from('contacts');
-        let query = includeCount
+        const plainPage = !idsOnly && !selection && !humanAgentWindowOnly &&
+            !tagIds.length && !excludeTagIds.length && !dateFrom && !dateTo && !cursor && !afterId;
+        // Every horizontal contact has a nonempty PSID, including sendable-only lists.
+        // Count on each owner so PostgREST does not scan the combined view for a total.
+        const horizontal = process.env.TOKKO_HORIZONTAL_OWNERS === '1';
+        const ownerCount = includeCount && plainPage && !search && horizontal;
+        let query = includeCount && !ownerCount
             ? contactsTable.select(contactSelect, { count: 'exact' })
             : contactsTable.select(contactSelect);
         query = query.eq('page_id', pageId);
@@ -252,15 +258,23 @@ async function GETImplementation(
         const to = from + pageSize - 1;
         query = query.order('id', { ascending: true }).range(from, to);
 
-        const simpleList = !idsOnly && !selection && !humanAgentWindowOnly && !sendableOnly &&
-            !tagIds.length && !excludeTagIds.length && !dateFrom && !dateTo && !cursor && !afterId;
-        const indexed = simpleList ? await indexedContacts(supabase, pageId, search, from, pageSize) : null;
-        const { data: rawContacts, error, count } = indexed ?? await databaseRequest(query);
+        const indexed = plainPage && !sendableOnly && !ownerCount
+            ? await indexedContacts(supabase, pageId, search, from, pageSize) : null;
+        const [result, total] = await Promise.all([
+            indexed ?? databaseRequest(query),
+            ownerCount ? databaseRequest(supabase.rpc('tokko_horizontal_page_count', { p_page: pageId })) : null
+        ]);
+        const { data: rawContacts, error } = result;
 
         if (error) {
             logError('Supabase error fetching contacts', databaseErrorDetails(error));
             throw error;
         }
+        if (ownerCount && (!total || total.error || !Number.isSafeInteger(total.data) || total.data < 0)) {
+            if (total?.error) logError('Page count failed', databaseErrorDetails(total.error));
+            throw new AccessError(503, 'Contact count is temporarily unavailable. Please retry.');
+        }
+        const count = ownerCount ? total?.data : result.count;
 
         if (idsOnly) {
             return NextResponse.json({ items: (rawContacts || []).map(({ id }) => ({ id })), page, pageSize, total: null },
@@ -274,25 +288,36 @@ async function GETImplementation(
         if (includeTags && pageContactIds.length > 0) {
             // A contact can have several tags. Read every relation page rather
             // than losing tags after PostgREST's row limit or oversized URL.
+            const relations: { contact_id: string; tag_id: string; created_by: string | null; tags?: unknown }[] = [];
             for (const batch of chunkArray(pageContactIds, SUPABASE_IN_FILTER_BATCH_SIZE)) {
-                const tagRows = await databaseRequest(fetchAllSupabaseRows(supabase.from('contact_tags')
-                    .select('contact_id, tag_id, created_by, tags(*,tag_shares(shared_with_user_id))')
+                const contactTags = supabase.from('contact_tags');
+                const links = horizontal ? contactTags.select('contact_id, tag_id, created_by')
+                    : contactTags.select('contact_id, tag_id, created_by, tags(*,tag_shares(shared_with_user_id))');
+                const tagRows = await databaseRequest(fetchAllSupabaseRows(links
                     .in('contact_id', batch).order('contact_id').order('tag_id')));
-                for (const row of tagRows) {
-                    const list = tagsByContact.get(row.contact_id) || [];
-                    const tagsField = (row as { tags?: unknown }).tags;
-                    const tagsObj = tagsField && typeof tagsField === 'object' && !Array.isArray(tagsField)
-                        ? (tagsField as Record<string, unknown>)
-                        : Array.isArray(tagsField) ? (tagsField[0] as Record<string, unknown>) || {} : {};
-                    if (!canReadPageTag(tagsObj, session.user.id, pageId)) continue;
-                    const { tag_shares: _shares, ...safeTag } = tagsObj;
-                    list.push({
-                        tag_id: row.tag_id,
-                        created_by: row.created_by ?? null,
-                        tags: safeTag
-                    });
-                    tagsByContact.set(row.contact_id, list);
+                for (const row of tagRows) relations.push(row);
+            }
+            // Embedding shared tags on the owner view triggers a remote contact lookup per relation.
+            const tagsById = new Map<string, Record<string, unknown>>();
+            if (horizontal) {
+                const ids = [...new Set(relations.map(row => row.tag_id))];
+                for (const batch of chunkArray(ids, SUPABASE_IN_FILTER_BATCH_SIZE)) {
+                    const { data, error } = await databaseRequest(supabase.from('tags')
+                        .select('*,tag_shares(shared_with_user_id)').in('id', batch));
+                    if (error) throw error;
+                    for (const tag of data || []) tagsById.set(tag.id, tag);
                 }
+            }
+            for (const row of relations) {
+                const tagsField = horizontal ? tagsById.get(row.tag_id) : row.tags;
+                const tagsObj = tagsField && typeof tagsField === 'object' && !Array.isArray(tagsField)
+                    ? (tagsField as Record<string, unknown>)
+                    : Array.isArray(tagsField) ? (tagsField[0] as Record<string, unknown>) || {} : {};
+                if (!canReadPageTag(tagsObj, session.user.id, pageId)) continue;
+                const { tag_shares: _shares, ...safeTag } = tagsObj;
+                const list = tagsByContact.get(row.contact_id) || [];
+                list.push({ tag_id: row.tag_id, created_by: row.created_by ?? null, tags: safeTag });
+                tagsByContact.set(row.contact_id, list);
             }
         }
 

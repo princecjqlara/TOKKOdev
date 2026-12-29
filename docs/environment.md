@@ -16,13 +16,13 @@ Non-secret identifiers live in `config/deployment.json`. The ignored `.vercel/pr
 
 ## Environment files
 
-The maintained ignored `.env.local` is aligned with the 19 production settings in Vercel. Database variables also match Production, Preview and Development scopes. Local-only `NODE_ENV=development` is intentional. The new project uses the maintained production credentials. Debug logging is disabled.
+The maintained ignored `.env.local` is aligned with the production settings in Vercel. Database variables also match Production, Preview and Development scopes. Local-only `NODE_ENV=development` is intentional. Debug logging is disabled.
 
-The private server setting `TOKKO_SHARDS` identifies DB2 for application reads. Only that setting is required on Vercel for DB2. Keep the local operator settings `TOKKO_DB2_SUPABASE_URL`, `TOKKO_DB2_PUBLISHABLE`, `TOKKO_DB2_DATABASE_URL`, `TOKKO_DB2_DATABASE_POOLER_URL_5432` and `TOKKO_DB2_DATABASE_POOLER_URL_6543` out of the hosted app. The Supabase scheduler uses its own Vault configuration. See [sharding operations](sharding.md) for the status and verification commands.
+The private server setting `TOKKO_SHARDS` identifies DB2 for the status panel. The primary routes owner reads and writes over its verified foreign data wrapper. Keep the local operator settings `TOKKO_DB2_SUPABASE_URL`, `TOKKO_DB2_PUBLISHABLE`, `TOKKO_DB2_DATABASE_URL`, `TOKKO_DB2_DATABASE_POOLER_URL_5432` and `TOKKO_DB2_DATABASE_POOLER_URL_6543` out of the hosted app. The Supabase scheduler uses its own Vault configuration.
 
-### Production profile readers, 28 December 2026
+### Production horizontal owners, 29 December 2026
 
-The stable ownership release uses primary migration 20261228_005 and DB2 migration 20261228_006. The DB2 directory and profile ownership schedules run inside Supabase. Before deploying any branch, including GitHub main, verify that it includes the profile reader in the contact list, sync and tracked bulk scheduling paths. An older deployment can silently omit remote fields. Use the [profile recovery sequence](sharding.md#installation-and-activation) before reverting those readers.
+The primary application migration 20261228_005 and DB2 store migration 20261228_006 have separate [horizontal routing ledgers](horizontal-owners.md). Vercel production requires the private server flag `TOKKO_HORIZONTAL_OWNERS=1`. Build the Supabase functions with `node scripts/build-paced-worker.mjs --horizontal` and `node scripts/build-paced-worker.mjs --horizontal --imports`, then use the output in `.vercel/edge-horizontal`. The scheduled application workers remain on Supabase. Leave the retired DB2 directory and profile ownership schedules off. The legacy builds in `.vercel/edge` are incompatible with horizontal ownership.
 
 Administrator email/hash overrides are unset locally and in production. Both use the enabled protected database configuration through the service-only `tokko_system_admin_credentials` RPC. Missing administrator environment variables do not mean administrator setup is missing.
 
