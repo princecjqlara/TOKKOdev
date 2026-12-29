@@ -4,6 +4,13 @@ import { measureWait } from './operation-telemetry';
 
 export const DATABASE_REQUEST_TIMEOUT_MS = 8_000;
 
+// The cross-region RPCs have their own SQL deadlines. Allow a small margin
+// for the API response without extending unrelated login or list requests.
+export function ownerRequestTimeout(operation: 'claim' | 'checkpoint' | 'inquiry' | 'enqueue') {
+    if (process.env.TOKKO_HORIZONTAL_OWNERS !== '1') return DATABASE_REQUEST_TIMEOUT_MS;
+    return operation === 'claim' ? 13_500 : operation === 'checkpoint' ? 15_000 : 22_000;
+}
+
 class DatabaseTimeoutError extends AccessError {
     readonly code = 'DATABASE_TIMEOUT';
     constructor() { super(503, 'Database service is temporarily unavailable.'); }
@@ -12,7 +19,7 @@ class DatabaseTimeoutError extends AccessError {
 /** Bound a database operation even when its transport ignores cancellation. */
 export async function databaseRequest<T>(request: PromiseLike<T> & {
     abortSignal?: (signal: AbortSignal) => PromiseLike<T>;
-}): Promise<T> {
+}, timeoutMs = DATABASE_REQUEST_TIMEOUT_MS): Promise<T> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -21,7 +28,7 @@ export async function databaseRequest<T>(request: PromiseLike<T> & {
                 const error = new DatabaseTimeoutError();
                 reject(error);
                 controller.abort(error);
-            }, DATABASE_REQUEST_TIMEOUT_MS);
+            }, timeoutMs);
         });
         return await measureWait('database', () => Promise.race([
             request.abortSignal ? request.abortSignal(controller.signal) : request,

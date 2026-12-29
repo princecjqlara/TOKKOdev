@@ -129,7 +129,10 @@ describe.each([['Contacts', ContactsPage], ['7-day contacts', SevenDayContactsPa
         contactFailure = failure;
         await render(component);
         if (failure === 'request' || failure === 'body') {
-            await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+            const timeout = component === SevenDayContactsPage ? 12_000 : 35_000;
+            await act(async () => { await vi.advanceTimersByTimeAsync(timeout - 1); });
+            expect(contactSignals.some(signal => !signal.aborted)).toBe(true);
+            await act(async () => { await vi.advanceTimersByTimeAsync(1); });
             expect(contactSignals.every(signal => signal.aborted)).toBe(true);
         }
         expect(button('Retry loading contacts')).toBeDefined();

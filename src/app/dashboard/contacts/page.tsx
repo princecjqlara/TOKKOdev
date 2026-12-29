@@ -568,7 +568,7 @@ export default function ContactsPage() {
             });
 
             const data = await readJson<Omit<PaginatedResponse<Contact>, 'total'> & { total?: number | null }>(
-                `/api/pages/${selectedPageId}/contacts?${params}`, 'Contacts could not be loaded. Please retry.');
+                `/api/pages/${selectedPageId}/contacts?${params}`, 'Contacts could not be loaded. Please retry.', undefined, 35_000);
             if (!Array.isArray(data.items)) throw new Error('Invalid contacts response');
 
             if (!contactsRequestGateRef.current.isLatest(requestToken)) {

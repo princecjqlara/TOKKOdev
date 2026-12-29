@@ -3,7 +3,7 @@ import { createContactMessagingAutoTagger, loadMessagingAutoTagIds } from '@/lib
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { randomUUID } from 'node:crypto';
 import { MESSAGING_AUTO_TAG_WINDOW_MS } from './messaging-auto-tag';
-import { databaseRequest } from './database-request';
+import { databaseRequest, ownerRequestTimeout } from './database-request';
 import { requestWithTimeout } from './request-timeout';
 import { processResumableMessagingScan } from './messaging-auto-tag-resumable';
 
@@ -64,7 +64,7 @@ export async function processOneMessagingAutoTagPage(options: {
     const { data: claimed, error: pageError } = await databaseRequest(db.rpc(
         resumable ? 'tokko_claim_messaging_scan' : 'claim_messaging_auto_tag_page', {
         p_owner: owner, p_page_id: options.pageId || null
-    }));
+    }), ownerRequestTimeout('claim'));
     if (pageError) throw pageError;
     const page = Array.isArray(claimed) ? claimed[0] : claimed;
     if (!page) return { pages: 0, conversations: 0, tagged: 0 };

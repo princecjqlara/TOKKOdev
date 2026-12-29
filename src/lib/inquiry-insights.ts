@@ -1,5 +1,5 @@
 import { traceFunction, traceProgress } from '@/lib/operation-telemetry';
-import { databaseRequest } from './database-request';
+import { databaseRequest, ownerRequestTimeout } from './database-request';
 import { classifyMessengerSystemMessage, type MessengerSystemSignal } from './messaging-auto-tag';
 
 export type InquiryEvent = {
@@ -47,14 +47,14 @@ async function captureWebhookInquiryImplementation(db: any, pageId: string, page
     if (!contactId) {
         const result = await databaseRequest<any>(db.rpc('record_webhook_echo_inquiries', {
             p_page: pageId, p_psid: psid, p_events: payload
-        }));
+        }), ownerRequestTimeout('inquiry'));
         if (result.error) throw result.error;
         traceProgress({ completedUnits: events.length });
         return;
     }
     const result = await databaseRequest<any>(db.rpc('record_tokko_inquiry_events', {
         p_page: pageId, p_contact: contactId, p_events: payload, p_new_contact: newContact
-    }));
+    }), ownerRequestTimeout('inquiry'));
     if (result.error) throw result.error;
     traceProgress({ completedUnits: 1 });
 }
@@ -97,7 +97,7 @@ async function captureSavedInquiryMessagesImplementation(db: any, page: { id: st
         else {
             const result = await databaseRequest<any>(db.rpc('record_tokko_inquiry_events', {
                 p_page: page.id, p_contact: contact.id, p_events: group, p_new_contact: false
-            }));
+            }), ownerRequestTimeout('inquiry'));
             if (result.error) throw result.error;
         }
         traceProgress({ completedUnits: 1 });

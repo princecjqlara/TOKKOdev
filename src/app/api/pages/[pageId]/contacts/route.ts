@@ -163,11 +163,9 @@ async function GETImplementation(
         const contactsTable = supabase.from('contacts');
         const plainPage = !idsOnly && !selection && !humanAgentWindowOnly &&
             !tagIds.length && !excludeTagIds.length && !dateFrom && !dateTo && !cursor && !afterId;
-        // Every horizontal contact has a nonempty PSID, including sendable-only lists.
-        // Count on each owner so PostgREST does not scan the combined view for a total.
         const horizontal = process.env.TOKKO_HORIZONTAL_OWNERS === '1';
-        const ownerCount = includeCount && plainPage && !search && horizontal;
-        let query = includeCount && !ownerCount
+        const windowed = horizontal && !idsOnly && !humanAgentWindowOnly;
+        let query = includeCount && !windowed
             ? contactsTable.select(contactSelect, { count: 'exact' })
             : contactsTable.select(contactSelect);
         query = query.eq('page_id', pageId);
@@ -258,23 +256,35 @@ async function GETImplementation(
         const to = from + pageSize - 1;
         query = query.order('id', { ascending: true }).range(from, to);
 
-        const indexed = plainPage && !sendableOnly && !ownerCount
+        const indexed = plainPage && !sendableOnly && !horizontal
             ? await indexedContacts(supabase, pageId, search, from, pageSize) : null;
-        const [result, total] = await Promise.all([
-            indexed ?? databaseRequest(query),
-            ownerCount ? databaseRequest(supabase.rpc('tokko_horizontal_page_count', { p_page: pageId })) : null
-        ]);
+        // One snapshot for both owner prefixes, exact count and tag links.
+        // Page and tag access must be established before calling this RPC.
+        const window = windowed ? await databaseRequest(supabase.rpc('tokko_contact_window', {
+            p_page: pageId, p_offset: from, p_limit: pageSize, p_count: includeCount,
+            p_tags: includeTags, p_search: search, p_include: tagIds, p_exclude: excludeTagIds,
+            p_from: dateFrom || null, p_to: dateTo || null, p_mode: dateFilterMode
+        }), 27_000) : null;
+        const batch = window?.data as {
+            items: Contact[]; total: number | null;
+            links: { contact_id: string; tag_id: string; created_by: string | null }[];
+        } | undefined;
+        if (windowed && (window?.error || !batch || !Array.isArray(batch.items) || !Array.isArray(batch.links)
+            || batch.items.length > pageSize || batch.items.some(c => !c?.id || c.page_id !== pageId)
+            || new Set(batch.items.map(c => c.id)).size !== batch.items.length
+            || (includeCount && (batch.total === null || !Number.isSafeInteger(batch.total) || batch.total < 0
+                || batch.items.length !== Math.min(pageSize, Math.max(0, batch.total - from)))))) {
+            if (window?.error) logError('Contact window failed', databaseErrorDetails(window.error));
+            throw new AccessError(503, 'Contact list is temporarily unavailable. Please retry.');
+        }
+        const result = batch ? { data: batch.items, count: batch.total, error: null } : indexed ?? await databaseRequest(query);
         const { data: rawContacts, error } = result;
 
         if (error) {
             logError('Supabase error fetching contacts', databaseErrorDetails(error));
             throw error;
         }
-        if (ownerCount && (!total || total.error || !Number.isSafeInteger(total.data) || total.data < 0)) {
-            if (total?.error) logError('Page count failed', databaseErrorDetails(total.error));
-            throw new AccessError(503, 'Contact count is temporarily unavailable. Please retry.');
-        }
-        const count = ownerCount ? total?.data : result.count;
+        const count = result.count;
 
         if (idsOnly) {
             return NextResponse.json({ items: (rawContacts || []).map(({ id }) => ({ id })), page, pageSize, total: null },
@@ -289,7 +299,14 @@ async function GETImplementation(
             // A contact can have several tags. Read every relation page rather
             // than losing tags after PostgREST's row limit or oversized URL.
             const relations: { contact_id: string; tag_id: string; created_by: string | null; tags?: unknown }[] = [];
-            for (const batch of chunkArray(pageContactIds, SUPABASE_IN_FILTER_BATCH_SIZE)) {
+            if (batch) {
+                const eligible = new Set(pageContactIds);
+                for (const row of batch.links) {
+                    if (!eligible.has(row.contact_id) || !row.tag_id) throw new AccessError(503, 'Invalid contact tags.');
+                    relations.push(row);
+                }
+            }
+            for (const batch of chunkArray(windowed ? [] : pageContactIds, SUPABASE_IN_FILTER_BATCH_SIZE)) {
                 const contactTags = supabase.from('contact_tags');
                 const links = horizontal ? contactTags.select('contact_id, tag_id, created_by')
                     : contactTags.select('contact_id, tag_id, created_by, tags(*,tag_shares(shared_with_user_id))');

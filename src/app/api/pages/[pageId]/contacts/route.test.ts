@@ -188,6 +188,11 @@ function createSupabaseMock(options?: {
 
     return {
         from,
+        rpc: vi.fn().mockResolvedValue({ data: {
+            items: contactsData.map(c => ({ ...c, page_id: 'page_1' })),
+            total: contactsData.length,
+            links: contactTagRows
+        }, error: null }),
         userPageSingle,
         contactsRange,
         contactsSelect,
@@ -217,47 +222,46 @@ describe('GET /api/pages/[pageId]/contacts', () => {
         function setup(hasAccess = true) {
             vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
             mocks.getServerSession.mockResolvedValue({ user: { id: 'user_1' } });
-            const db = { ...createSupabaseMock({ hasAccess }), rpc: vi.fn() };
+            const db = createSupabaseMock({ hasAccess });
             mocks.getSupabaseAdmin.mockReturnValue(db);
             const read = (query = '') => GET(createRequest('http://localhost/api/pages/page_1/contacts?' + query),
                 { params: Promise.resolve({ pageId: 'page_1' }) });
             return { db, read };
         }
-        it.each(['page=2', 'sendable=true'])('runs a separate owner count alongside the list for %s', async query => {
+        it.each(['page=2', 'sendable=true'])('reads a single consistent owner window for %s', async query => {
             const { db, read } = setup();
-            let finish!: () => void;
-            db.contactsRange.mockReturnValueOnce(new Promise(resolve => {
-                finish = () => resolve({ data: [{ id: 'c' }], error: null, count: null });
-            }));
-            db.rpc.mockImplementation(async () => {
-                finish();
-                return { data: 60000, error: null };
-            });
-            const response = await read(query);
+            db.rpc.mockResolvedValue({ data: {items: [{ id: 'c', page_id: 'page_1' }], total: 60000, links: []}, error: null });
+            const response = await read(query + '&pageSize=1');
             expect(await response.json()).toMatchObject({ items: [{ id: 'c' }], total: 60000 });
-            expect(db.contactsSelect).toHaveBeenCalledWith('*');
-            expect(db.rpc).toHaveBeenCalledWith('tokko_horizontal_page_count', { p_page: 'page_1' });
+            expect(db.rpc).toHaveBeenCalledExactlyOnceWith('tokko_contact_window', expect.objectContaining({
+                p_page: 'page_1', p_limit: 1, p_offset: query === 'page=2' ? 1 : 0, p_count: true
+            }));
+            expect(db.contactTagRowsIn).not.toHaveBeenCalled();
         });
         it.each(['search=test', 'tagId=t', 'excludeTagId=t', 'dateFrom=2026-01-01', 'dateTo=2026-01-01',
             'humanAgentWindow=true'])('keeps the filtered exact count for %s', async query => {
             const { db, read } = setup();
             const response = await read(query);
             expect(await response.json()).toMatchObject({ total: 1 });
-            expect(db.contactsSelect).toHaveBeenCalledWith(expect.any(String), { count: 'exact' });
-            expect(db.rpc).not.toHaveBeenCalled();
+            if (query === 'humanAgentWindow=true') {
+                expect(db.contactsSelect).toHaveBeenCalledWith(expect.any(String), { count: 'exact' });
+                expect(db.rpc).not.toHaveBeenCalled();
+            } else expect(db.rpc).toHaveBeenCalledExactlyOnceWith('tokko_contact_window', expect.objectContaining({p_count: true}));
         });
         it('skips both counts when omitted', async () => {
             const { db, read } = setup();
             expect(await (await read('includeCount=false')).json()).toMatchObject({ total: null });
-            expect(db.contactsSelect).toHaveBeenCalledWith('*');
-            expect(db.rpc).not.toHaveBeenCalled();
+            expect(db.rpc).toHaveBeenCalledExactlyOnceWith('tokko_contact_window', expect.objectContaining({p_count: false}));
         });
         it('requires Page access before counting', async () => {
             const { db, read } = setup(false);
             expect((await read()).status).toBe(403);
             expect(db.rpc).not.toHaveBeenCalled();
         });
-        it.each([{ data: 0, error: { code: '57014' } }, { data: null, error: null }, { data: -1, error: null }])
+        it.each([{ data: 0, error: { code: '57014' } }, { data: null, error: null },
+            {data:{total:-1,items:[],links:[]},error:null},
+            {data:{total:1,items:[{id:'other',page_id:'page_2'}],links:[]},error:null},
+            {data:{total:2,items:[{id:'a',page_id:'page_1'}],links:[]},error:null}])
             ('rejects failed or invalid count results', async result => {
                 const { db, read } = setup();
                 db.rpc.mockResolvedValue(result);
@@ -283,8 +287,8 @@ describe('GET /api/pages/[pageId]/contacts', () => {
         mocks.getSupabaseAdmin.mockReturnValue(db);
         const body = await (await GET(createRequest('http://localhost/api/pages/page_1/contacts?includeCount=false'),
             { params: Promise.resolve({ pageId: 'page_1' }) })).json();
-        expect(db.contactTagsSelect).toHaveBeenCalledWith('contact_id, tag_id, created_by');
-        expect(db.tagRanges).toEqual([[0, 999], [1000, 1999]]);
+        expect(db.rpc).toHaveBeenCalledExactlyOnceWith('tokko_contact_window', expect.objectContaining({p_tags: true}));
+        expect(db.contactTagsSelect).not.toHaveBeenCalled();
         expect(db.tagDetailsIn.mock.calls.map(([, ids]) => ids.length)).toEqual([...Array(10).fill(100), 4]);
         expect(body.items[0].tags).toEqual([expect.objectContaining({ id: 'shared', tagged_by_name: 'Teammate A' })]);
         expect(body.items[0].tags[0]).not.toHaveProperty('tag_shares');

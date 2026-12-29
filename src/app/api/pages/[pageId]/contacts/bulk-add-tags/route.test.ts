@@ -188,16 +188,19 @@ describe('POST /api/pages/[pageId]/contacts/bulk-add-tags', () => {
         const post = () => POST(createRequest(), { params: Promise.resolve({ pageId: 'page_1' }) });
         db.userPageSingle.mockResolvedValueOnce({ data: null });
         expect((await post()).status).toBe(403);
-        db.contactsEqPage.mockResolvedValueOnce({ data: [], error: null });
-        expect((await post()).status).toBe(403);
         expect(db.rpc).not.toHaveBeenCalled();
+        db.rpc.mockResolvedValueOnce({ data: false, error: null });
+        expect((await post()).status).toBe(403);
+        expect(db.rpc).toHaveBeenCalledExactlyOnceWith('tokko_horizontal_selection', { p_page: 'page_1', p_ids: ['contact_1'] });
+        db.rpc.mockResolvedValueOnce({ data: true, error: null });
         expect((await post()).status).toBe(200);
-        expect(db.rpc).toHaveBeenCalledExactlyOnceWith('tokko_horizontal_upsert_children', {
+        expect(db.rpc).toHaveBeenNthCalledWith(3, 'tokko_horizontal_upsert_children', {
             p_relation: 'contact_tags', p_ignore_duplicates: true,
             p_rows: [{ contact_id: 'contact_1', tag_id: 'tag_1', created_by: 'user_1' }]
         });
         expect(db.activityInsert).toHaveBeenCalledOnce();
-        db.rpc.mockResolvedValueOnce({ error: { code: 'PGRST202', message: 'private details' } });
+        db.rpc.mockResolvedValueOnce({ data: true, error: null })
+            .mockResolvedValueOnce({ error: { code: 'PGRST202', message: 'private details' } });
         const failed = await post();
         expect(failed.status).toBe(503);
         expect(await failed.text()).not.toContain('private details');

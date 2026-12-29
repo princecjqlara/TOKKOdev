@@ -583,17 +583,19 @@ describe('POST /api/pages/[pageId]/contacts/tracked-bulk-message', () => {
     it.each([1, 0])('waits for every owner batch before activating a draft (last batch count %d)', async count => {
         vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
         const supabase = createSupabaseMock();
-        supabase.rpc.mockResolvedValueOnce({ data: 500, error: null }).mockResolvedValueOnce({ data: count, error: null });
+        supabase.rpc.mockResolvedValueOnce({ data: true, error: null })
+            .mockResolvedValueOnce({ data: 5000, error: null }).mockResolvedValueOnce({ data: count, error: null });
         mocks.getSupabaseAdmin.mockReturnValue(supabase);
-        const contactIds = Array.from({ length: 501 }, (_, i) => 'contact_' + i);
+        const contactIds = Array.from({ length: 5001 }, (_, i) => 'contact_' + i);
         const response = await POST(createRequest({
             name: 'Explicit audience', messagePart1: 'Hello', envelopeWrapper: 'none',
             selection: { mode: 'specific', contactIds }
         }), { params: Promise.resolve({ pageId: 'page_1' }) });
-        expect(supabase.rpc).toHaveBeenCalledTimes(2);
-        expect(supabase.rpc.mock.calls[0][1].p_rows).toHaveLength(500);
+        expect(supabase.rpc).toHaveBeenCalledTimes(3);
+        expect(supabase.rpc).toHaveBeenNthCalledWith(1, 'tokko_horizontal_selection', { p_page: 'page_1', p_ids: contactIds });
+        expect(supabase.rpc.mock.calls[1][1].p_rows).toHaveLength(5000);
         expect(supabase.rpc).toHaveBeenLastCalledWith('tokko_horizontal_enqueue_recipients', {
-            p_campaign: 'campaign_1', p_rows: [{ contact_id: 'contact_500' }]
+            p_campaign: 'campaign_1', p_rows: [{ contact_id: 'contact_5000' }]
         });
         expect(supabase.campaignRecipientsInsert).not.toHaveBeenCalled();
         expect(response.status).toBe(count ? 200 : 503);

@@ -1,5 +1,5 @@
 import { AccessError } from '../account-security';
-import { databaseRequest } from '../database-request';
+import { databaseRequest, ownerRequestTimeout } from '../database-request';
 import type { getSupabaseAdmin } from '../supabase';
 
 type Recipient = {
@@ -17,12 +17,13 @@ export async function enqueueHorizontalRecipients(db: ReturnType<typeof getSupab
     if (!campaign || recipients.some(row => row.campaign_id !== campaign || row.status !== 'pending' || !row.contact_id)) {
         throw new Error('Invalid campaign recipient batch.');
     }
-    for (let offset = 0; offset < recipients.length; offset += 500) {
-        const rows = recipients.slice(offset, offset + 500).map(({ contact_id, scheduled_at, next_scheduled_at }) => ({
+    const batchSize = process.env.TOKKO_HORIZONTAL_OWNERS === '1' ? 5000 : 500;
+    for (let offset = 0; offset < recipients.length; offset += batchSize) {
+        const rows = recipients.slice(offset, offset + batchSize).map(({ contact_id, scheduled_at, next_scheduled_at }) => ({
             contact_id,
             ...(scheduled_at != null && { scheduled_at }),
             ...(next_scheduled_at != null && { next_scheduled_at })
-        }));
+        }), ownerRequestTimeout('enqueue'));
         const { data, error } = await databaseRequest(db.rpc('tokko_horizontal_enqueue_recipients', {
             p_campaign: campaign, p_rows: rows
         }));

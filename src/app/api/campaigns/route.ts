@@ -411,7 +411,7 @@ export async function POST(request: NextRequest) {
 
         // Add recipients if provided - batch inserts to avoid Supabase payload limits
         if (shouldMaterializeRecipientsNow && normalizedContactIds.length > 0) {
-            const BATCH_SIZE = 500; // Supabase recommends batching large inserts
+            const BATCH_SIZE = process.env.TOKKO_HORIZONTAL_OWNERS === '1' ? 5000 : 500;
 
             // If using best time, we need to fetch contacts' best_contact_hour
             let contactBestTimes: Map<string, number | null> = new Map();

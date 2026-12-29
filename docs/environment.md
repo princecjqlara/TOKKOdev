@@ -22,6 +22,8 @@ The private server setting `TOKKO_SHARDS` identifies DB2 for the status panel. T
 
 ### Production horizontal owners, 29 December 2026
 
+Production routing is at `20261229_013` on primary and `20261229_008` on DB2. Verify that the release includes the horizontal owner RPCs, capacity monitor, batched audience routing and contact window before deploying.
+
 The primary application migration 20261228_005 and DB2 store migration 20261228_006 have separate [horizontal routing ledgers](horizontal-owners.md). Vercel production requires the private server flag `TOKKO_HORIZONTAL_OWNERS=1`. Build the Supabase functions with `node scripts/build-paced-worker.mjs --horizontal` and `node scripts/build-paced-worker.mjs --horizontal --imports`, then use the output in `.vercel/edge-horizontal`. The scheduled application workers remain on Supabase. Leave the retired DB2 directory and profile ownership schedules off. The legacy builds in `.vercel/edge` are incompatible with horizontal ownership.
 
 Administrator email/hash overrides are unset locally and in production. Both use the enabled protected database configuration through the service-only `tokko_system_admin_credentials` RPC. Missing administrator environment variables do not mean administrator setup is missing.

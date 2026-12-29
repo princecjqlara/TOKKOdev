@@ -399,6 +399,9 @@ async function resolveSpecificContactIds({
     pageId: string;
     contactIds: string[];
 }) {
+    // assertContactsOnPage already checked the Page and sendable PSID for
+    // each selected ID. The owner checks placement again at enqueue.
+    if (process.env.TOKKO_HORIZONTAL_OWNERS === '1') return [...new Set(contactIds)];
     const resolved: string[] = [];
 
     for (const batch of chunkArray(contactIds, SUPABASE_IN_FILTER_BATCH_SIZE)) {

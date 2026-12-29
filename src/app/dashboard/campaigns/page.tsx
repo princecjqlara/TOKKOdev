@@ -489,7 +489,7 @@ export default function CampaignsPage() {
             }
 
             const data = await readJson<PaginatedResponse<Contact>>(
-                `/api/pages/${selectedPageId}/contacts?${params}`, 'Could not load matching recipients.');
+                `/api/pages/${selectedPageId}/contacts?${params}`, 'Could not load matching recipients.', undefined, 35_000);
             if (!contactRequests.current.isLatest(token)) return;
             if (!Array.isArray(data.items)) throw new Error('Invalid contact list');
 

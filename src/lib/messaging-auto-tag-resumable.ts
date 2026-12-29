@@ -1,5 +1,5 @@
 import { measuredFetch as fetch } from './operation-telemetry';
-import { databaseRequest } from './database-request';
+import { databaseRequest, ownerRequestTimeout } from './database-request';
 import { getPageConversationsBatch } from './facebook';
 import { inquiryEventFromWebhook } from './inquiry-insights';
 import { loadMessagingAutoTagIds } from './messaging-auto-tag-sync';
@@ -30,7 +30,7 @@ export async function processResumableMessagingScan(db: ReturnType<typeof getSup
     const checkpoint = async (action: string, payload = {}): Promise<State> => {
         const result = await databaseRequest(db.rpc('messaging_scan_checkpoint', {
             p_page: page.id, p_owner: owner, p_action: action, p_payload: payload
-        }));
+        }), ownerRequestTimeout('checkpoint'));
         if (result.error) throw result.error;
         return result.data as State;
     };

@@ -2,19 +2,47 @@
 
 ## Deployment state
 
+### Bulk preparation and contact lists, 29 December 2026
+
+The current routing versions are primary `20261229_013` and DB2 `20261229_008`. The application and store versions remain `20261228_005` and `20261228_006`. Keep the horizontal release active. The owner handler accepts up to 20,000 recipients per internal enqueue. Explicit application requests use batches of 5,000 and validate up to 10,000 selected IDs per Page. Claim and receipt limits are unchanged. The selection snapshot carries the owner and epoch into the queue transaction. Both the coordinator and the physical owner verify the placement.
+
+The new list RPC reads bounded, ordered prefixes for unfiltered Pages. Filtered queries use independent tag ID sets. Page membership and tag visibility are still checked in the application. A failed or incomplete result must not activate a draft. Reconcile any ambiguous campaign response before retrying. The application backs off automatically after failed Messenger scans. Two older blocked Facebook imports need Page reconnection by their owners.
+
+The migration scripts are `scripts/horizontal/install-batched.mjs` and `scripts/horizontal/install-contact-window.mjs`. Both require the verified encrypted backup pair. The first also requires an isolated restore with both the full and explicit-selection rehearsals verified. Never replay an earlier queue migration or roll back to a build without horizontal routing. The older sections below describe the rollout history.
+
 The coordinated production cutover on 29 December 2026 PHT installed routing migration `20261229_004` on the primary and `20261229_003` on DB2. The subsequent Page count migration advanced those ledgers to `20261229_005` and `20261229_004` respectively. DB2's owner schema remains at `20261229_002`. Each owner holds 2,048 buckets. Public contacts and recipients are now combined views. Use `TOKKO_HORIZONTAL_OWNERS=1` on the web app and build all four paced workers and the import worker with `--horizontal`. The legacy directory and profile jobs must remain disabled. Do not reinstall the old queue functions or revert to legacy workers on this schema.
 
-Run `node --env-file=.env.local scripts/shards.mjs check` for storage or `node --env-file=.env.local scripts/shards.mjs profile-status` for an aggregate identity and queue audit. The latter reads both stores. New inserts route automatically with no Vercel cron. The separately deployed horizontal-balance function is disabled. A future relocation of existing buckets needs a reviewed maintenance window and a separately provisioned login and schedule.
+Run `node --env-file=.env.local scripts/shards.mjs check` for storage or `node --env-file=.env.local scripts/shards.mjs profile-status` for an aggregate identity and queue audit. The latter reads both stores. New inserts route automatically with no Vercel cron. The separately deployed horizontal-balance function is disabled. Supabase pg_cron now runs the online mover directly. Keep the separate maintenance runner off.
 
 Primary routing migration `20261229_006` in `tag-activity.sql` updates the auto-tag scheduler and Page claim lookup. Each owner aggregates the most recent inbound timestamp per Page up to the same cutoff. The existing job keeps its cooldown, lease, quota and scheduling checks. Validate subsequent normal cron runs through `cron.job_run_details`. Never rerun the initial owner conversion against the live pair.
 
 ### Four-hour capacity checks
 
+Primary routing migration `20261229_008` adds ready bucket counts, transfer status and the actual scheduler state to the service-only capacity report. It also limits hourly terminal recipient and failure cleanup to 128 rows per batch to bound the cost of routed deletes. Retention periods are unchanged. Check both the cron result and the latest `app_private.database_maintenance_runs.status` after the next scheduled run.
+
+Primary routing migration `20261229_009` in `inquiry-maintenance.sql` reduces the terminal batch to 16. Inquiry cleanup skips scans of episode history when there are no expired records. Each owner checks for potential orphan events before the combined view verifies deletion candidates. Both inquiry functions cap their own batches at 128 and match Page, contact and event ID. Monitor the backlog of expired records as well as the hourly runtime.
+
+The enabled online mover uses primary routing version `20261229_010` and DB2 version `20261229_006`. The web release alone does not install or enable it. The operator audit reports `automatic_moves` only when both the controller and its scheduled command are enabled. A null value means the capacity report lacks this information.
+
 Routing ledgers `20261229_007` on primary and `20261229_005` on DB2 install `capacity.sql`. The primary Supabase job `tokko-owner-capacity` runs at minute 22 of every fourth hour UTC. It reads one size from each database using the private TLS link. There is no Vercel schedule. The latest result replaces the previous row in `horizontal.capacity`.
 
-If either database reaches 350,000,000 bytes or the remote reading fails, the primary sends a signed GET to `/api/cron/shard-capacity`. The handler records whether the operator should check connectivity, review placement, wait for active work or expand capacity. Open **Admin → Database capacity** to see the reading and recommendation. No customer records, credentials or sizes are sent in the request. Acknowledged alerts stay quiet until the condition changes. An unacknowledged alert retries on the next scheduled check. A healthy reading clears it. This check never moves contacts or pauses workers.
+If either database reaches 350,000,000 bytes or the remote reading fails, the primary sends a signed GET to `/api/cron/shard-capacity`. The handler records whether the operator should check connectivity, review placement, wait for active work or expand capacity. Open **Admin → Database capacity** to see the reading and recommendation. No customer records, credentials or sizes are sent in the request. Acknowledged alerts stay quiet until the condition changes. An unacknowledged alert retries on the next scheduled check. A healthy reading clears it. The signed alert endpoint cannot move contacts. The database procedure separately evaluates whether to move one bucket.
 
 Apply the DB2 section before the coordinator section after verifying both backups and rehearsing the SQL in rollback transactions. The schedule starts inactive. Enable it with `cron.alter_job` after the signed endpoint is deployed and verified. Disable only that job to stop future capacity checks. Never disable the delivery or import workers for this monitor.
+
+### Current operating procedure
+
+Routing ledgers 20261229_006 and 007 on DB2 precede 20261229_010 and 011 on primary. The application and store ledgers remain unchanged. The legacy instructions below describe the earlier cutover only. Never rerun adoption, split, queue setup, profile migration or legacy worker installation on this pair.
+
+The single existing job runs `CALL horizontal.online_tick()` at 00:22, 04:22, 08:22, 12:22, 16:22 and 20:22 UTC. It commits the capacity reading before sampling, planning or recovery. Monitor the last cron status, sample timestamp, coordinator pending flag and published history separately. The backup field records a manually verified recovery point. Refresh it only after restoring and reconciling a new encrypted pair. The scheduled task never creates Windows backups.
+
+A move requires a source at least 350 MB, a gap greater than 50 MB and a destination below 350 MB after four times the estimated bytes and again after four times the serialized payload, plus 8 MB. Both databases above threshold call for expansion. The job requires a smaller live tuple imbalance and an improved joint score. Limits are 128 contacts, 2,048 rows, 1 MB of estimated tuples and 2 MB of canonical JSON. A 24-hour bucket cooldown, busy checks and a 12-hour pause after a slow publication limit churn. The 12-second elapsed check rejects late publications before commit. The session statement timeout still bounds a blocked remote call. Inspect the 30-day samples before increasing throughput. A single bucket per tick can move at most 768 contacts per day. The 500 MB budgets are decimal.
+
+The coordinator commits a ticket before publication. Only its placement and epoch select the visible copy. The peer journal retains the old DB2 source or an unconfirmed new DB2 copy. Pending work takes priority over planning. Reconciliation checks the peer revision and layout and waits for older readers before DB2 retirement. If reconciliation fails, investigate connectivity and journal consistency. Leave the ticket and both copies intact. Do not clear holds, override an epoch or replay a delivery.
+
+To pause new moves, run `UPDATE horizontal.online_control SET enabled=false WHERE singleton` on the verified primary. Keep the capacity job active so pending reconciliation continues. Verify the pending flag clears, the peer journal has no ticket and the operator audit agrees with the physical owners. Roll back the web alias only to a compatible horizontal build. Leave the SQL fences installed. A reverse move needs a new ticket and epoch. Restore both projects to an isolated environment for catastrophic recovery and reconcile all later writes, receipts and external provider outcomes before any production switchover.
+
+Hourly terminal cleanup processes at most 256 rows across both owners under locked terminal campaigns. Check both cron history and the internal maintenance result for the matching interval. A timed-out transaction can leave no internal row. Retention intervals have not changed.
 
 ### Historical pre-cutover checks
 
@@ -26,13 +54,13 @@ The explicit `--install` path is for the original unassigned baseline only. It b
 
 Do not apply `adopt.sql` to a running installation. It moves the existing relations out of their original schemas, which would interrupt the current dashboard, webhook, imports and queue workers. Deploying the code files alone does not switch data owners.
 
-## Model
+## Original cutover model
 
 The coordinator stores 4,096 routing entries and campaign accounting metadata. The first 12 bits of MD5 over the lowercase Page UUID, a colon and the exact PSID select a bucket. This is a partition key only. The unique Page and PSID constraint on the owner distinguishes contacts even if they share a bucket. A single owner and epoch fence writes. Store availability never changes placement.
 
 Each owner stores the complete contact, tags, workflow states, outbound events, inquiry events, draft or active recipients, hourly interaction statistics and delivery failures. The old Page-level packed message attribution blocks have no recoverable original contact IDs. They remain shared history. The application must still validate Page membership, tag visibility, campaigns, users and automation ownership before calling the private stores.
 
-The list and bulk lookup adapters use request-scoped PostgreSQL connections. The coordinator and the primary owner need separate dedicated sessions even when they share a database. A layout change or incomplete result fails the request. The current implementation rejects reads while any bucket is moving. This is a maintenance-mode implementation. It needs narrower read fencing before online rebalancing.
+The list and bulk lookup adapters use request-scoped PostgreSQL connections. The coordinator and the primary owner need separate dedicated sessions even when they share a database. A layout change or incomplete result fails the request. The original maintenance implementation rejected reads while any bucket was moving. This is a maintenance-mode implementation. It needs narrower read fencing before online rebalancing.
 
 ## Verification
 
@@ -84,18 +112,36 @@ The DB2 upgrade was installed after a rollback rehearsal and a separate reverse 
 
 ## Paired backup and isolated restore
 
-From the maintained Windows checkout, `node --env-file=.env.local scripts/horizontal/backup-pair.mjs` exports the application schemas and private control metadata. It requires the PostgreSQL 17 client in `outputs/horizontal-pg/client/pgsql/bin`, verified TLS and the current Windows user's protected key store. Keep the encrypted archives, private metadata and DPAPI key together under the ignored backup directory. Each database uses its own consistent snapshot. Refresh both after stopping writers and verify the cross-database references again. Managed infrastructure, external secrets and provider-managed schemas need their own recovery paths.
+Run the release scripts from the maintained Windows root, using its protected environment, certificate, tools and backup directory. Paths below assume the 29 December release worktree.
+
+```powershell
+$release = '.worktrees/profile-release-20261228'
+node --env-file=.env.local "$release/scripts/horizontal/backup-pair.mjs"
+node "$release/scripts/horizontal/test-backup.mjs" <backup-id>
+node --env-file=.env.local "$release/scripts/horizontal/audit-owners.mjs"
+node --env-file=.env.local "$release/scripts/shards.mjs" profile-status
+```
+
+Use PostgreSQL 17 client tools under `outputs/horizontal-pg/client/pgsql/bin` and verified direct TLS. The paired export brackets the primary snapshot between DB2 observations with the same quiet transaction horizon. Any assigned writers, missing snapshot, unresolved move or changed DB2 horizon invalidate the attempt. This is a quiet-window consistency check for these application tables. It cannot provide distributed atomicity, freeze sequence advancement, or cover provider actions. Reconcile both databases, application totals and external receipts before resuming writes.
+
+The version 2 manifest authenticates two PostgreSQL custom archives, both encrypted metadata files and an encrypted Storage byte stream. Interrupted directories without a valid manifest must never be used. Retry from a new pair after exporter loss. The original snapshot can only be reused while its exporting transaction survives. Keep the DPAPI key and ciphertext together under the restricted backup ACL. Test recovery under the same Windows identity. These local backups depend on the workstation and its profile.
+
+Managed auth users and PostgreSQL large objects must be empty for this export. Supabase infrastructure, project settings, extension versions, Edge secrets, login rotation and external providers require separate recovery. Recreate the approved roles, Vault values and FDW servers and mappings from encrypted metadata using new credentials where needed. Never load live mappings or cron commands into a test environment. The primary Storage stream concatenates objects in metadata order, delimited by their byte lengths. Verify each length and object tag before re-uploading to a separate recovery project. Check sequence positions against restored high-water marks before writes. Recreate schedules only after reconciliation and only once.
 
 Use a new ACL-restricted `rehearsal` subdirectory of the backup with a SCRAM-only PostgreSQL 17 cluster in `cluster` on 127.0.0.1 port 55839. The local postgres password file `local.pw` contains 32 random bytes encoded as lowercase hex. The cluster must be disposable. All commands below use local loopback mappings and check the data directory. They do not migrate production.
 
-1. Run `node scripts/horizontal/restore-pair.mjs <backup-id>`. It verifies each archive and returns a fresh pair tag. The restore omits managed grants and live schedules.
+Run `node "$release/scripts/horizontal/restore-pair.mjs" <backup-id>`. Version 2 replays application grants on local placeholder roles, remaps foreign servers to loopback, checks the authenticated files and all local table counts, and verifies the routed views. Use `rehearse-online.mjs` with the backup ID and returned pair tag **only for a pre-online 009/005 restore**. For a current 011/007 restore, verify both journals, memberships, stopped drafts and the routing map without rerunning any installation. Stop and remove the disposable plaintext cluster and local password after verification.
+
+### Historical pre-routing clone only
+
+1. The following older rehearsals apply only to an unconverted profile clone.
 2. Pass `<backup-id> <pair-tag>` to `node scripts/horizontal/rehearse-split.mjs`. It stages eight relations, compares ordered row digests, adopts the remaining primary records and invokes the coordinator migration and resync checks. Both owners must be reconciled before restarting anything. PostgreSQL cannot guarantee an atomic commit across this pair. If the DB2 commit succeeds and primary fails, keep writers paused, inspect both ledgers and restore a consistent pair before retrying. Never rerun the copy over a populated peer.
 3. Use the same arguments with `rehearse-bulk.mjs` and `rehearse-schedule.mjs`. The first creates and rolls back a draft through the service role. The second tests the maintenance role and rolls back its local mock schedule. Neither can send a message.
 4. Run `rehearse-cleanup.mjs` with those arguments after the preceding checks. It compares every legacy profile body before removing the old payloads and directory on the disposable peer, compacts affected relations and checks the combined queue. Dispose of the plaintext databases and stop the cluster.
 
 The December 29 rehearsal split 294,512 identities and 81,370 pending memberships equally, with 58,727 manually stopped memberships. All 37,750 legacy profile bodies matched. A separate 1,000-recipient draft used both databases and rolled back. The first successful compaction measured 221.85 MB on primary and 182.21 MB on DB2. These are snapshot measurements on an isolated restore. Live storage, WAL, available disk and table bloat differ.
 
-## Rehearsal checklist for a future installation
+## Rehearsal checklist for a future legacy installation
 
 - Repeat the paired restore with fresh snapshots. Confirm peak space and lock duration, including index rewrites. Check managed permissions and the two rebound views. Coordinate a write pause that covers inbound webhooks, imports, workers, user writes, verification and recovery. The application switch requires the same `TOKKO_HORIZONTAL_OWNERS=1` on the web and worker deployments. Keep the old schedules disabled after adoption.
 - Verify hosted service permissions and filters through PostgREST. Benchmark the row-by-row guarded mutations and retention at production volume. Exercise distributed commit interruption and reconcile claims with dispatch disabled. Horizontal workers use the exact Page lease token for claims and the final batched dispatch check. An uncertain delivery retains a hold pending reconciliation. Never reset holds or re-arm recipients without evidence of the provider outcome.
