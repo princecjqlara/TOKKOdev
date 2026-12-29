@@ -31,7 +31,17 @@ export async function GET() {
         // The original progress RPC still measures primary capacity, but its
         // migration counters and registry describe only the old split profiles.
         if (process.env.TOKKO_HORIZONTAL_OWNERS === '1') {
-            return NextResponse.json({ nodes: [primary, ...nodes], horizontal: true }, { headers });
+            const status = await accountRequest(getSupabaseAdmin().rpc('tokko_capacity_status')).catch(() => null);
+            const reading = status?.data;
+            const monitor = !status || status.error ? null :
+                typeof reading?.checkedAt === 'string' && Number.isFinite(Date.parse(reading.checkedAt))
+                && Number.isInteger(reading.flags) ? {
+                    checkedAt: reading.checkedAt, flags: reading.flags,
+                    overdue: Date.now() - Date.parse(reading.checkedAt) > 5 * 3600000,
+                    recommendation: ['connectivity','expand','busy','review'].includes(reading.recommendation)
+                        ? reading.recommendation : null
+                } : undefined;
+            return NextResponse.json({ nodes: [primary, ...nodes], horizontal: true, monitor }, { headers });
         }
         return NextResponse.json({ nodes: [primary, ...nodes], installed: Boolean(data),
             registered: data?.registered ?? 0, mode: data?.mode ?? 'disabled',

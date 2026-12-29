@@ -8,6 +8,14 @@ Run `node --env-file=.env.local scripts/shards.mjs check` for storage or `node -
 
 Primary routing migration `20261229_006` in `tag-activity.sql` updates the auto-tag scheduler and Page claim lookup. Each owner aggregates the most recent inbound timestamp per Page up to the same cutoff. The existing job keeps its cooldown, lease, quota and scheduling checks. Validate subsequent normal cron runs through `cron.job_run_details`. Never rerun the initial owner conversion against the live pair.
 
+### Four-hour capacity checks
+
+Routing ledgers `20261229_007` on primary and `20261229_005` on DB2 install `capacity.sql`. The primary Supabase job `tokko-owner-capacity` runs at minute 22 of every fourth hour UTC. It reads one size from each database using the private TLS link. There is no Vercel schedule. The latest result replaces the previous row in `horizontal.capacity`.
+
+If either database reaches 350,000,000 bytes or the remote reading fails, the primary sends a signed GET to `/api/cron/shard-capacity`. The handler records whether the operator should check connectivity, review placement, wait for active work or expand capacity. Open **Admin → Database capacity** to see the reading and recommendation. No customer records, credentials or sizes are sent in the request. Acknowledged alerts stay quiet until the condition changes. An unacknowledged alert retries on the next scheduled check. A healthy reading clears it. This check never moves contacts or pauses workers.
+
+Apply the DB2 section before the coordinator section after verifying both backups and rehearsing the SQL in rollback transactions. The schedule starts inactive. Enable it with `cron.alter_job` after the signed endpoint is deployed and verified. Disable only that job to stop future capacity checks. Never disable the delivery or import workers for this monitor.
+
 ### Historical pre-cutover checks
 
 Run `node --env-file=.env.local scripts/horizontal/install-routing.mjs --check` from the maintained root with the deployed revision. The checker expects the pre-cutover layout. It checks both ledgers and the verified TLS link, compares 13 foreign view definitions by column, reconciles every contact and compares membership keys, statuses, leases and schedules for every recipient. Use this full scan for operator verification only. Normal identity lookups use `horizontal.resolve_owner(page_id,psid)`. The private `horizontal.contact_routes` and `horizontal.recipient_routes` views are for audits. Application roles have no access to either routing schema. The DB2 link role has SELECT on 13 views and INSERT only on the five command views. Physical tables remain private. DB2 rejects writes to unassigned buckets.

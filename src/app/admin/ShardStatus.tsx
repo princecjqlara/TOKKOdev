@@ -5,7 +5,9 @@ import { Database, RefreshCw } from 'lucide-react';
 
 type Status = {
     nodes: { id: string; usedBytes: number | null; limitMB: number; state: string; healthy: boolean }[];
-} & ({ horizontal: true } | {
+} & ({ horizontal: true; monitor?: {
+    checkedAt: string; flags: number; overdue: boolean; recommendation: 'connectivity' | 'expand' | 'busy' | 'review' | null;
+} | null } | {
     horizontal?: false;
     installed: boolean; registered: number; lastRun: string | null; moved: number; scanning: boolean; mode: string;
 });
@@ -46,6 +48,24 @@ export default function ShardStatus() {
             </div>
             {error && <p role="alert">Could not verify database status. Try again.</p>}
             {status && <>
+                {status.horizontal && <div>
+                    <p>Supabase checks both databases every 4 hours. The alert threshold is 350 MB per database.</p>
+                    {status.monitor ? <>
+                        <p className="text-xs text-gray-600">Last scheduled check {new Date(status.monitor.checkedAt).toLocaleString()}</p>
+                        {status.monitor.overdue &&
+                            <p role="alert">The scheduled capacity check is overdue.</p>}
+                        {status.monitor.flags !== 0 && <p role="alert" className="font-semibold text-amber-800">
+                            {(status.monitor.flags & 1) !== 0 && 'Primary reached 350 MB. '}
+                            {(status.monitor.flags & 2) !== 0 && 'DB2 reached 350 MB. '}
+                            {(status.monitor.flags & 4) !== 0 && 'DB2 could not be measured. '}
+                            {status.monitor.recommendation === 'connectivity' ? 'Check the DB2 connection.'
+                                : status.monitor.recommendation === 'expand' ? 'Both databases need more capacity.'
+                                : status.monitor.recommendation === 'busy' ? 'Work was active at the last review. Check leases before scheduling maintenance.'
+                                : status.monitor.recommendation === 'review' ? 'Review capacity before scheduling a move.'
+                                : 'Capacity review pending.'}
+                        </p>}
+                    </> : <p>{status.monitor === null ? 'Scheduled readings are unavailable.' : 'Waiting for a scheduled reading.'}</p>}
+                </div>}
                 {status.horizontal ? status.nodes.length === 1 &&
                     <p className="font-semibold text-amber-800">Secondary database capacity monitoring is unavailable.</p>
                 : !status.installed || status.nodes.length === 1 ? <p className="font-semibold">
@@ -63,14 +83,15 @@ export default function ShardStatus() {
                     {status.nodes.map(node => {
                         const used = node.usedBytes === null ? null : node.usedBytes / 1000000;
                         const percent = used === null ? null : used * 100 / node.limitMB;
+                        const high = status.horizontal ? used !== null && used >= 350 : percent !== null && percent >= 85;
                         return <div key={node.id} className="border border-gray-300 p-3">
                             <div className="mb-2 flex justify-between gap-2"><strong>{node.id}</strong>
                                 <span>{!node.healthy ? 'Unavailable' : node.state !== 'active' ? node.state :
-                                    percent === null ? 'No measurement' : percent >= 85 ? 'High usage' : 'Connected'}</span>
+                                    percent === null ? 'No measurement' : high ? 'High usage' : 'Connected'}</span>
                             </div>
                             {used !== null && percent !== null && <>
                                 <div className="h-1.5 overflow-hidden rounded bg-gray-100">
-                                    <div className={percent >= 85 ? 'h-full bg-amber-600' : 'h-full bg-emerald-700'}
+                                    <div className={high ? 'h-full bg-amber-600' : 'h-full bg-emerald-700'}
                                         style={{ width: Math.min(100, percent) + '%' }} />
                                 </div>
                                 <p className="mt-2 text-xs">{used.toFixed(1)} of {node.limitMB} MB · {percent.toFixed(1)}%</p>
