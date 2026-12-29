@@ -99,6 +99,20 @@ describe('contact routing',()=>{
         expect(await indexedContacts(db,'page','',0,25)).toBeNull();
         expect(rpc).not.toHaveBeenCalled();
     });
+    it('uses the combined owner view even with a configured legacy directory after cutover',async()=>{
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS','1');
+        vi.stubEnv('TOKKO_SHARDS',JSON.stringify([{...sample,id:'db2'}]));
+        const fetch=vi.fn();
+        vi.stubGlobal('fetch',fetch);
+        const rpc=vi.fn();
+        const db={rpc} as unknown as Parameters<typeof indexedContacts>[0];
+        expect(await indexedContacts(db,'page','',0,25)).toBeNull();
+        expect(await indexedContacts(db,'page','new contact',0,25)).toBeNull();
+        expect(await readShardDetails([{id:'c',profile_version:null,profile_pending:false,name:'Owner'}],'page'))
+            .toEqual([{id:'c',name:'Owner'}]);
+        expect(rpc).not.toHaveBeenCalled();
+        expect(fetch).not.toHaveBeenCalled();
+    });
     it('merges shards using microsecond precision and rejects changes during a Page read',async()=>{
         const first='11111111-1111-4111-8111-111111111111';
         const second='22222222-2222-4222-8222-222222222222';

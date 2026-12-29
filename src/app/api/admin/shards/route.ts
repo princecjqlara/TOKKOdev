@@ -28,6 +28,11 @@ export async function GET() {
                 return { ...safe, usedBytes: status.usedBytes, healthy: true };
             } catch { return { ...safe, usedBytes: null, healthy: false }; }
         }));
+        // The original progress RPC still measures primary capacity, but its
+        // migration counters and registry describe only the old split profiles.
+        if (process.env.TOKKO_HORIZONTAL_OWNERS === '1') {
+            return NextResponse.json({ nodes: [primary, ...nodes], horizontal: true }, { headers });
+        }
         return NextResponse.json({ nodes: [primary, ...nodes], installed: Boolean(data),
             registered: data?.registered ?? 0, mode: data?.mode ?? 'disabled',
             moved: data?.moved ?? 0, lastRun: data?.lastRun ?? null,

@@ -19,6 +19,17 @@ describe('database status',()=>{
         expect(response.headers.get('Cache-Control')).toContain('no-store');
         expect(await response.json()).toMatchObject({installed:false,registered:0,nodes:[{id:'primary'}]});
     });
+    it('keeps capacity measurements and omits the retired split-profile state in horizontal mode',async()=>{
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS','1');
+        vi.stubEnv('TOKKO_SHARDS',JSON.stringify([{id:'db2',project:'b'.repeat(20),state:'active',limitMB:400,key:'sb_secret_'+'z'.repeat(30)}]));
+        vi.stubGlobal('fetch',vi.fn().mockResolvedValue(Response.json({version:1,usedBytes:5000})));
+        mocks.rpc.mockResolvedValue({data:{registered:0,usedBytes:9000,moved:12,mode:'disabled'}});
+        const response=await GET();
+        expect(await response.json()).toEqual({horizontal:true,nodes:[
+            expect.objectContaining({id:'primary',usedBytes:9000,healthy:true}),
+            expect.objectContaining({id:'db2',usedBytes:5000,healthy:true})
+        ]});
+    });
     it('redacts the backend configuration and upstream error',async()=>{
         const secret='sb_secret_'+'z'.repeat(30);
         const project='b'.repeat(20);

@@ -5,8 +5,10 @@ import { Database, RefreshCw } from 'lucide-react';
 
 type Status = {
     nodes: { id: string; usedBytes: number | null; limitMB: number; state: string; healthy: boolean }[];
+} & ({ horizontal: true } | {
+    horizontal?: false;
     installed: boolean; registered: number; lastRun: string | null; moved: number; scanning: boolean; mode: string;
-};
+});
 
 export default function ShardStatus() {
     const [status, setStatus] = useState<Status>();
@@ -35,22 +37,26 @@ export default function ShardStatus() {
         </summary>
         <div className="space-y-4 border-t border-gray-200 p-4 text-sm" aria-live="polite">
             <div className="flex flex-wrap items-center justify-between gap-3">
-                <p>Additional databases can handle contact searches, best hours and delivery failure details. Campaign queues stay on the primary.</p>
+                <p>{!status ? 'Check capacity and connectivity for configured databases.' : status.horizontal
+                    ? 'The app uses horizontal routing for contacts and their campaign recipients. These checks measure database capacity and connectivity.'
+                    : 'Additional databases can handle contact searches, best hours and delivery failure details. Campaign queues stay on the primary.'}</p>
                 <button type="button" className="btn-wireframe text-xs" disabled={busy} onClick={() => void refresh()}>
                     <RefreshCw className="h-3 w-3" />{busy ? 'Checking…' : 'Check again'}
                 </button>
             </div>
             {error && <p role="alert">Could not verify database status. Try again.</p>}
             {status && <>
-                {!status.installed || status.nodes.length === 1 ? <p className="font-semibold">
+                {status.horizontal ? status.nodes.length === 1 &&
+                    <p className="font-semibold text-amber-800">Secondary database capacity monitoring is unavailable.</p>
+                : !status.installed || status.nodes.length === 1 ? <p className="font-semibold">
                     {status.registered ? 'Check missing database connections' : 'Primary only'}
                 </p> : <p>Mode {status.mode} · {status.registered} registered · {status.moved.toLocaleString()} moves completed · {
                     status.scanning ? 'Existing records pending' : 'No scan in progress'}</p>}
-                {status.registered !== status.nodes.length - 1 &&
+                {!status.horizontal && status.registered !== status.nodes.length - 1 &&
                     <p className="font-semibold text-amber-800">The configured and registered database counts differ. Check registration before moving data.</p>}
-                {status.installed && status.nodes.length > 1 && status.mode === 'disabled' &&
+                {!status.horizontal && status.installed && status.nodes.length > 1 && status.mode === 'disabled' &&
                     <p className="font-semibold">Sharding is off. New data stays on the primary database.</p>}
-                {status.installed && ['growth', 'balance'].includes(status.mode) &&
+                {!status.horizontal && status.installed && ['growth', 'balance'].includes(status.mode) &&
                     !status.nodes.some(node => node.id !== 'primary' && node.state === 'active' && node.healthy) &&
                     <p className="font-semibold text-amber-800">No active secondary database is available for new data.</p>}
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -72,7 +78,7 @@ export default function ShardStatus() {
                         </div>;
                     })}
                 </div>
-                {status.lastRun && <p className="text-xs text-gray-600">Last worker check {new Date(status.lastRun).toLocaleString()}</p>}
+                {!status.horizontal && status.lastRun && <p className="text-xs text-gray-600">Last worker check {new Date(status.lastRun).toLocaleString()}</p>}
             </>}
         </div>
     </details>;

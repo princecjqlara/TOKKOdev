@@ -9,6 +9,9 @@ type Db = ReturnType<typeof getSupabaseAdmin>;
 // The directory is optional. This method runs only after the normal membership
 // check, and reads the Page again after the remote query to fence concurrent updates.
 export async function indexedContacts(db: Db, page: string, search: string, offset: number, size: number) {
+    // The legacy directory stops receiving invalidations after cutover.
+    // Even a successful empty result can hide contacts from either owner.
+    if (process.env.TOKKO_HORIZONTAL_OWNERS === '1') return null;
     if (!process.env.TOKKO_SHARDS || offset < 0 || size > 100 || offset + size > 1000) return null;
     try {
         const nodes = serverShards(deployment.databaseProject);
