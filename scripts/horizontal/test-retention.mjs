@@ -44,6 +44,12 @@ try {
     const [owner,coordinator]=sql('mutations').split('-- COORDINATOR ONLY');
     await db.exec(owner+owner.replace(/\bhorizontal\b/g,'horizontal_peer')+coordinator);
     await db.exec(sql('retention'));
+    await db.exec('CREATE TABLE app_private.database_maintenance_config(id int PRIMARY KEY,delete_batch_size int); INSERT INTO app_private.database_maintenance_config VALUES(1,128);');
+    const patch=sql('inquiry-maintenance').split('END $guard$;')[1].split('-- CREATE OR REPLACE preserves')[0];
+    await db.exec(patch);
+    assert.equal(await one('SELECT delete_batch_size v FROM app_private.database_maintenance_config'),16);
+    assert.equal(await one('SELECT public.cleanup_tokko_inquiry_events() v'),0);
+    await assert.rejects(one('SELECT public.cleanup_orphan_tokko_inquiry_events(NULL) v'),/Invalid orphan/);
     await db.exec(`
         INSERT INTO public.campaigns(id,page_id,status,is_loop,completed_at)
             SELECT md5(n)::uuid,'${page}',CASE WHEN n='stop' THEN 'draft' ELSE 'completed' END,n='loop',
@@ -123,6 +129,15 @@ try {
     assert.equal(await one('SELECT public.cleanup_outbound_message_events() v'), 2);
     assert.equal(await one('SELECT public.cleanup_outbound_message_events() v'), 0);
     assert.deepEqual(await one('SELECT array_agg(id::int ORDER BY id) v FROM public.tokko_inquiry_events'), [2,3,4]);
+    await db.exec('RESET ROLE');
+    await db.exec(`INSERT INTO horizontal.tokko_inquiry_events(id,page_id,contact_id,message_digest,kind,source,
+        occurred_at,time_basis,returning_after_days)
+        SELECT n,page_id,id,sha256(convert_to(n::text,'UTF8')),'outbound','messenger',
+            now()-age_days*interval '1 day','provider',30
+        FROM horizontal.contacts CROSS JOIN (VALUES (3,15),(5,1)) v(n,age_days)`);
+    assert.equal(await one('SELECT public.cleanup_orphan_tokko_inquiry_events() v'),1);
+    assert.equal(await one('SELECT public.cleanup_orphan_tokko_inquiry_events() v'),0);
+    assert.deepEqual(await one('SELECT array_agg(id::int ORDER BY id) v FROM public.tokko_inquiry_events'), [2,3,4,5]);
     assert.equal(await one("SELECT count(*)=1 AND bool_and(message_id='recent') v FROM public.outbound_message_events"), true);
     console.log('PASS bounded two-owner retention, protected queues, paired packed attribution, episode anchors and grants');
 } catch (error) {

@@ -127,11 +127,25 @@ async function main() {
                 const {rows:[layout]}=await db.query("SELECT relkind='v' AS routed FROM pg_class WHERE oid='public.contacts'::regclass");
                 if (layout.routed) {
                     stage='read-only horizontal ownership audit';
+                    const {rows:[monitor]}=await db.query(`SELECT
+                        (SELECT max(version) FROM horizontal.routing_migrations) AS routing_version,
+                        to_regprocedure('horizontal.online_exclusion()') IS NOT NULL AS online,
+                        to_regprocedure('public.tokko_capacity_status()') IS NOT NULL AS installed`);
+                    const balance=monitor.installed
+                        ? (await db.query("SELECT public.tokko_capacity_status()->'balance' AS status")).rows[0].status
+                        : null;
                     const {rows:[summary]}=await db.query(`WITH contacts AS MATERIALIZED (
                         SELECT id,page_id,psid,owner_node,bucket,epoch FROM horizontal.all_contacts
                     ), members AS MATERIALIZED (
-                        SELECT campaign_id,contact_id,'primary' node FROM horizontal.live_campaign_recipients
-                        UNION ALL SELECT campaign_id,contact_id,'db2' node FROM horizontal_peer.live_campaign_recipients
+                        SELECT campaign_id,contact_id,status,'primary' node FROM horizontal.live_campaign_recipients
+                        UNION ALL SELECT campaign_id,contact_id,status,'db2' node FROM horizontal_peer.live_campaign_recipients
+                        ${monitor.online?'WHERE owner_bucket<>(SELECT horizontal.online_exclusion())':''}
+                    ), drafts AS (
+                        SELECT c.id,c.last_error LIKE 'Stopped manually.%' stopped,
+                            count(m.contact_id) FILTER(WHERE m.status IN ('pending','processing')) n,
+                            c.total_recipients-coalesce(c.sent_count,0)-coalesce(c.failed_count,0) expected
+                        FROM public.campaigns c LEFT JOIN members m ON m.campaign_id=c.id
+                        WHERE c.status='draft' AND NOT coalesce(c.is_loop,false) GROUP BY c.id
                     )
                     SELECT 'horizontal' AS mode, horizontal.assert_layout() AS active,
                         count(*)::int contacts,
@@ -141,14 +155,20 @@ async function main() {
                         (count(*)-count(DISTINCT id))::int duplicate_ids,
                         count(*) FILTER(WHERE o.node IS DISTINCT FROM c.owner_node OR
                             c.bucket<>horizontal.bucket_for(page_id,psid))::int misplaced,
-                        (SELECT count(*)::int FROM members) queued,
+                        (SELECT count(*)::int FROM members WHERE status='pending') queued,
+                        (SELECT count(*)::int FROM drafts WHERE n IS DISTINCT FROM expected) draft_discrepancies,
+                        (SELECT count(*)::int FROM drafts WHERE stopped) manual_stops,
+                        (SELECT coalesce(sum(n),0)::int FROM drafts WHERE stopped) stopped_memberships,
                         (SELECT (count(*)-count(DISTINCT (campaign_id,contact_id)))::int FROM members) duplicate_memberships,
                         (SELECT count(*)::int FROM members m LEFT JOIN contacts a ON m.contact_id=a.id
                             LEFT JOIN public.campaigns g ON m.campaign_id=g.id
                             WHERE a.owner_node IS DISTINCT FROM m.node OR a.page_id IS DISTINCT FROM g.page_id) broken_references,
                         (SELECT count(*)::int FROM horizontal.dispatch_holds) dispatch_holds
                         FROM contacts c LEFT JOIN horizontal.owners o USING(bucket,epoch)`);
-                    return summary;
+                    return {...summary,routing_version:monitor.routing_version,
+                        primary_ready_buckets:balance?.primary ?? null,db2_ready_buckets:balance?.db2 ?? null,
+                        automatic_moves:balance ? balance.enabled && balance.scheduled : null,
+                        transfer_pending:balance?.pending ?? null};
                 }
                 ensure(env.TOKKO_HORIZONTAL_OWNERS!=='1');
                 const {rows:[control]}=await db.query(`SELECT c.mode,c.activated,c.readers_verified,c.last_run,c.moved,c.restored,
@@ -196,7 +216,7 @@ async function main() {
         }
         report({readOnly:true,retried,...result});
         if (result.duplicate_identities || result.duplicate_ids || result.duplicate_memberships || result.misplaced ||
-            result.duplicate_versions || result.broken_references ||
+            result.duplicate_versions || result.broken_references || result.draft_discrepancies ||
             result.unreferenced || result.retired_but_live || result.failed_runs_24h ||
             (result.mode!=='horizontal' && result.active && (!result.readers_verified || result.mode==='off'))) process.exitCode=2;
         return;

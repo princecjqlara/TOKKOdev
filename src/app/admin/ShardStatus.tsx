@@ -4,9 +4,18 @@ import { useState } from 'react';
 import { Database, RefreshCw } from 'lucide-react';
 
 type Status = {
-    nodes: { id: string; usedBytes: number | null; limitMB: number; state: string; healthy: boolean }[];
+    nodes: { id: string; usedBytes: number | null; limitMB: number; state: string; healthy?: boolean; connected?: boolean }[];
 } & ({ horizontal: true; monitor?: {
     checkedAt: string; flags: number; overdue: boolean; recommendation: 'connectivity' | 'expand' | 'busy' | 'review' | null;
+    operations?: {
+        monitoring: boolean; scheduler: string; maintenance: string; maintenanceAt: string | null;
+        duration: number | null; backup: string | null; lastMove: string | null; sampled: string | null;
+        primaryContacts: number | null; db2Contacts: number | null;
+        primaryRecipients: number | null; db2Recipients: number | null;
+    };
+    automation?: {
+        primary: number; db2: number; scheduled: boolean; enabled: boolean; pending: boolean; outcome: string | null;
+    };
 } | null } | {
     horizontal?: false;
     installed: boolean; registered: number; lastRun: string | null; moved: number; scanning: boolean; mode: string;
@@ -31,6 +40,12 @@ export default function ShardStatus() {
         } finally { setBusy(false); }
     }
 
+    const monitor = status?.horizontal ? status.monitor : null;
+    const ops = monitor?.operations;
+    const auto = monitor?.automation;
+    const date = (v: string | null) => v ? new Date(v).toLocaleString() : 'Unavailable';
+    const routed = auto && auto.primary + auto.db2 === 4096 && status?.nodes.length === 2 &&
+        status.nodes.every(n => n.connected);
     return <details className="border border-black" onToggle={event => {
         if (event.currentTarget.open && !status) void refresh();
     }}>
@@ -40,7 +55,7 @@ export default function ShardStatus() {
         <div className="space-y-4 border-t border-gray-200 p-4 text-sm" aria-live="polite">
             <div className="flex flex-wrap items-center justify-between gap-3">
                 <p>{!status ? 'Check capacity and connectivity for configured databases.' : status.horizontal
-                    ? 'The app uses horizontal routing for contacts and their campaign recipients. These checks measure database capacity and connectivity.'
+                    ? 'Each contact and its campaign recipients share a routing bucket.'
                     : 'Additional databases can handle contact searches, best hours and delivery failure details. Campaign queues stay on the primary.'}</p>
                 <button type="button" className="btn-wireframe text-xs" disabled={busy} onClick={() => void refresh()}>
                     <RefreshCw className="h-3 w-3" />{busy ? 'Checking…' : 'Check again'}
@@ -49,19 +64,50 @@ export default function ShardStatus() {
             {error && <p role="alert">Could not verify database status. Try again.</p>}
             {status && <>
                 {status.horizontal && <div>
-                    <p>Supabase checks both databases every 4 hours. The alert threshold is 350 MB per database.</p>
+                    <p>Supabase evaluates storage every four hours when monitoring is enabled. Moves require 350 MB on one database, a gap over 50 MB and at least 8 MB of reserve after transfer costs.</p>
                     {status.monitor ? <>
                         <p className="text-xs text-gray-600">Last scheduled check {new Date(status.monitor.checkedAt).toLocaleString()}</p>
+                        {ops ? <div className="my-3 space-y-1 border-y py-3">
+                            <p>Capacity monitoring {ops.monitoring ? 'enabled' : 'disabled'} · Latest job {ops.scheduler}</p>
+                            <p>{routed && !monitor?.overdue && monitor?.flags !== undefined && !(monitor.flags & 4)
+                                ? 'Automatic routing configured for all 4,096 buckets.' : 'Routing health could not be confirmed.'}</p>
+                            <p>Last verified recovery point · {date(ops.backup)}</p>
+                            <p>Last completed move · {ops.lastMove ? date(ops.lastMove) : 'None recorded'}</p>
+                            <p role={ops.maintenance === 'failed' ? 'alert' : undefined}>
+                                Hourly maintenance · {ops.maintenance} · {date(ops.maintenanceAt)}
+                                {ops.duration !== null && ' · ' + ops.duration + ' s'}
+                            </p>
+                            {ops.maintenance === 'failed' && <p>Review the maintenance job and retention backlog.</p>}
+                            <p className="text-xs text-gray-600">Owner counts sampled {date(ops.sampled)}</p>
+                        </div> : <p>Scheduler, backup and maintenance details unavailable.</p>}
+                        {status.monitor.automation ? <>
+                            <p>Ready buckets · Primary {status.monitor.automation.primary.toLocaleString()} · DB2 {status.monitor.automation.db2.toLocaleString()}</p>
+                            {status.monitor.automation.primary + status.monitor.automation.db2 !== 4096 &&
+                                <p role="alert">Some routing buckets are missing or unavailable.</p>}
+                            <p>{!status.monitor.automation.scheduled || !status.monitor.automation.enabled
+                                ? 'Automatic moves of existing buckets are off.'
+                                : status.monitor.automation.pending ? 'Automatic moves enabled. Recovery pending.'
+                                : !routed || status.monitor.overdue || ops?.scheduler === 'failed' ? 'Automatic moves enabled. Check scheduler and connections.'
+                                : status.monitor.flags === 0 ? 'Automatic moves enabled. Waiting for the storage threshold.'
+                                : status.monitor.flags === 3 ? 'Capacity hold. Both databases reached the threshold.'
+                                : 'Automatic moves enabled. Check the latest capacity review.'}</p>
+                            {status.monitor.automation.pending
+                                ? <p role="status">A bucket transfer is awaiting verification.</p>
+                                : status.monitor.automation.outcome === 'interrupted'
+                                    ? <p role="alert">The last transfer was interrupted. Check the database job history.</p>
+                                    : status.monitor.automation.outcome === 'busy' || status.monitor.automation.outcome === 'no_candidate'
+                                        ? <p>No safe bucket was available at the last check.</p> : null}
+                        </> : <p>Automatic bucket moves could not be verified.</p>}
                         {status.monitor.overdue &&
                             <p role="alert">The scheduled capacity check is overdue.</p>}
                         {status.monitor.flags !== 0 && <p role="alert" className="font-semibold text-amber-800">
                             {(status.monitor.flags & 1) !== 0 && 'Primary reached 350 MB. '}
                             {(status.monitor.flags & 2) !== 0 && 'DB2 reached 350 MB. '}
                             {(status.monitor.flags & 4) !== 0 && 'DB2 could not be measured. '}
-                            {status.monitor.recommendation === 'connectivity' ? 'Check the DB2 connection.'
-                                : status.monitor.recommendation === 'expand' ? 'Both databases need more capacity.'
-                                : status.monitor.recommendation === 'busy' ? 'Work was active at the last review. Check leases before scheduling maintenance.'
-                                : status.monitor.recommendation === 'review' ? 'Review capacity before scheduling a move.'
+                            {status.monitor.flags === 3 ? 'Plan a third database (DB3) before moving more contacts.'
+                                : status.monitor.recommendation === 'connectivity' ? 'Check the DB2 connection.'
+                                : status.monitor.recommendation === 'busy' ? 'Work was active at the last review. The next check runs automatically.'
+                                : status.monitor.recommendation === 'review' ? 'Review the storage gap and available space.'
                                 : 'Capacity review pending.'}
                         </p>}
                     </> : <p>{status.monitor === null ? 'Scheduled readings are unavailable.' : 'Waiting for a scheduled reading.'}</p>}
@@ -86,7 +132,7 @@ export default function ShardStatus() {
                         const high = status.horizontal ? used !== null && used >= 350 : percent !== null && percent >= 85;
                         return <div key={node.id} className="border border-gray-300 p-3">
                             <div className="mb-2 flex justify-between gap-2"><strong>{node.id}</strong>
-                                <span>{!node.healthy ? 'Unavailable' : node.state !== 'active' ? node.state :
+                                <span>{!(node.connected ?? node.healthy) ? 'Unavailable' : node.state !== 'active' ? node.state :
                                     percent === null ? 'No measurement' : high ? 'High usage' : 'Connected'}</span>
                             </div>
                             {used !== null && percent !== null && <>
@@ -95,7 +141,12 @@ export default function ShardStatus() {
                                         style={{ width: Math.min(100, percent) + '%' }} />
                                 </div>
                                 <p className="mt-2 text-xs">{used.toFixed(1)} of {node.limitMB} MB · {percent.toFixed(1)}%</p>
+                                <p className="text-xs">{Math.max(0, node.limitMB - used).toFixed(1)} MB remaining</p>
                             </>}
+                            {ops && (node.id === 'primary' || node.id === 'db2') && <div className="mt-2 text-xs">
+                                <p>Contacts · {(node.id === 'primary' ? ops.primaryContacts : ops.db2Contacts)?.toLocaleString() ?? 'Unavailable'}</p>
+                                <p>Recipients · {(node.id === 'primary' ? ops.primaryRecipients : ops.db2Recipients)?.toLocaleString() ?? 'Unavailable'}</p>
+                            </div>}
                         </div>;
                     })}
                 </div>
