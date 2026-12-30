@@ -35,7 +35,7 @@ import { diagnoseDeliveryError, type DeliveryDiagnostic } from './delivery-diagn
 type SupabaseLike = ReturnType<typeof getSupabaseAdmin>;
 
 // Only applies to browser follow-ups. Never persist this as a Page cooldown.
-const BUSY_BROWSER_RECHECK_MS = 30_000;
+const BUSY_BROWSER_RECHECK_MS = 5_000;
 
 type SendCampaignByIdOptions = {
     campaignId: string;
@@ -438,7 +438,7 @@ async function sendCampaignByIdImplementation({
                 success: true, partial: true, queued: true, retryable: true,
                 processed: 0,
                 nextAttemptAt: userId && delivery.reason === 'busy' && !campaign.is_loop && !dueAt
-                    ? new Date(Math.max(Date.now() + BUSY_BROWSER_RECHECK_MS, Date.parse(delivery.retryAt || '') || 0)).toISOString()
+                    ? new Date(Date.now() + BUSY_BROWSER_RECHECK_MS).toISOString()
                     : delivery.retryAt,
                 sent: Number(campaign.sent_count || 0), failed: Number(campaign.failed_count || 0),
                 remaining: Math.max(0, Number(campaign.total_recipients || 0) - Number(campaign.sent_count || 0) - Number(campaign.failed_count || 0)),
@@ -635,12 +635,24 @@ async function sendCampaignByIdImplementation({
         // Estimate one recipient's cost, not the duration of an entire paced
         // prefetch. Unstarted recipients can yield at the soft deadline.
         let estimatedRecipientDurationMs = 0;
+        // The durable claim is authoritative across invocations. Also refuse
+        // a malformed owner response that repeats a recipient in this run.
+        const claimedContacts = new Set<string>();
+        const claimedPsids = new Set<string>();
 
         while (processedThisRun < MAX_RECIPIENTS &&
             Date.now() - startTime + estimatedRecipientDurationMs + DATABASE_REQUEST_TIMEOUT_MS < MAX_PROCESSING_TIME) {
             const batchStartedAt = Date.now();
             // The database checks Stop under a row lock in the same call as the claim.
-            const prefetch = MAX_SEND_BATCH_SIZE === 1 ? 1 : Math.min(500, sendBatchSizeThisRun * 5);
+            let prefetch = MAX_SEND_BATCH_SIZE === 1 ? 1 : Math.min(500, sendBatchSizeThisRun * 5);
+            if (process.env.TOKKO_HORIZONTAL_OWNERS === '1') {
+                // Budget for the claim plus a dispatch and save per group.
+                // Avoid leaving hundreds of unused claims at the slice boundary.
+                const timeLeft = MAX_PROCESSING_TIME - (batchStartedAt - startTime);
+                const groups = Math.floor((timeLeft - DATABASE_REQUEST_TIMEOUT_MS) / (2 * DATABASE_REQUEST_TIMEOUT_MS));
+                if (groups < 1 && processedThisRun > 0) break;
+                prefetch = Math.min(prefetch, Math.max(1, groups) * sendBatchSizeThisRun);
+            }
             // Do not claim a large tail only to release it at the recovery deadline.
             const claimSize = workerRevision !== undefined && adaptive.intervalMs > 0
                 ? Math.min(prefetch, Math.ceil((MAX_PROCESSING_TIME - DATABASE_REQUEST_TIMEOUT_MS -
@@ -679,8 +691,26 @@ async function sendCampaignByIdImplementation({
 
             const { batch } = currentCampaign;
             if (batch.length === 0) break;
+            if (process.env.TOKKO_HORIZONTAL_OWNERS === '1') {
+                for (const recipient of batch) {
+                    const psid = recipient.contact_psid?.trim();
+                    if (claimedContacts.has(recipient.contact_id) || (psid && claimedPsids.has(psid))) {
+                        throw Object.assign(new Error('Duplicate recipient claim blocked. Review the saved audience before resuming.'), { status: 422 });
+                    }
+                    claimedContacts.add(recipient.contact_id);
+                    if (psid) claimedPsids.add(psid);
+                }
+            }
+            // Authorization takes a shared campaign lock and a checkpoint takes
+            // an exclusive one. Queue these RPCs together so their 8s deadlines
+            // don't include waiting for this worker's own cross-store requests.
+            let databaseChain = Promise.resolve();
+            const serialize = (operation: () => Promise<void>) => {
+                databaseChain = databaseChain.then(operation);
+                return databaseChain;
+            };
             const dispatchGuard = process.env.TOKKO_HORIZONTAL_OWNERS === '1'
-                ? createDispatchGuard(supabase, campaignId, delivery.owner, batch[0].claim_token)
+                ? createDispatchGuard(supabase, campaignId, delivery.owner, batch[0].claim_token, serialize)
                 : undefined;
             let dispatchDenied = false;
             const heldForReview = new Set<string>();
@@ -693,7 +723,7 @@ async function sendCampaignByIdImplementation({
             const checkpointed = new Set<string>();
             const checkpointResults: CampaignRecipientResult[] = [];
             let lastCheckpointAt = Date.now();
-            let saveChain = Promise.resolve();
+            let checkpointTimer: ReturnType<typeof setTimeout> | undefined;
             const deliverRecipient = async (recipient: ClaimedCampaignRecipient): Promise<RecipientDeliveryResult> => {
                 if (!batchPause && Date.now() - startTime + DATABASE_REQUEST_TIMEOUT_MS >= MAX_PROCESSING_TIME) {
                     batchPause = { error: 'Delivery slice ended. Unsent recipients remain queued.', retryable: true, yielded: true };
@@ -797,16 +827,32 @@ async function sendCampaignByIdImplementation({
                                         if (pause && !(recipientStarted && pause.yielded)) {
                                             throw new CampaignDeliveryInterruptedError(pause);
                                         }
+                                        if (adaptive!.limited) {
+                                            throw new CampaignDeliveryInterruptedError({
+                                                error: 'Page recovery is in progress. Unsent recipients remain queued.',
+                                                retryable: true
+                                            });
+                                        }
+                                        if (!recipientStarted && Date.now() - startTime + DATABASE_REQUEST_TIMEOUT_MS >= MAX_PROCESSING_TIME) {
+                                            throw new CampaignDeliveryInterruptedError({
+                                                error: 'Delivery slice ended. Unsent recipients remain queued.', retryable: true, yielded: true
+                                            });
+                                        }
                                     }
                                     recipientStarted = true;
                                     let result;
                                     try {
                                         result = await sendMessage(...sendArgs);
+                                        if (dispatchGuard && (typeof result?.message_id !== 'string' || !result.message_id.trim())) {
+                                            throw new Error('Missing provider message receipt');
+                                        }
                                     } catch (sendError) {
                                         // A disconnected transport can mask an accepted request.
                                         // Never automatically retry or release that claim. An
                                         // earlier accepted multipart segment must also stay held.
-                                        if (dispatchGuard && (messageIndex > 0 || categorizeSendError(sendError) === 'transient')) {
+                                        const status = (sendError as { status?: number } | null)?.status;
+                                        const rejected = typeof status === 'number' && status >= 400 && status < 500 && status !== 408;
+                                        if (dispatchGuard && (messageIndex > 0 || !rejected || categorizeSendError(sendError) === 'transient')) {
                                             heldForReview.add(recipient.contact_id);
                                             throw new CampaignDeliveryInterruptedError({
                                                 error: 'Delivery could not be confirmed. Review provider history before resuming this claim.',
@@ -948,17 +994,12 @@ async function sendCampaignByIdImplementation({
                     : { success: true, contactId: recipient.contact_id, pauseCampaign: false, retryable: false };
             };
 
-            const batchResults = await mapConcurrentSettled(batch, MAX_SEND_BATCH_SIZE, deliverRecipient, async result => {
-                if (result.status !== 'fulfilled' || result.value.pauseCampaign || saveFailed) return;
-                checkpointResults.push({ contact_id: result.value.contactId, success: result.value.success,
-                    error_message: result.value.success ? null : result.value.error || 'Unknown delivery error',
-                    ...(!result.value.success ? { diagnostic: result.value.diagnostic || diagnoseDeliveryError(result.value.error) } : {}) });
-                // Slow Pages also need durable progress and a timely Stop
-                // check; waiting for 50 receipts can take several minutes.
-                if (checkpointResults.length < 50 && Date.now() - lastCheckpointAt < 5000) return;
-                const receipts = checkpointResults.splice(0, 50);
+            const saveCheckpoint = () => {
+                clearTimeout(checkpointTimer);
+                checkpointTimer = undefined;
+                const receipts = checkpointResults.splice(0, dispatchGuard ? 100 : 50);
                 lastCheckpointAt = Date.now();
-                saveChain = saveChain.then(async () => {
+                return serialize(async () => {
                     if (saveFailed) return;
                     try {
                         const checkpointStatus = await finishCampaignRecipientBatch({ supabase, campaignId, claimToken: batch[0].claim_token, results: receipts });
@@ -967,7 +1008,7 @@ async function sendCampaignByIdImplementation({
                         // Small time-based checkpoints already save receipts
                         // and check Stop. Avoid a third database round trip on
                         // each one while the Page is sending slowly.
-                        if (receipts.length === 50 || adaptive!.limited || Date.now() - lastFeedbackAt >= 30_000) {
+                        if (receipts.length >= 50 || adaptive!.limited || Date.now() - lastFeedbackAt >= 30_000) {
                             await persistFeedback();
                         }
                     } catch (error) {
@@ -975,9 +1016,34 @@ async function sendCampaignByIdImplementation({
                         batchPause = { error: 'Saving delivery progress is temporarily unavailable.', retryable: true };
                     }
                 });
-                await saveChain;
-            });
-            await saveChain;
+            };
+            const collectResult = async (result: PromiseSettledResult<RecipientDeliveryResult>) => {
+                if (result.status !== 'fulfilled' || result.value.pauseCampaign || saveFailed) return;
+                checkpointResults.push({ contact_id: result.value.contactId, success: result.value.success,
+                    error_message: result.value.success ? null : result.value.error || 'Unknown delivery error',
+                    ...(!result.value.success ? { diagnostic: result.value.diagnostic || diagnoseDeliveryError(result.value.error) } : {}) });
+                if (dispatchGuard) {
+                    // Start the clock at the first receipt, not before the slow
+                    // authorization. Flush partial groups even if no other send finishes.
+                    checkpointTimer ??= setTimeout(() => void saveCheckpoint(), 2_000);
+                } else if (checkpointResults.length >= 50 || Date.now() - lastCheckpointAt >= 5000) {
+                    await saveCheckpoint();
+                }
+            };
+            const batchResults: PromiseSettledResult<RecipientDeliveryResult>[] = [];
+            while (batchResults.length < batch.length) {
+                // A dispatch authorization creates durable holds. Wait for all
+                // provider outcomes and save this group before authorizing more.
+                // A pause leaves the rest of the claim without dispatch holds.
+                const size = dispatchGuard ? adaptive.concurrency : batch.length;
+                const group = batch.slice(batchResults.length, batchResults.length + size);
+                const results = await mapConcurrentSettled(group, MAX_SEND_BATCH_SIZE, deliverRecipient, collectResult);
+                batchResults.push(...results);
+                clearTimeout(checkpointTimer);
+                checkpointTimer = undefined;
+                if (dispatchGuard && checkpointResults.length) await saveCheckpoint();
+                await databaseChain;
+            }
             // A checkpoint also writes feedback and checks Stop. If either
             // fails, drain and persist accepted in-flight sends before exiting.
             const completionResults = batchResults.flatMap((result, index) => {

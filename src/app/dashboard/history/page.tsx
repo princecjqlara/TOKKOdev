@@ -1,6 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { requestWithTimeout } from '@/lib/request-timeout';
 import {
     AlertTriangle,
     CheckCircle2,
@@ -181,14 +182,21 @@ export default function HistoryPage() {
         return () => window.clearTimeout(timer);
     }, [searchInput]);
 
-    const fetchHistory = useCallback(async () => {
+    const historyRequest = useRef<AbortController | null>(null);
+    const fetchHistory = useCallback(async (quiet = false) => {
+        if (quiet && (document.hidden || historyRequest.current)) return;
+        historyRequest.current?.abort();
         if (!selectedPageId) {
             setItems([]);
             setLoading(false);
             return;
         }
-        setLoading(true);
-        setError('');
+        const controller = new AbortController();
+        historyRequest.current = controller;
+        if (!quiet) {
+            setLoading(true);
+            setError('');
+        }
         try {
             const params = new URLSearchParams({
                 page: String(page), pageSize: String(pageSize), kind, status: statusFilter
@@ -197,23 +205,47 @@ export default function HistoryPage() {
             if (actorId) params.set('actorId', actorId);
             if (dateFrom) params.set('dateFrom', dateFrom);
             if (dateTo) params.set('dateTo', dateTo);
-            const response = await fetch(`/api/pages/${selectedPageId}/history?${params.toString()}`, { cache: 'no-store' });
-            const data: HistoryResponse = await response.json();
-            if (!response.ok) throw new Error(data.message || 'Failed to load history');
+            const data = await requestWithTimeout(async signal => {
+                const response = await fetch(`/api/pages/${selectedPageId}/history?${params.toString()}`, { cache: 'no-store', signal });
+                const result: HistoryResponse = await response.json();
+                if (!response.ok) throw new Error(result.message || 'Failed to load history');
+                return result;
+            }, 20_000, 'History refresh timed out.', controller.signal);
+            if (controller.signal.aborted) return;
+            setError('');
             setItems(data.items || []);
             setTotal(data.total || 0);
             setTeam(data.team || []);
             setSummary(data.summary || { targets: 0, succeeded: 0, failed: 0, pending: 0 });
             setAuditEnabled(data.auditEnabled !== false);
         } catch (loadError) {
+            if (controller.signal.aborted) return;
             setError((loadError as Error).message);
-            setItems([]);
+            if (!quiet) setItems([]);
         } finally {
-            setLoading(false);
+            if (historyRequest.current === controller) {
+                historyRequest.current = null;
+                setLoading(false);
+            }
         }
     }, [selectedPageId, page, pageSize, kind, statusFilter, actorId, dateFrom, dateTo, search]);
 
-    useEffect(() => { fetchHistory(); }, [fetchHistory]);
+    useEffect(() => {
+        void fetchHistory();
+        return () => historyRequest.current?.abort();
+    }, [fetchHistory]);
+
+    const tracking = items.some(item => item.source === 'campaign' && item.status === 'sending');
+    useEffect(() => {
+        if (!tracking) return;
+        const refresh = () => void fetchHistory(true);
+        const timer = window.setInterval(refresh, 10_000);
+        document.addEventListener('visibilitychange', refresh);
+        return () => {
+            window.clearInterval(timer);
+            document.removeEventListener('visibilitychange', refresh);
+        };
+    }, [fetchHistory, tracking]);
 
     const selectedPage = useMemo(() => pages.find((candidate) => candidate.id === selectedPageId), [pages, selectedPageId]);
 
@@ -277,7 +309,7 @@ export default function HistoryPage() {
                         {pages.length === 0 && <option value="">No connected pages</option>}
                         {pages.map((connectedPage) => <option key={connectedPage.id} value={connectedPage.id}>{connectedPage.name}</option>)}
                     </select>
-                    <button onClick={fetchHistory} disabled={loading || !selectedPageId} className="btn-wireframe h-10" title="Refresh history">
+                    <button onClick={() => void fetchHistory()} disabled={loading || !selectedPageId} className="btn-wireframe h-10" title="Refresh history">
                         <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
                         <span className="hidden sm:inline ml-2">Refresh</span>
                     </button>

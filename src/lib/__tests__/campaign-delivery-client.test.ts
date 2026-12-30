@@ -25,6 +25,25 @@ describe('automatic bulk delivery continuation', () => {
         expect(fetch).toHaveBeenCalledTimes(cancel ? 0 : 1);
     });
 
+    it('reads progress during an open POST and never dispatches from an in-flight 204', async () => {
+        vi.stubGlobal('document', { hidden: false });
+        let finish!: (response: Response) => void;
+        const fetch = vi.fn().mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }))
+            .mockResolvedValueOnce(new Response(null, { status: 204 }))
+            .mockResolvedValueOnce(Response.json({ ...slice, queued: true }));
+        vi.stubGlobal('fetch', fetch);
+        const onProgress = vi.fn();
+        const pending = runCampaignDelivery('saved', { onProgress });
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+            '/api/campaigns/saved/send', '/api/campaigns/saved/progress', '/api/campaigns/saved/progress'
+        ]);
+        expect(onProgress).toHaveBeenCalledWith({ sent: 2, failed: 1, remaining: 1 });
+        finish(Response.json(done));
+        expect(await pending).toMatchObject(done);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
     it('uses the latest slice to decide completion and clears stale pending counts', async () => {
         const fetch = vi.fn().mockResolvedValueOnce(Response.json({ success: true, partial: true, processed: 1 }))
             .mockResolvedValueOnce(Response.json(slice))
@@ -141,7 +160,7 @@ describe('automatic bulk delivery continuation', () => {
         for (let i=0;i<10;i++) fetch.mockResolvedValueOnce(Response.json({ success: true, queued: true, remaining: 3 }));
         fetch.mockResolvedValue(Response.json(done));vi.stubGlobal('fetch',fetch);
         const pending=runCampaignDelivery('saved');
-        await vi.advanceTimersByTimeAsync(299_999);
+        await vi.advanceTimersByTimeAsync(49_999);
         expect(fetch).toHaveBeenCalledTimes(10);
         await vi.advanceTimersByTimeAsync(1);
         expect(fetch).toHaveBeenCalledTimes(11);

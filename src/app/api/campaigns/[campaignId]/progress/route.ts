@@ -28,7 +28,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
             const retry = Date.parse(data.next_attempt_at || '');
             const lease = Date.parse(page.campaign_delivery_lease_until || '');
             const now = Date.now();
-            const next = retry > now ? retry : Math.min(lease, now + 30_000);
+            const next = retry > now ? retry : Math.min(lease, now + 5_000);
             if (next > now) return Response.json({
                 success: true, queued: true, partial: true, retryable: true, processed: 0, sent, failed,
                 remaining: Math.max(0, Number(data.total_recipients || 0) - sent - failed),

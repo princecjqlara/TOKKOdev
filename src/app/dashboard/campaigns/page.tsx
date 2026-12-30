@@ -342,7 +342,7 @@ export default function CampaignsPage() {
             ])]);
             const previous = campaignPoll.current;
             const interval = quiet && previous.fingerprint === fingerprint
-                ? Math.min(30_000, previous.interval * 2) : 5_000;
+                ? Math.min(10_000, previous.interval * 2) : 5_000;
             campaignPoll.current = { fingerprint, interval,
                 next: startedAt + campaignPollDelay(data.items || [], interval, startedAt) };
             if (!focusedCampaignId && page > 1 && (data.total || 0) <= (page - 1) * pageSize) {

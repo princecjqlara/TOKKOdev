@@ -18,6 +18,37 @@ export type CampaignDeliveryResponse = {
 export const CAMPAIGN_DELIVERY_REQUEST_TIMEOUT_MS = 90_000;
 const RETRY_DELAY_MS = 2_000;
 const MAX_RETRY_DELAY_MS = 60_000;
+const PROGRESS_INTERVAL_MS = 5_000;
+
+// A browser send can stay open for a whole worker slice. While waiting, only
+// read committed totals. A free lease (204) here must never start another POST.
+function watchInFlight(campaignId: string, signal: AbortSignal, report: (data: CampaignDeliveryResponse) => void) {
+    const controller = new AbortController();
+    const stop = () => {
+        clearInterval(timer);
+        controller.abort();
+        signal.removeEventListener('abort', stop);
+    };
+    let reading = false;
+    const timer = setInterval(async () => {
+        if (reading || controller.signal.aborted || document.hidden) return;
+        reading = true;
+        try {
+            const response = await fetch(`/api/campaigns/${campaignId}/progress`, {
+                signal: controller.signal, cache: 'no-store'
+            });
+            if (response.status !== 200) return;
+            const data = await response.json();
+            if (!controller.signal.aborted && data?.success === true && Number.isFinite(data.sent) &&
+                Number.isFinite(data.failed) && Number.isFinite(data.remaining)) {
+                report({ sent: data.sent, failed: data.failed, remaining: data.remaining });
+            }
+        } catch { /* The pending delivery request owns recovery and final status. */ }
+        finally { reading = false; }
+    }, PROGRESS_INTERVAL_MS);
+    signal.addEventListener('abort', stop, { once: true });
+    return stop;
+}
 
 export function formatCampaignRetry(progress: CampaignDeliveryResponse): string {
     if (!progress.retryable) return '';
@@ -76,20 +107,27 @@ export async function runCampaignDelivery(
             const { response, data } = await requestWithTimeout(async signal => {
                 const snapshot = checkProgress
                     ? await fetch(`/api/campaigns/${campaignId}/progress`, { signal, cache: 'no-store' }) : null;
-                const response = snapshot && snapshot.status !== 204 ? snapshot : await fetch(`/api/campaigns/${campaignId}/send`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    signal,
-                    body: JSON.stringify({
-                        ...options.payload,
-                        backgroundOnly,
-                        expectedUpdatedAt: options.expectedUpdatedAt
-                    })
-                });
-                // Gateway timeouts can have an HTML body. Successful responses
-                // must contain a delivery result before they can finish a run.
-                const data = await response.json().catch(() => null) as CampaignDeliveryResponse | null;
-                return { response, data };
+                const readOnly = snapshot && snapshot.status !== 204;
+                const stop = !readOnly && options.onProgress && typeof document !== 'undefined'
+                    ? watchInFlight(campaignId, signal, totals => {
+                        progress = { ...progress, ...totals };
+                        options.onProgress?.(totals);
+                    }) : undefined;
+                try {
+                    const response = readOnly ? snapshot : await fetch(`/api/campaigns/${campaignId}/send`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        signal,
+                        body: JSON.stringify({
+                            ...options.payload,
+                            backgroundOnly,
+                            expectedUpdatedAt: options.expectedUpdatedAt
+                        })
+                    });
+                    // Gateway timeouts can have an HTML body.
+                    const data = await response.json().catch(() => null) as CampaignDeliveryResponse | null;
+                    return { response, data };
+                } finally { stop?.(); }
             }, CAMPAIGN_DELIVERY_REQUEST_TIMEOUT_MS, 'Campaign delivery request timed out.', options.signal);
 
             if (data?.queued === true || data?.partial === true) backgroundOnly = true;
@@ -121,8 +159,8 @@ export async function runCampaignDelivery(
                 // coordination, not a sequence of service failures.
                 failures = 0;
                 const retryAt = Date.parse(data.nextAttemptAt || '');
-                delayMs = Number.isFinite(retryAt) ? Math.max(RETRY_DELAY_MS, retryAt - Date.now()) : 30_000;
-                progress = { ...progress, retryable: true };
+                delayMs = Number.isFinite(retryAt) ? Math.max(RETRY_DELAY_MS, retryAt - Date.now()) : PROGRESS_INTERVAL_MS;
+                progress = { ...progress, retryable: delayMs > PROGRESS_INTERVAL_MS };
             } else if (temporary || data?.queued) {
                 failures++;
                 delayMs = Math.min(MAX_RETRY_DELAY_MS, RETRY_DELAY_MS * 2 ** Math.min(failures - 1, 5));

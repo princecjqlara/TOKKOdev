@@ -69,16 +69,16 @@ export default function DashboardPage() {
                     if (latest === null || latest.status === 'completed' || latest.status === 'cancelled') {
                         nextPollAt = startedAt + 60_000;
                     } else {
-                        nextPollAt = startedAt + campaignPollDelay([latest], 15_000, startedAt);
+                        nextPollAt = startedAt + campaignPollDelay([latest], latest.status === 'sending' ? 5_000 : 15_000, startedAt);
                     }
                 }
             } catch {
-                nextPollAt = 0;
+                nextPollAt = startedAt + 15_000;
                 if (!controller.signal.aborted) setLatestBulkError('Latest bulk results could not be refreshed. Retrying automatically.');
             } finally { refreshing = false; }
         };
         void refresh();
-        const timer = window.setInterval(() => { if (Date.now() >= nextPollAt) void refresh(); }, 15_000);
+        const timer = window.setInterval(() => { if (Date.now() >= nextPollAt) void refresh(); }, 5_000);
         window.addEventListener('focus', refresh);
         return () => { controller.abort(); window.clearInterval(timer); window.removeEventListener('focus', refresh); };
     }, [selectedPageId]);

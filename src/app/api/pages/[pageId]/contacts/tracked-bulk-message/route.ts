@@ -14,6 +14,7 @@ import { fetchAllSupabaseRows, SUPABASE_IN_FILTER_BATCH_SIZE } from '@/lib/supab
 import { getUtilityTemplateParameterValidationError } from '@/lib/send-errors';
 import { databaseRequest } from '@/lib/database-request';
 import { getCampaignRecoveryUrl } from '@/lib/campaign-recovery';
+import { DuplicateSubmission, reserveBulkSubmission } from '@/lib/bulk-submission';
 
 export const maxDuration = 300;
 
@@ -610,12 +611,24 @@ export async function POST(
         const batchSize = slice ? normalizePositiveInteger(slice.limit) : null;
         const batchNumber = slice ? normalizePositiveInteger(slice.batchNumber, 1) : null;
         const offset = batchSize && batchNumber ? (batchNumber - 1) * batchSize : 0;
+        const intent = {
+            page: pageId, message: messageText, template: templateName, language: templateLanguage, media: templateMediaHeader
+        };
 
         if (selectionMode === 'all' && deliveryMode === 'now') {
             const campaignName = typeof body.name === 'string' && body.name.trim()
                 ? body.name.trim()
                 : `Bulk message ${new Date().toISOString()}`;
             const review = body.reviewUnavailable === true && !slice;
+            const releasePreview = await reserveBulkSubmission(supabase, {
+                ...intent, selection: {
+                    excluded: excludedContactIds, includeTags: normalizeStringArray(selectionFilters.tagIds),
+                    excludeTags: normalizeStringArray(selectionFilters.excludeTagIds),
+                    search: typeof selectionFilters.search === 'string' ? selectionFilters.search : null,
+                    from: normalizeDateFilter(selectionFilters.dateFrom), to: normalizeDateFilter(selectionFilters.dateTo),
+                    dateMode: normalizeDateFilterMode(selectionFilters.dateFilterMode), offset, limit: batchSize
+                }
+            });
             const { data: atomicCampaignRows, error: atomicCampaignError } = await supabase.rpc(
                 review ? 'tokko_review_bulk_campaign' : 'create_filtered_tracked_bulk_campaign',
                 {
@@ -640,11 +653,13 @@ export async function POST(
             );
 
             if (review && !atomicCampaignError && atomicCampaignRows?.unavailable_count > 0 && !atomicCampaignRows.campaign_id) {
+                await releasePreview();
                 return NextResponse.json({ code: 'review_unavailable', unavailableCount: atomicCampaignRows.unavailable_count,
                     message: 'The unavailable contact count changed. Review the selection again.' }, { status: 409 });
             }
             if (atomicCampaignError) {
                 if (atomicCampaignError.message?.includes('No sendable contacts matched')) {
+                    await releasePreview();
                     return NextResponse.json(
                         { error: 'Bad Request', message: atomicCampaignError.message },
                         { status: 400 }
@@ -807,6 +822,10 @@ export async function POST(
             }
 
             const dateParts = getTomorrowPhilippinesDateParts();
+            await reserveBulkSubmission(supabase, {
+                ...intent, message: '', selection: { contacts: contactIds },
+                schedule: [dateParts, scheduledMessages, scheduledMessageTemplates]
+            });
             const scheduledCampaigns: ScheduledCampaignSummary[] = [];
 
             for (let messageIndex = 0; messageIndex < 3; messageIndex++) {
@@ -890,6 +909,7 @@ export async function POST(
             });
         }
 
+        await reserveBulkSubmission(supabase, { ...intent, selection: { contacts: contactIds } });
         const { data: campaign, error: campaignError } = await supabase
             .from('campaigns')
             .insert({
@@ -960,6 +980,9 @@ export async function POST(
             }
         });
     } catch (error) {
+        if (error instanceof DuplicateSubmission) {
+            return NextResponse.json({ duplicate: true, campaignReady: false, message: error.message }, { status: 409 });
+        }
         if ((error as { code?: string })?.code === 'TK409') {
             return NextResponse.json({ error: 'Duplicate bulk send', campaignId: savedCampaignId,
                 campaignReady: false, duplicate: true,

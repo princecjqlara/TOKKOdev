@@ -393,7 +393,8 @@ describe('POST /api/campaigns', () => {
     it('passes the selected Philippine schedule to the recipient owner', async () => {
         vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
         const supabase = createSupabaseMock({ contactBestTimes: { contact_1: 9 } });
-        supabase.rpc.mockResolvedValueOnce({ data: true, error: null }).mockResolvedValueOnce({ data: 1, error: null });
+        supabase.rpc.mockResolvedValueOnce({ data: true, error: null })
+            .mockResolvedValueOnce({ data: true, error: null }).mockResolvedValueOnce({ data: 1, error: null });
         mocks.getSupabaseAdmin.mockReturnValue(supabase);
         const response = await POST(createRequest({ pageId: 'page_1', name: 'Best time', messageText: 'Hello',
             contactIds: ['contact_1'], useBestTime: true, scheduledDate: '2026-07-30' }));

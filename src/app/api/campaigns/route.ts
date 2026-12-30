@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { reserveBulkSubmission } from '@/lib/bulk-submission';
 import { getSessionFromRequest } from '@/lib/get-session';
 import { assertContactsOnPage } from '@/lib/page-access';
 import { assertReadableTagIds } from '@/lib/tag-access';
@@ -294,6 +295,10 @@ export async function POST(request: NextRequest) {
             ...(typeof rawSelectedTagId === 'string' && rawSelectedTagId.trim() ? [rawSelectedTagId.trim()] : [])
         ]);
         await assertContactsOnPage(supabase, pageId, normalizedContactIds);
+        const intent = {
+            page: pageId, message: campaignMessageText, template: templateName, language: templateLanguage,
+            media: templateMediaHeader, headers: templateMediaHeaders
+        };
 
         if (
             rawSelectAll === true &&
@@ -308,6 +313,9 @@ export async function POST(request: NextRequest) {
                 ? rawSelectedTagId.trim()
                 : null;
             const review = body.reviewUnavailable === true;
+            const releasePreview = await reserveBulkSubmission(supabase, {
+                ...intent, selection: { excluded: excludedContactIds, includeTags: selectedTagId ? [selectedTagId] : [] }
+            });
             const { data: rows, error: atomicError } = await supabase.rpc(
                 review ? 'tokko_review_bulk_campaign' : 'create_filtered_tracked_bulk_campaign',
                 {
@@ -332,10 +340,12 @@ export async function POST(request: NextRequest) {
             );
 
             if (review && !atomicError && rows?.unavailable_count > 0 && !rows.campaign_id) {
+                await releasePreview();
                 return NextResponse.json({ code: 'review_unavailable', unavailableCount: rows.unavailable_count,
                     message: 'The unavailable contact count changed. Review the selection again.' }, { status: 409 });
             }
             if (review && atomicError?.code === '22023') {
+                await releasePreview();
                 return NextResponse.json({ message: atomicError.message }, { status: 400 });
             }
             if (atomicError) throw atomicError;
@@ -372,6 +382,16 @@ export async function POST(request: NextRequest) {
             });
         }
 
+        await reserveBulkSubmission(supabase, {
+            ...intent,
+            selection: audienceMode === 'dynamic' ? {
+                from: audienceStartDate, includeTags: audienceIncludeTagIds, excludeTags: audienceExcludeTagIds
+            } : { contacts: normalizedContactIds },
+            schedule: campaignStatus === 'draft' && !useAiMessage ? null : [
+                scheduledAt, scheduledDate, !!useBestTime, recurrence, recurrenceEndAt,
+                !!isLoop, !!useAiMessage, aiPrompt || null
+            ]
+        });
         // Create campaign
         const { data: campaign, error: campaignError } = await supabase
             .from('campaigns')

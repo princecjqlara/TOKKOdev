@@ -56,28 +56,37 @@ export async function claimCampaignSlice({ supabase, campaignId, batchSize, dueA
 
 // Coalesce only concurrent starts for this batch. Never cache a positive
 // authorization for later starts, multipart messages or provider retries.
-export function createDispatchGuard(supabase: SupabaseAdmin, campaignId: string, pageOwner: string, claimToken: string) {
+export function createDispatchGuard(supabase: SupabaseAdmin, campaignId: string, pageOwner: string, claimToken: string,
+    schedule: (check: () => Promise<void>) => Promise<void> = check => check()) {
     type Start = { id: string; resolve: (allowed: boolean) => void };
     const ready: Start[] = [];
     let active = false;
     let denied = false;
     async function flush() {
         while (ready.length) {
-            const group = ready.splice(0, 100);
-            if (!denied) {
-                try {
-                    const { data, error } = await databaseRequest(supabase.rpc('tokko_horizontal_check_dispatch', {
-                        p_campaign_id: campaignId, p_page_owner: pageOwner, p_claim_token: claimToken,
-                        p_contacts: group.map(item => item.id)
-                    }));
-                    denied = Boolean(error) || data !== true;
-                } catch {
-                    denied = true;
-                }
+            // Take the group only once any preceding checkpoint releases its lock.
+            try { await schedule(checkGroup); }
+            catch {
+                denied = true;
+                for (const start of ready.splice(0)) start.resolve(false);
             }
-            for (const start of group) start.resolve(!denied);
         }
         active = false;
+    }
+    async function checkGroup() {
+        const group = ready.splice(0, 100);
+        if (!denied) {
+            try {
+                const { data, error } = await databaseRequest(supabase.rpc('tokko_horizontal_check_dispatch', {
+                    p_campaign_id: campaignId, p_page_owner: pageOwner, p_claim_token: claimToken,
+                    p_contacts: group.map(item => item.id)
+                }));
+                denied = Boolean(error) || data !== true;
+            } catch {
+                denied = true;
+            }
+        }
+        for (const start of group) start.resolve(!denied);
     }
     return (id: string) => new Promise<boolean>(resolve => {
         if (denied) { resolve(false); return; }

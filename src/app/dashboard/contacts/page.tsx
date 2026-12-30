@@ -948,7 +948,9 @@ export default function ContactsPage() {
         return selected;
     };
 
+    const submittingBulk = useRef(false);
     const handleTrackedBulkMessage = async () => {
+        if (submittingBulk.current) return;
         if (getSelectionCount() === 0 || !selectedPageId) return;
         if (bulkDeliveryMode === 'now' && !messagePart1.trim()) return;
         if (bulkDeliveryMode === 'now' && (envelopeWrapper !== 'none' || mediaTemplateRequiredForBulk)) {
@@ -1001,6 +1003,7 @@ export default function ContactsPage() {
             ? { type: 'image' as const, url: normalizedBulkMediaUrl }
             : undefined;
 
+        submittingBulk.current = true;
         setActionLoading(true);
         setBulkSendProgress(
             bulkDeliveryMode === 'best_time_next_day'
@@ -1089,6 +1092,7 @@ export default function ContactsPage() {
                 catch { /* The saved server queue does not depend on browser storage. */ }
             }
             if (!createResponse.ok && createResponse.status === 409 && createData.duplicate === true) {
+                setBulkSendProgress(createData.message);
                 alert(createData.message);
                 return;
             }
@@ -1189,6 +1193,7 @@ export default function ContactsPage() {
                 : 'The campaign could not be confirmed. Check your bulk send history before starting another send.';
             alert(`Tracked bulk send stopped: ${(error as Error).message}\n\n${recoveryMessage}`);
         } finally {
+            submittingBulk.current = false;
             setActionLoading(false);
         }
     };

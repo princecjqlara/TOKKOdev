@@ -252,6 +252,76 @@ describe('sendCampaignById', () => {
         ]);
     });
 
+    it('keeps cross-store dispatch and checkpoint locks separate on a slow database', async () => {
+        vi.useFakeTimers();
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const recipients = Array.from({ length: 300 }, (_, i) => ({
+            id: 'r' + i, contact_id: 'c' + i, contacts: { psid: 'p' + i }
+        }));
+        const db = createSupabaseMock('sending', { deliveryBatchSize: 100, recipients });
+        const original = db.rpc.getMockImplementation()!;
+        let active = 0;
+        let peak = 0;
+        const groups: number[] = [];
+        db.rpc.mockImplementation(async (name, args) => {
+            if (name === 'tokko_horizontal_upsert_children') return { data: args.p_rows, error: null } as never;
+            if (name === 'tokko_horizontal_check_dispatch' || name === 'tokko_save_campaign_checkpoint') {
+                peak = Math.max(peak, ++active);
+                await new Promise(resolve => setTimeout(resolve, 5_100));
+                active--;
+                if (name === 'tokko_horizontal_check_dispatch') {
+                    groups.push(args.p_contacts.length);
+                    return { data: true, error: null } as never;
+                }
+            }
+            return original(name, args);
+        });
+        vi.mocked(sendMessage).mockImplementation(async (_page, _token, psid) => {
+            await new Promise(resolve => setTimeout(resolve, Number(psid.slice(1)) % 100));
+            return { message_id: 'accepted-' + psid };
+        });
+        const pending = sendCampaignById({ campaignId: 'campaign_1', supabase: db as never, backgroundOnly: true });
+        await vi.runAllTimersAsync();
+        expect((await pending).body).toMatchObject({ success: true, sent: 300, failed: 0 });
+        expect(db.campaignRecord.status).toBe('completed');
+        expect(peak).toBe(1);
+        expect(groups).toEqual([100, 100, 100]);
+        expect(db.finishBatchRpc.mock.calls.map(([args]) => args.p_results.length)).toEqual(groups);
+        expect(new Set(vi.mocked(sendMessage).mock.calls.map(call => call[2])).size).toBe(300);
+        expect(db.releaseBatchUpdate).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('does not reserve another dispatch group while the last provider outcome is unresolved', async () => {
+        vi.useFakeTimers();
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const recipients = Array.from({ length: 6 }, (_, i) => ({
+            id: 'r' + i, contact_id: 'c' + i, contacts: { psid: 'p' + i }
+        }));
+        const db = createSupabaseMock('sending', { deliveryBatchSize: 3, recipients });
+        const original = db.rpc.getMockImplementation()!;
+        db.rpc.mockImplementation(async (name, args) => {
+            if (name === 'tokko_horizontal_upsert_children') return { data: args.p_rows, error: null } as never;
+            if (name === 'tokko_horizontal_check_dispatch') return { data: true, error: null } as never;
+            return original(name, args);
+        });
+        vi.mocked(sendMessage).mockImplementation(async (_page, _token, psid) => {
+            if (psid === 'p2') {
+                await new Promise(resolve => setTimeout(resolve, 4_000));
+                throw new Error('fetch failed');
+            }
+            return { message_id: 'accepted-' + psid };
+        });
+        const pending = sendCampaignById({ campaignId: 'campaign_1', supabase: db as never, backgroundOnly: true });
+        await vi.advanceTimersByTimeAsync(2_100);
+        expect(db.finishBatchRpc.mock.calls[0][0].p_results).toHaveLength(2);
+        await vi.runAllTimersAsync();
+        expect((await pending).body).toMatchObject({ paused: true, sent: 2, remaining: 4 });
+        expect(db.rpc.mock.calls.filter(([name]) => name === 'tokko_horizontal_check_dispatch')).toHaveLength(1);
+        expect(db.releaseBatchUpdate).toHaveBeenCalledWith(['c3', 'c4', 'c5']);
+        expect(sendMessage).toHaveBeenCalledTimes(3);
+    });
+
     it('checks the acquired Page lease again after pacing and preserves a Stop before dispatch', async () => {
         vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
         const db = createSupabaseMock('sending', {
@@ -286,7 +356,27 @@ describe('sendCampaignById', () => {
         expect(result.body).toMatchObject({ paused:true,queued:false });
     });
 
-    it('holds a horizontal dispatch after an ambiguous provider timeout', async () => {
+    it.each([1, 2])('blocks repeated Page recipients within and across claims of size %i', async size => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const db = createSupabaseMock('sending', { deliveryBatchSize: size, recipients: [
+            { id: 'a', contact_id: 'one', contacts: { psid: 'same' } },
+            { id: 'b', contact_id: 'two', contacts: { psid: 'same' } }
+        ] });
+        const rpc = db.rpc.getMockImplementation()!;
+        db.rpc.mockImplementation(async (name, args) => {
+            if (name === 'tokko_horizontal_check_dispatch') return { data: true, error: null } as never;
+            if (name === 'tokko_horizontal_upsert_children') return { data: args.p_rows, error: null } as never;
+            return rpc(name, args);
+        });
+        vi.mocked(sendMessage).mockResolvedValue({ message_id: 'accepted' });
+        const result = await sendCampaignById({ campaignId: 'campaign_1', supabase: db as never,
+            backgroundOnly: true, sendBatchSize: size });
+        expect(result.body).toMatchObject({ retryable: false, message: expect.stringContaining('Duplicate recipient') });
+        expect(db.campaignRecord.status).toBe('draft');
+        expect(sendMessage).toHaveBeenCalledTimes(size === 1 ? 1 : 0);
+    });
+
+    it.each(['timeout', 'unknown', 'empty', 'gateway'])('holds an ambiguous horizontal provider outcome (%s)', async kind => {
         vi.stubEnv('TOKKO_HORIZONTAL_OWNERS','1');
         const db = createSupabaseMock('sending', {
             recipients:[{id:'r1',contact_id:'first',contacts:{psid:'one'}}]
@@ -294,13 +384,37 @@ describe('sendCampaignById', () => {
         const original=db.rpc.getMockImplementation()!;
         db.rpc.mockImplementation(async (name,args) => name==='tokko_horizontal_check_dispatch'
             ? {data:true,error:null} as never : original(name,args));
-        vi.mocked(sendMessage).mockRejectedValueOnce(new Error('fetch failed'));
-        const result=await sendCampaignById({campaignId:'campaign_1',supabase:db as never,backgroundOnly:true});
+        if (kind === 'empty') vi.mocked(sendMessage).mockResolvedValueOnce({ message_id: '' });
+        else vi.mocked(sendMessage).mockRejectedValueOnce(Object.assign(
+            new Error(kind === 'timeout' ? 'fetch failed' : 'unknown response'), { status: kind === 'gateway' ? 502 : undefined }));
+        const result=await sendCampaignById({campaignId:'campaign_1',supabase:db as never,backgroundOnly:true,sendRetryAttempts:2});
         expect(result.body).toMatchObject({retryable:false,paused:true,remaining:1});
         expect(vi.mocked(sendMessage)).toHaveBeenCalledTimes(1);
         expect(db.finishBatchRpc).not.toHaveBeenCalled();
         expect(db.releaseBatchUpdate).not.toHaveBeenCalled();
         expect(db.campaignRecord.status).toBe('draft');
+    });
+
+    it('holds a partial multipart delivery even if a later part is explicitly rejected', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const db = createSupabaseMock('sending', {
+            messageText: serializeCampaignMessageSequence(['One', 'Two']),
+            recipients: [{ id: 'r1', contact_id: 'first', contacts: { psid: 'one' } }]
+        });
+        const rpc = db.rpc.getMockImplementation()!;
+        db.rpc.mockImplementation(async (name, args) => {
+            if (name === 'tokko_horizontal_check_dispatch') return { data: true, error: null } as never;
+            if (name === 'tokko_horizontal_upsert_children') return { data: args.p_rows, error: null } as never;
+            return rpc(name, args);
+        });
+        vi.mocked(sendMessage).mockResolvedValueOnce({ message_id: 'first-part' })
+            .mockRejectedValueOnce(Object.assign(new Error('Recipient unavailable'), { status: 400 }));
+        const result = await sendCampaignById({ campaignId: 'campaign_1', supabase: db as never,
+            backgroundOnly: true, sendRetryAttempts: 2 });
+        expect(result.body).toMatchObject({ paused: true, retryable: false, remaining: 1 });
+        expect(sendMessage).toHaveBeenCalledTimes(2);
+        expect(db.finishBatchRpc).not.toHaveBeenCalled();
+        expect(db.releaseBatchUpdate).not.toHaveBeenCalled();
     });
 
     it('does not mark a deferred horizontal claim complete or reset a saved cooldown', async () => {
@@ -393,7 +507,7 @@ describe('sendCampaignById', () => {
         const options = { campaignId: 'campaign_1', userId: 'actor', supabase: db as never, backgroundOnly: true };
         const result = await sendCampaignById(options);
         expect(result.body).toMatchObject({ queued: true, remaining: 12, processed: 0,
-            nextAttemptAt: new Date(Date.now() + 30_000).toISOString() });
+            nextAttemptAt: new Date(Date.now() + 5_000).toISOString() });
         expect(db.userPageSingle).toHaveBeenCalledOnce();
         expect(db.rpc).not.toHaveBeenCalled();
         expect(db.campaignUpdate).not.toHaveBeenCalled();

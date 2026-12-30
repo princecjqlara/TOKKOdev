@@ -308,6 +308,39 @@ describe('POST /api/pages/[pageId]/contacts/tracked-bulk-message', () => {
         });
     });
 
+    it('blocks duplicate select-all submissions before preparing a second queue', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const db = createSupabaseMock();
+        db.rpc.mockResolvedValueOnce({ data: false, error: null });
+        mocks.getSupabaseAdmin.mockReturnValue(db);
+        const response = await POST(createRequest({
+            name: 'Retry', messagePart1: 'Hello', envelopeWrapper: 'none', selection: { mode: 'all' }
+        }), { params: Promise.resolve({ pageId: 'page_1' }) });
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({ duplicate: true, campaignReady: false });
+        expect(db.rpc).toHaveBeenCalledExactlyOnceWith('tokko_reserve_bulk_submission', expect.anything());
+        expect(db.campaignsInsert).not.toHaveBeenCalled();
+        expect(db.campaignsUpdate).not.toHaveBeenCalled();
+    });
+
+    it('allows a no-write audience preview to be confirmed with the same selection', async () => {
+        vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
+        const db = createSupabaseMock();
+        db.rpc.mockResolvedValueOnce({ data: true })
+            .mockResolvedValueOnce({ data: { unavailable_count: 4 } })
+            .mockResolvedValueOnce({ data: true })
+            .mockResolvedValueOnce({ data: true });
+        mocks.getSupabaseAdmin.mockReturnValue(db);
+        const input = { messagePart1: 'Hello', envelopeWrapper: 'none', selection: { mode: 'all' }, reviewUnavailable: true };
+        const params = Promise.resolve({ pageId: 'page_1' });
+        const preview = await POST(createRequest(input), { params });
+        expect(await preview.json()).toMatchObject({ code: 'review_unavailable' });
+        expect(db.rpc.mock.calls[2][1]).toEqual({ ...db.rpc.mock.calls[0][1], p_release: true });
+        expect((await POST(createRequest({ ...input, confirmedUnavailable: 4 }), { params })).status).toBe(200);
+        expect(db.rpc.mock.calls[3][1].p_fingerprint).toBe(db.rpc.mock.calls[0][1].p_fingerprint);
+        expect(db.campaignsUpdate).toHaveBeenCalledOnce();
+    });
+
     it('preserves and validates the exact approved image template name', async () => {
         const supabase = createSupabaseMock();
         mocks.getSupabaseAdmin.mockReturnValue(supabase);
@@ -494,6 +527,7 @@ describe('POST /api/pages/[pageId]/contacts/tracked-bulk-message', () => {
     });
 
     afterEach(() => {
+        vi.unstubAllEnvs();
         vi.useRealTimers();
     });
 
@@ -584,6 +618,7 @@ describe('POST /api/pages/[pageId]/contacts/tracked-bulk-message', () => {
         vi.stubEnv('TOKKO_HORIZONTAL_OWNERS', '1');
         const supabase = createSupabaseMock();
         supabase.rpc.mockResolvedValueOnce({ data: true, error: null })
+            .mockResolvedValueOnce({ data: true, error: null })
             .mockResolvedValueOnce({ data: 5000, error: null }).mockResolvedValueOnce({ data: count, error: null });
         mocks.getSupabaseAdmin.mockReturnValue(supabase);
         const contactIds = Array.from({ length: 5001 }, (_, i) => 'contact_' + i);
@@ -591,9 +626,10 @@ describe('POST /api/pages/[pageId]/contacts/tracked-bulk-message', () => {
             name: 'Explicit audience', messagePart1: 'Hello', envelopeWrapper: 'none',
             selection: { mode: 'specific', contactIds }
         }), { params: Promise.resolve({ pageId: 'page_1' }) });
-        expect(supabase.rpc).toHaveBeenCalledTimes(3);
+        expect(supabase.rpc).toHaveBeenCalledTimes(4);
         expect(supabase.rpc).toHaveBeenNthCalledWith(1, 'tokko_horizontal_selection', { p_page: 'page_1', p_ids: contactIds });
-        expect(supabase.rpc.mock.calls[1][1].p_rows).toHaveLength(5000);
+        expect(supabase.rpc.mock.calls[1][0]).toBe('tokko_reserve_bulk_submission');
+        expect(supabase.rpc.mock.calls[2][1].p_rows).toHaveLength(5000);
         expect(supabase.rpc).toHaveBeenLastCalledWith('tokko_horizontal_enqueue_recipients', {
             p_campaign: 'campaign_1', p_rows: [{ contact_id: 'contact_5000' }]
         });
