@@ -1,8 +1,17 @@
 import { expect, it } from 'vitest';
 import type { Campaign } from '@/types';
-import { campaignPollDelay, mergeCampaignProgress } from '../campaign-poll';
+import { campaignPollDelay, mergeCampaignProgress, nextProgressPoll } from '../campaign-poll';
 
 const now = Date.now();
+it('backs off idle views to one request per minute and resets immediately on changes', () => {
+    let poll = nextProgressPoll(null, 'same', now);
+    for (const delay of [5000, 10000, 10000, 10000, 20000, 40000, 60000, 60000]) {
+        expect(poll.next).toBe(now + delay);
+        poll = nextProgressPoll(poll, 'same', now);
+    }
+    expect(nextProgressPoll(poll, 'changed', now).next).toBe(now + 5000);
+    expect(nextProgressPoll(poll, 'changed', now, 10000).next).toBe(now + 10000);
+});
 const item = { id: '1', page_id: 'p', message_text: 'saved text', status: 'sending', sent_count: 3 } as Campaign;
 const after = (delay: number) => new Date(now + delay).toISOString();
 it('uses normal checks for any runnable row and wakes for the earliest known due time', () => {

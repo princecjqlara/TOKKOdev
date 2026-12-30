@@ -2,7 +2,7 @@
 
 import { ReviewUnavailable } from '@/components/ReviewUnavailable';
 import { postReviewedCampaign } from '@/lib/review-bulk-audience';
-import { campaignPollDelay, mergeCampaignProgress } from '@/lib/campaign-poll';
+import { campaignPollDelay, mergeCampaignProgress, nextProgressPoll } from '@/lib/campaign-poll';
 import { useSession } from 'next-auth/react';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -211,6 +211,7 @@ export default function CampaignsPage() {
     const [contactListError, setContactListError] = useState(false);
     const campaignRequests = useRef(createRequestGate());
     const campaignPoll = useRef({ fingerprint: '', interval: 5_000, next: 0 });
+    const lastListRead = useRef(0);
     const loadedList = useRef<{ query: string; items: Campaign[] } | null>(null);
     const deliveryController = useRef<AbortController | null>(null);
     const automaticRecoveries = useRef(new Set<string>());
@@ -335,16 +336,15 @@ export default function CampaignsPage() {
             }, 30_000, 'Campaign status lookup timed out.');
             if (!campaignRequests.current.isLatest(token)) return;
             loadedList.current = { query, items: data.items || [] };
+            lastListRead.current = startedAt;
             setCampaignFetchError(null);
             const fingerprint = JSON.stringify([data.total, data.items?.map(item => [
                 item.id, item.status, item.sent_count, item.failed_count, item.total_recipients,
                 item.next_attempt_at, item.background_delivery_enabled
             ])]);
-            const previous = campaignPoll.current;
-            const interval = quiet && previous.fingerprint === fingerprint
-                ? Math.min(10_000, previous.interval * 2) : 5_000;
-            campaignPoll.current = { fingerprint, interval,
-                next: startedAt + campaignPollDelay(data.items || [], interval, startedAt) };
+            const poll = nextProgressPoll(quiet ? campaignPoll.current : null, fingerprint, startedAt);
+            campaignPoll.current = { ...poll,
+                next: startedAt + campaignPollDelay(data.items || [], poll.interval, startedAt) };
             if (!focusedCampaignId && page > 1 && (data.total || 0) <= (page - 1) * pageSize) {
                 setPage(1);
                 return;
@@ -1073,10 +1073,27 @@ export default function CampaignsPage() {
                     remaining: Math.max(0, campaign.total_recipients - campaign.sent_count - campaign.failed_count)
                 } : undefined,
                 expectedUpdatedAt: campaign.updated_at,
-                onProgress: progress => setSendingProgress(
-                    `${progress.sent ?? 0} sent, ${progress.failed ?? 0} failed, ${progress.remaining ?? 0} pending.` +
-                    formatCampaignRetry(progress)
-                )
+                onProgress: progress => {
+                    if (controller.signal.aborted) return;
+                    setSendingProgress(
+                        `${progress.sent ?? 0} sent, ${progress.failed ?? 0} failed, ${progress.remaining ?? 0} pending.` +
+                        formatCampaignRetry(progress)
+                    );
+                    // Reuse the delivery watcher's counts while it is fresh.
+                    // Still reconcile the list periodically and on completion.
+                    const { sent, failed } = progress;
+                    const list = loadedList.current;
+                    if (!list || sent === undefined || failed === undefined ||
+                        !list.items.some(item => item.id === campaignId && item.status === 'sending')) return;
+                    if (!list.items.some(item => item.id !== campaignId &&
+                        (item.status === 'sending' || item.status === 'scheduled'))) {
+                        const deferUntil = Math.min(lastListRead.current + 30_000, Date.now() + 8_000);
+                        campaignPoll.current.next = Math.max(campaignPoll.current.next, deferUntil);
+                    }
+                    setCampaigns(items => items.map(item => item.id === campaignId && item.status === 'sending'
+                        ? { ...item, sent_count: Math.max(item.sent_count, sent), failed_count: Math.max(item.failed_count, failed) }
+                        : item));
+                }
             });
             const sent = data.sent ?? 0;
             const failed = data.failed ?? 0;

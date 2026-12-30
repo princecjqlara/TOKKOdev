@@ -9,7 +9,7 @@ import { getCampaignRecoveryUrl } from '@/lib/campaign-recovery';
 import { runContactSyncToCompletion } from '@/lib/contact-sync-client';
 import { requestWithTimeout } from '@/lib/request-timeout';
 import { loadAssignedPages } from '@/lib/assigned-pages-client';
-import { campaignPollDelay } from '@/lib/campaign-poll';
+import { campaignPollDelay, nextProgressPoll } from '@/lib/campaign-poll';
 
 interface Stats {
     totalContacts: number;
@@ -50,6 +50,7 @@ export default function DashboardPage() {
         const controller = new AbortController();
         let refreshing = false;
         let nextPollAt = 0;
+        let progressPoll: ReturnType<typeof nextProgressPoll> | null = null;
         setLatestBulk(null);
         setLatestBulkError(null);
         const refresh = async () => {
@@ -67,9 +68,13 @@ export default function DashboardPage() {
                     setLatestBulk(latest);
                     setLatestBulkError(null);
                     if (latest === null || latest.status === 'completed' || latest.status === 'cancelled') {
+                        progressPoll = null;
                         nextPollAt = startedAt + 60_000;
                     } else {
-                        nextPollAt = startedAt + campaignPollDelay([latest], latest.status === 'sending' ? 5_000 : 15_000, startedAt);
+                        progressPoll = nextProgressPoll(progressPoll, JSON.stringify([latest.id, latest.status,
+                            latest.total_recipients, latest.sent_count, latest.failed_count, latest.next_attempt_at,
+                            latest.scheduled_at]), startedAt, latest.status === 'sending' ? 5_000 : 15_000);
+                        nextPollAt = startedAt + campaignPollDelay([latest], progressPoll.interval, startedAt);
                     }
                 }
             } catch {

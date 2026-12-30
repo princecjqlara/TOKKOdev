@@ -1,5 +1,14 @@
 import type { Campaign } from '@/types';
 
+/** Keep short gaps between checkpoints responsive, then ease off on idle screens. */
+export function nextProgressPoll(previous: { fingerprint: string; interval: number; unchanged?: number } | null,
+    fingerprint: string, startedAt: number, normal = 5_000) {
+    const unchanged = previous?.fingerprint === fingerprint ? (previous.unchanged ?? 0) + 1 : 0;
+    const interval = unchanged && previous
+        ? Math.min(unchanged <= 3 ? Math.max(normal, 10_000) : 60_000, previous.interval * 2) : normal;
+    return { fingerprint, interval, unchanged, next: startedAt + interval };
+}
+
 /** Preserve the normal cadence whenever any campaign is runnable. */
 export function campaignPollDelay(items: Campaign[], normal: number, now: number) {
     let delay = 60_000;

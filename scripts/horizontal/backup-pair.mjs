@@ -102,7 +102,7 @@ async function metadata(db,i,snap){
     const [state]=await query(i?
         "SELECT (SELECT max(version) FROM tokko_store.schema_migrations) v,(SELECT max(version) FROM horizontal.schema_migrations) owner FROM tokko_store.identity WHERE node='db2' AND project='loqtapnuzakkpadpdpqn'":
         "SELECT (SELECT max(version) FROM app_private.schema_migrations) v FROM app_private.shard_registry WHERE node='db2' AND project='loqtapnuzakkpadpdpqn'");
-    ensure(i?state?.v==='20261228_006'&&state.owner==='20261229_002':['20261228_005','20261230_003'].includes(state?.v));
+    ensure(i?state?.v==='20261228_006'&&state.owner==='20261229_002':['20261228_005','20261230_003','20261230_004'].includes(state?.v));
     const routing=await query("SELECT * FROM horizontal.routing_migrations ORDER BY version");
     ensure(routing.length>0);
     const control=i?'horizontal.online_journal':'horizontal.online_control';

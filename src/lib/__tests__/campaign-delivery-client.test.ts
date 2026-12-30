@@ -143,6 +143,31 @@ describe('automatic bulk delivery continuation', () => {
         expect(await pending).toMatchObject(done);
     });
 
+    it('limits empty sends to one per minute, checks ownership first and resets on delivery', async () => {
+        const fetch = vi.fn();
+        const empty = () => Response.json({ ...slice, processed: 0 });
+        const free = () => new Response(null, { status: 204 });
+        fetch.mockResolvedValueOnce(empty());
+        for (let i = 0; i < 5; i++) fetch.mockResolvedValueOnce(free()).mockResolvedValueOnce(empty());
+        fetch.mockResolvedValueOnce(free()).mockResolvedValueOnce(Response.json(slice))
+            .mockResolvedValueOnce(empty()).mockResolvedValueOnce(Response.json(done));
+        vi.stubGlobal('fetch', fetch);
+        const pending = runCampaignDelivery('saved');
+        await vi.advanceTimersByTimeAsync(0);
+        for (const delay of [2000, 4000, 8000, 16000, 32000, 60000]) {
+            const calls = fetch.mock.calls.length;
+            await vi.advanceTimersByTimeAsync(delay - 1);
+            expect(fetch).toHaveBeenCalledTimes(calls);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(fetch.mock.calls[calls][0]).toBe('/api/campaigns/saved/progress');
+            expect(fetch.mock.calls[calls + 1][0]).toBe('/api/campaigns/saved/send');
+        }
+        expect(fetch).toHaveBeenCalledTimes(14);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(await pending).toMatchObject(done);
+        expect(fetch).toHaveBeenCalledTimes(15);
+    });
+
     it('keeps going after a queued HTTP 200 response without reporting completion', async () => {
         const fetch = vi.fn().mockResolvedValueOnce(Response.json({ success: true, queued: true, remaining: 3 }))
             .mockResolvedValue(Response.json(done));

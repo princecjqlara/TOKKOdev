@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({ session: vi.fn(), delivery: vi.fn() }));
 vi.mock('next-auth/react', () => ({ useSession: mocks.session }));
-vi.mock('@/lib/campaign-delivery-client', () => ({ runCampaignDelivery: mocks.delivery }));
+vi.mock('@/lib/campaign-delivery-client', () => ({ runCampaignDelivery: mocks.delivery, formatCampaignRetry: () => '' }));
 vi.mock('@/components/Modal', () => ({ default: ({ isOpen, children }: { isOpen: boolean; children: React.ReactNode }) => isOpen ? children : null }));
 vi.mock('@/components/Pagination', () => ({ default: () => null }));
 import CampaignsPage from '../../app/dashboard/campaigns/page';
@@ -154,6 +154,22 @@ describe('finding and recovering a saved campaign', () => {
         expect(text()).toContain('Campaign unavailable');
         expect(text()).not.toContain('Continue Unsent');
         expect(mocks.delivery).not.toHaveBeenCalled();
+    });
+
+    it('uses fresh delivery totals without also requesting the same list on every tick', async () => {
+        search = '?campaignId=saved&pageId=other';
+        saved = [{ id: 'saved', page_id: 'other', name: 'Saved', status: 'sending', background_delivery_enabled: true,
+            total_recipients: 500, sent_count: 0, failed_count: 0 }];
+        mocks.delivery.mockImplementationOnce(() => new Promise(() => {}));
+        await render();
+        const report = mocks.delivery.mock.calls[0][1].onProgress;
+        const reads = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('view=progress'));
+        for (let n = 1; n <= 6; n++) {
+            act(() => report({ sent: n, failed: 0, remaining: 500 - n }));
+            expect(text()).toContain(`${n} sent, 0 failed`);
+            await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+            expect(reads()).toHaveLength(n === 6 ? 1 : 0);
+        }
     });
 
     it('automatically continues an explicitly enabled saved queue when its link opens', async () => {

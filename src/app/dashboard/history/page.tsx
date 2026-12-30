@@ -22,6 +22,7 @@ import {
 import Pagination from '@/components/Pagination';
 import type { Page } from '@/types';
 import { getCampaignRecoveryUrl } from '@/lib/campaign-recovery';
+import { nextProgressPoll } from '@/lib/campaign-poll';
 import CampaignResults from '@/components/CampaignResults';
 import type { DeliveryDiagnostic } from '@/lib/delivery-diagnostics';
 
@@ -183,8 +184,11 @@ export default function HistoryPage() {
     }, [searchInput]);
 
     const historyRequest = useRef<AbortController | null>(null);
+    const historyPoll = useRef<ReturnType<typeof nextProgressPoll> | null>(null);
     const fetchHistory = useCallback(async (quiet = false) => {
         if (quiet && (document.hidden || historyRequest.current)) return;
+        const startedAt = Date.now();
+        if (!quiet) historyPoll.current = null;
         historyRequest.current?.abort();
         if (!selectedPageId) {
             setItems([]);
@@ -212,6 +216,9 @@ export default function HistoryPage() {
                 return result;
             }, 20_000, 'History refresh timed out.', controller.signal);
             if (controller.signal.aborted) return;
+            historyPoll.current = nextProgressPoll(historyPoll.current, JSON.stringify((data.items || []).map(
+                item => [item.id, item.status, item.successCount, item.failureCount, item.pendingCount]
+            )), startedAt, 10_000);
             setError('');
             setItems(data.items || []);
             setTotal(data.total || 0);
@@ -239,7 +246,9 @@ export default function HistoryPage() {
     useEffect(() => {
         if (!tracking) return;
         const refresh = () => void fetchHistory(true);
-        const timer = window.setInterval(refresh, 10_000);
+        const timer = window.setInterval(() => {
+            if (Date.now() >= (historyPoll.current?.next ?? 0)) refresh();
+        }, 10_000);
         document.addEventListener('visibilitychange', refresh);
         return () => {
             window.clearInterval(timer);

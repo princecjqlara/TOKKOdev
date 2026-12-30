@@ -73,6 +73,7 @@ export async function runCampaignDelivery(
     let backgroundOnly = options.initial?.queued === true;
     let checkProgress = false;
     let failures = 0;
+    let emptyClaims = 0;
     const savedRetryAt = Date.parse(progress.nextAttemptAt || '');
     let delayMs = backgroundOnly && savedRetryAt > Date.now() ? savedRetryAt - Date.now() : 0;
     if (delayMs > 0) options.onProgress?.({ ...progress, retryable: true });
@@ -131,6 +132,8 @@ export async function runCampaignDelivery(
             }, CAMPAIGN_DELIVERY_REQUEST_TIMEOUT_MS, 'Campaign delivery request timed out.', options.signal);
 
             if (data?.queued === true || data?.partial === true) backgroundOnly = true;
+            if (data?.processed || (data?.sent !== undefined && data.sent !== progress.sent) ||
+                (data?.failed !== undefined && data.failed !== progress.failed)) emptyClaims = 0;
             checkProgress = response.ok && data?.success === true && data.queued === true;
             const temporary = data?.retryable !== false && (data?.retryable === true || response.status === 408 ||
                 response.status === 429 || response.status >= 500 || response.ok && typeof data?.success !== 'boolean');
@@ -170,9 +173,12 @@ export async function runCampaignDelivery(
             } else {
                 backgroundOnly = true;
                 failures = 0;
-                // An empty claim can mean another worker owns the remaining
-                // recipients. Poll patiently instead of ending or busy looping.
-                delayMs = data?.processed === 0 ? RETRY_DELAY_MS : 0;
+                // A held tail can remain unchanged indefinitely. Probe the
+                // lease before each retry and back off only empty claims.
+                checkProgress = data?.processed === 0;
+                delayMs = checkProgress
+                    ? Math.min(MAX_RETRY_DELAY_MS, RETRY_DELAY_MS * 2 ** Math.min(emptyClaims++, 5))
+                    : 0;
                 progress = { ...progress, queued: false, retryable: false, paused: false };
             }
             options.onProgress?.(progress);
