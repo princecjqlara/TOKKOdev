@@ -78,6 +78,13 @@ try{
         INSERT INTO public.campaigns VALUES('${campaign}','${page}','sending',NULL,false,'stopped');`);
     await main.query(sql('coordinator')+sql('compat')+sql('write-coordinator')+sql('recipient-coordinator')
         +split('claims')[1]+split('mutations')[1]);
+    const migration=readFileSync(new URL('../../database/migration_bulk_recipient_guard.sql',import.meta.url),'utf8');
+    await main.query(`CREATE TABLE app_private.schema_migrations(version text PRIMARY KEY,description text);
+        CREATE TABLE horizontal.routing_migrations(version text PRIMARY KEY);
+        INSERT INTO app_private.schema_migrations VALUES('20261230_004','fixture');
+        INSERT INTO horizontal.routing_migrations VALUES('20261229_013');`);
+    await main.query('BEGIN;'+migration+'ROLLBACK;');
+    await main.query('BEGIN;'+migration+'COMMIT;');
     await main.query(`INSERT INTO horizontal.owners(bucket,node,epoch,state)
         SELECT b,CASE WHEN b%2=1 THEN 'db2' ELSE 'primary' END,1,'ready' FROM generate_series(0,4095)b`);
     step='sync and editing';
@@ -117,10 +124,18 @@ try{
     }));
     assert.equal(new Set(batches.flat().map(r=>r.contact_id)).size,100);
     assert(batches.every(b=>b.length===50&&new Set(b.map(r=>r.claim_token)).size===1));
+    step='concurrent first sends on the same claims';
     for(const batch of batches){
-        const {ok}=(await main.query('SELECT public.tokko_horizontal_check_dispatch($1,$2,$3,$4) AS ok',
-            [campaign,lease,batch[0].claim_token,batch.map(r=>r.contact_id)])).rows[0];
-        assert.equal(ok,true);
+        const keys=batch.map(({contact_id})=>{
+            const recipient=contact_id.replaceAll('-','').repeat(2);
+            return {recipient,message:recipient};
+        });
+        const attempts=await Promise.allSettled([main,worker].map(db=>db.query(
+            'SELECT public.tokko_horizontal_check_dispatch_once($1,$2,$3,$4,$5,gen_random_uuid()) AS ok',
+            [campaign,lease,batch[0].claim_token,batch.map(r=>r.contact_id),JSON.stringify(keys)])));
+        for(const attempt of attempts) if(attempt.status==='rejected' && attempt.reason.code!=='TKDUP') throw attempt.reason;
+        assert.equal(attempts.filter(r=>r.status==='fulfilled' && r.value.rows[0].ok===true).length,1);
+        assert.equal(attempts.filter(r=>r.status==='rejected' && r.reason.code==='TKDUP').length,1);
     }
     assert.equal((await main.query('SELECT FROM horizontal.dispatch_holds')).rowCount,100);
     step='release and rollback';
@@ -131,6 +146,7 @@ try{
         assert.equal(n,batch.length);
     }
     assert.equal((await main.query('SELECT FROM horizontal.dispatch_holds')).rowCount,0);
+    assert.equal((await main.query('SELECT FROM app_private.bulk_deliveries')).rowCount,0);
     await main.query('ROLLBACK');
     assert.equal((await main.query('SELECT FROM horizontal.dispatch_holds')).rowCount,100);
     step='retry receipts';
@@ -140,6 +156,7 @@ try{
             [campaign,batch[0].claim_token,JSON.stringify(results)]);
     }
     assert.equal((await main.query('SELECT FROM public.campaigns WHERE sent_count=98 AND failed_count=2')).rowCount,1);
+    assert.equal((await main.query('SELECT FROM app_private.bulk_deliveries WHERE finalized_at IS NOT NULL')).rowCount,100);
     assert.equal((await main.query('SELECT FROM public.campaign_recipients')).rowCount,0);
     assert.equal((await main.query('SELECT FROM horizontal.dispatch_holds')).rowCount,0);
     assert.equal((await main.query('SELECT FROM public.campaign_delivery_failures WHERE attempt_count=1')).rowCount,2);

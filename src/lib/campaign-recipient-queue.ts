@@ -54,14 +54,17 @@ export async function claimCampaignSlice({ supabase, campaignId, batchSize, dueA
     return { status: data.status as string, batch };
 }
 
+type BulkDeliveryKey = { recipient: string; message: string };
+type DispatchDecision = boolean | 'duplicate';
+
 // Coalesce only concurrent starts for this batch. Never cache a positive
 // authorization for later starts, multipart messages or provider retries.
 export function createDispatchGuard(supabase: SupabaseAdmin, campaignId: string, pageOwner: string, claimToken: string,
-    schedule: (check: () => Promise<void>) => Promise<void> = check => check()) {
-    type Start = { id: string; resolve: (allowed: boolean) => void };
+    schedule: (check: () => Promise<void>) => Promise<void> = check => check(), attempt?: string) {
+    type Start = { id: string; key?: BulkDeliveryKey; resolve: (allowed: DispatchDecision) => void };
     const ready: Start[] = [];
     let active = false;
-    let denied = false;
+    let denied: false | true | 'duplicate' = false;
     async function flush() {
         while (ready.length) {
             // Take the group only once any preceding checkpoint releases its lock.
@@ -74,23 +77,29 @@ export function createDispatchGuard(supabase: SupabaseAdmin, campaignId: string,
         active = false;
     }
     async function checkGroup() {
-        const group = ready.splice(0, 100);
+        // A first send must acquire its own reservation. Later parts and
+        // proven thread-control rejections recheck the existing hold.
+        const first = !!ready[0].key;
+        const boundary = ready.findIndex(item => !!item.key !== first);
+        const group = ready.splice(0, Math.min(100, boundary < 0 ? ready.length : boundary));
         if (!denied) {
             try {
-                const { data, error } = await databaseRequest(supabase.rpc('tokko_horizontal_check_dispatch', {
+                const { data, error } = await databaseRequest(supabase.rpc(first
+                    ? 'tokko_horizontal_check_dispatch_once' : 'tokko_horizontal_check_dispatch', {
                     p_campaign_id: campaignId, p_page_owner: pageOwner, p_claim_token: claimToken,
+                    ...(first ? { p_keys: group.map(item => item.key), p_attempt: attempt } : {}),
                     p_contacts: group.map(item => item.id)
                 }));
-                denied = Boolean(error) || data !== true;
+                denied = error?.code === 'TKDUP' ? 'duplicate' : Boolean(error) || data !== true;
             } catch {
                 denied = true;
             }
         }
-        for (const start of group) start.resolve(!denied);
+        for (const start of group) start.resolve(denied === 'duplicate' ? denied : !denied);
     }
-    return (id: string) => new Promise<boolean>(resolve => {
-        if (denied) { resolve(false); return; }
-        ready.push({ id, resolve });
+    return (id: string, key?: BulkDeliveryKey) => new Promise<DispatchDecision>(resolve => {
+        if (denied) { resolve(denied === 'duplicate' ? denied : false); return; }
+        ready.push({ id, key, resolve });
         if (!active) {
             active = true;
             queueMicrotask(() => void flush());
@@ -192,12 +201,14 @@ export async function releaseCampaignRecipientBatch({
     supabase,
     campaignId,
     claimToken,
-    contactIds
+    contactIds,
+    attempt
 }: {
     supabase: SupabaseAdmin;
     campaignId: string;
     claimToken: string;
     contactIds: string[];
+    attempt?: string;
 }) {
     if (contactIds.length === 0) return;
 
@@ -206,11 +217,15 @@ export async function releaseCampaignRecipientBatch({
     for (let offset = 0; offset < contactIds.length; offset += 100) {
         const contacts = contactIds.slice(offset, offset + 100);
         if (process.env.TOKKO_HORIZONTAL_OWNERS === '1') {
-            const { data, error } = await databaseRequest(supabase.rpc('tokko_horizontal_release_campaign_claims', {
-                p_campaign_id: campaignId, p_claim_token: claimToken, p_contacts: contacts
+            const { data, error } = await databaseRequest(supabase.rpc(attempt
+                ? 'tokko_horizontal_release_unsent' : 'tokko_horizontal_release_campaign_claims', {
+                p_campaign_id: campaignId, p_claim_token: claimToken, p_contacts: contacts,
+                ...(attempt ? { p_attempt: attempt } : {})
             }));
             if (error) throw error;
-            if (data !== contacts.length) throw new Error('Could not confirm every claim release.');
+            // Another invocation's holds are intentionally excluded.
+            if (attempt ? !Number.isInteger(data) || data < 0 || data > contacts.length : data !== contacts.length)
+                throw new Error('Could not confirm claim release.');
             continue;
         }
         const { error } = await databaseRequest(supabase

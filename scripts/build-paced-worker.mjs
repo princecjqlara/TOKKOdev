@@ -35,7 +35,7 @@ try {
     if (!code.includes('npm:'+sdk+'@'+version) || /sb_secret_[\w-]{16}|postgres(ql)?:\/\/|require\(['"]crypto/.test(code)) throw Error('Check worker bundle');
     if (!code.includes(imports ? workers[0] : 'TOKKO_WORKER_INDEX')) throw Error('Missing worker identity');
     const routedCalls = imports ? ['tokko_horizontal_upsert_children'] :
-        ['tokko_horizontal_claim_campaign_slice','tokko_horizontal_check_dispatch','tokko_horizontal_release_campaign_claims'];
+        ['tokko_horizontal_claim_campaign_slice','tokko_horizontal_check_dispatch_once','tokko_horizontal_release_unsent'];
     if (code.includes('TOKKO_HORIZONTAL_OWNERS') || routedCalls.some(rpc => code.includes(rpc) !== horizontal))
         throw Error('Worker routing mode was not pinned');
     for (const [index,name] of workers.entries()) {

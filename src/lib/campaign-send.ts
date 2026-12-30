@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { traceFunction, traceProgress } from './operation-telemetry';
 import { generatePersonalizedMessage } from './ai';
 import { parseCampaignMessageParts } from './campaign-message-sequence';
+import { bulkDeliveryKey, bulkMessageContent } from './bulk-delivery-key';
 import { getPersonalizationHistory, sendMessage, getPageTemplates, takeThreadControl } from './facebook';
 import { templateParameterCount } from './template-parameters';
 import { normalizeContactName } from './contact-names';
@@ -470,6 +472,21 @@ async function sendCampaignByIdImplementation({
         // prevents a typo/stale media variant from turning a page-wide setup
         // problem into tens of thousands of recipient failures.
         const campaignMessageParts = parseCampaignMessageParts(campaign.message_text);
+        const horizontal = process.env.TOKKO_HORIZONTAL_OWNERS === '1';
+        const immediateBulk = horizontal && !dueAt && !campaign.scheduled_at && !campaign.use_best_time
+            && !campaign.is_loop && (campaign.recurrence || 'none') === 'none';
+        if (immediateBulk && campaignMessageParts.length > 1 && !campaign.use_ai_message) {
+            const parts = bulkMessageContent(campaignMessageParts, campaign.template_name, campaign.template_language,
+                effectiveTemplateMediaHeader, effectiveTemplateMediaHeaders);
+            if (new Set(parts).size !== parts.length) {
+                const message = 'Campaign paused. The same message appears twice in the sequence. Review the message parts before sending.';
+                const paused = await updateCampaignState(supabase, campaignId, {
+                    status: 'draft', background_delivery_enabled: false, last_error: message, updated_at: new Date().toISOString()
+                }, 'sending');
+                if (!paused) return await resolveStateConflict();
+                return { status: 409, body: { success: false, paused: true, retryable: false, message } };
+            }
+        }
         const configuredTemplates = campaignMessageParts
             .map((message, messageIndex) => ({
                 name: message.templateName || campaign.template_name || null,
@@ -709,10 +726,12 @@ async function sendCampaignByIdImplementation({
                 databaseChain = databaseChain.then(operation);
                 return databaseChain;
             };
-            const dispatchGuard = process.env.TOKKO_HORIZONTAL_OWNERS === '1'
-                ? createDispatchGuard(supabase, campaignId, delivery.owner, batch[0].claim_token, serialize)
+            const attempt = immediateBulk ? randomUUID() : undefined;
+            const dispatchGuard = horizontal
+                ? createDispatchGuard(supabase, campaignId, delivery.owner, batch[0].claim_token, serialize, attempt)
                 : undefined;
             let dispatchDenied = false;
+            let duplicateBlocked = false;
             const heldForReview = new Set<string>();
 
             const outboundEvents: OutboundMessageEventInput[] = [];
@@ -775,6 +794,11 @@ async function sendCampaignByIdImplementation({
 
                     let threadControlRecoveryAttempted = false;
                     let recipientStarted = false;
+                    const deliveryKey = attempt
+                        ? bulkDeliveryKey(page.fb_page_id, recipient.contact_psid, messagesToSend,
+                            campaign.template_name, campaign.template_language,
+                            effectiveTemplateMediaHeader, effectiveTemplateMediaHeaders)
+                        : undefined;
                     for (let messageIndex = 0; messageIndex < messagesToSend.length; messageIndex++) {
                         const messagePart = messagesToSend[messageIndex];
                         const messageToSend = messagePart.text;
@@ -815,7 +839,18 @@ async function sendCampaignByIdImplementation({
 
                                 const sendResult = await adaptive!.run(async () => {
                                     if (dispatchGuard) {
-                                        if (!await dispatchGuard(recipient.contact_id)) {
+                                        const decision = await dispatchGuard(recipient.contact_id,
+                                            recipientStarted ? undefined : deliveryKey);
+                                        if (decision === 'duplicate') {
+                                            // A repeated token can belong to an in-flight send.
+                                            // Never release that worker's hold or infer success.
+                                            duplicateBlocked = true;
+                                            throw new CampaignDeliveryInterruptedError({
+                                                error: 'Duplicate delivery blocked. Check Messenger and the original campaign before continuing.',
+                                                retryable: false
+                                            });
+                                        }
+                                        if (!decision) {
                                             dispatchDenied = true;
                                             recoveryStatus = undefined;
                                             throw new CampaignDeliveryInterruptedError({
@@ -850,9 +885,18 @@ async function sendCampaignByIdImplementation({
                                         // A disconnected transport can mask an accepted request.
                                         // Never automatically retry or release that claim. An
                                         // earlier accepted multipart segment must also stay held.
-                                        const status = (sendError as { status?: number } | null)?.status;
-                                        const rejected = typeof status === 'number' && status >= 400 && status < 500 && status !== 408;
+                                        const failure = sendError as { status?: number; isTransient?: boolean;
+                                            raw?: { message_id?: unknown } } | null;
+                                        const status = failure?.status;
+                                        const rejected = typeof status === 'number' && status >= 400 && status < 500 && status !== 408
+                                            && !failure?.isTransient && !failure?.raw?.message_id;
                                         if (dispatchGuard && (messageIndex > 0 || !rejected || categorizeSendError(sendError) === 'transient')) {
+                                            if (categorizeSendError(sendError) === 'rate_limited') {
+                                                const meta = sendError as MetaDeliveryFeedback;
+                                                pageRateLimited = true;
+                                                adaptive!.pause(meta.retryAfterMs || RATE_LIMIT_RETRY_DELAY_MS,
+                                                    getMetaThrottleScope(meta), Boolean(meta.retryAfterMs), getMetaThrottleKey(meta));
+                                            }
                                             heldForReview.add(recipient.contact_id);
                                             throw new CampaignDeliveryInterruptedError({
                                                 error: 'Delivery could not be confirmed. Review provider history before resuming this claim.',
@@ -1102,6 +1146,7 @@ async function sendCampaignByIdImplementation({
                 await releaseCampaignRecipientBatch({
                     supabase,
                     campaignId,
+                    attempt,
                     claimToken: batch[0].claim_token,
                     contactIds: pausedResults.map(result => result.contactId).filter(id => !heldForReview.has(id))
                 });
@@ -1136,7 +1181,7 @@ async function sendCampaignByIdImplementation({
                 // immediately, without an artificial one-minute error backoff.
                 if (pausedResults.every(result => result.yielded)) break;
                 const progress = await getCampaignDeliveryProgress(supabase, campaignId);
-                const shouldRetryAutomatically = pausedResults.every(result => result.retryable);
+                const shouldRetryAutomatically = !duplicateBlocked && pausedResults.every(result => result.retryable);
                 const pausedStatus = shouldRetryAutomatically
                     ? (allowScheduled ? 'scheduled' : 'sending')
                     : 'draft';
@@ -1173,7 +1218,7 @@ async function sendCampaignByIdImplementation({
                         failed: progress.failed,
                         remaining: progress.remaining,
                         nextAttemptAt,
-                        message:
+                        message: duplicateBlocked || heldForReview.size > 0 ? `Campaign paused. ${reason}` :
                             `Campaign paused before more recipients were consumed. ${reason} ` +
                             (shouldRetryAutomatically
                                 ? 'The background worker will retry after the Page recovery window.'

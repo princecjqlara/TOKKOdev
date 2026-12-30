@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DATABASE_REQUEST_TIMEOUT_MS } from '../database-request';
+import { bulkDeliveryKey } from '../bulk-delivery-key';
 import { claimCampaignSlice, claimCampaignRecipients, createDispatchGuard, finishCampaignRecipientBatch, getCampaignDeliveryProgress } from '../campaign-recipient-queue';
 
 vi.mock('../supabase', () => ({ getSupabaseAdmin: vi.fn() }));
@@ -8,6 +9,26 @@ const results = [{ contact_id: 'contact', success: true, error_message: null }];
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); });
 
 describe('horizontal campaign leases', () => {
+    it('matches rendered sends across composers, with distinct keys for other Pages, people and media', () => {
+        const parts = [{ text: 'Hello' }];
+        const key = bulkDeliveryKey('page', 'person', parts, 'notice', 'en-US');
+        expect(key).toEqual(bulkDeliveryKey('page', 'person ', [{text:' Hello ',templateName:'notice'}]));
+        expect(key.recipient).not.toEqual(bulkDeliveryKey('page', 'other', parts).recipient);
+        expect(key.recipient).not.toEqual(bulkDeliveryKey('other', 'person', parts).recipient);
+        expect(key.message).not.toEqual(bulkDeliveryKey('page','person',parts,'notice','en_US',
+            {type:'image',url:'https://example.com/image'}).message);
+        expect(key.message).not.toEqual(bulkDeliveryKey('page','person',[{ text: 'Bye' }],'notice').message);
+    });
+
+    it('separates new starts from rechecks and fails closed on a duplicate', async () => {
+        const rpc = vi.fn().mockResolvedValueOnce({data:true}).mockResolvedValueOnce({error:{code:'TKDUP'}});
+        const guard = createDispatchGuard({rpc} as never, 'campaign','owner','token',undefined,'attempt');
+        const key = bulkDeliveryKey('page','person',[{text:'Hello'}]);
+        expect(await Promise.all([guard('a'),guard('b',key),guard('c')])).toEqual([true,'duplicate','duplicate']);
+        expect(rpc.mock.calls.map(([name]) => name)).toEqual(['tokko_horizontal_check_dispatch','tokko_horizontal_check_dispatch_once']);
+        expect(rpc.mock.calls[1][1]).toMatchObject({p_contacts:['b'],p_keys:[key]});
+    });
+
     it('never falls back to a tokenless claim', async () => {
         vi.stubEnv('TOKKO_HORIZONTAL_OWNERS','1');
         const rpc = vi.fn().mockResolvedValue({ error: new Error('offline') });
@@ -36,7 +57,7 @@ describe('horizontal campaign leases', () => {
     it('batches current starts and closes the batch when the next authorization fails', async () => {
         const rpc = vi.fn().mockResolvedValueOnce({ data:true }).mockRejectedValueOnce(new Error('unavailable'));
         const check = createDispatchGuard({ rpc } as never,'campaign','lease','token');
-        expect(await Promise.all(['a','b','c'].map(check))).toEqual([true,true,true]);
+        expect(await Promise.all(['a','b','c'].map(id => check(id)))).toEqual([true,true,true]);
         expect(rpc).toHaveBeenCalledExactlyOnceWith('tokko_horizontal_check_dispatch',{
             p_campaign_id:'campaign', p_page_owner:'lease',p_claim_token:'token', p_contacts:['a','b','c']
         });

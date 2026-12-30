@@ -24,6 +24,13 @@ const claim=async (...args)=>(await gateway(...args)).batch;
 const loop=async (at=null)=>query('SELECT * FROM public.claim_campaign_recipients($1,25,$2)',[campaign,at]);
 const dispatch=async (token,ids,leaseOwner=worker)=>
     (await query('SELECT public.tokko_horizontal_check_dispatch($1,$2,$3,$4) ok',[campaign,leaseOwner,token,ids]))[0].ok;
+const key=n=>({recipient:String(n).padStart(64,'0'),message:String(n).padStart(64,'a')});
+const once=async (token,ids,keys,cid=campaign)=>
+    (await query('SELECT public.tokko_horizontal_check_dispatch_once($1,$2,$3,$4,$5,$6) ok',
+        [cid,worker,token,ids,JSON.stringify(keys),id(800)]))[0].ok;
+const releaseUnsent=(token,ids,attempt)=>query('SELECT public.tokko_horizontal_release_unsent($1,$2,$3,$4) n',
+    [campaign,token,ids,attempt]);
+const migration=readFileSync(new URL('../../database/migration_bulk_recipient_guard.sql',import.meta.url),'utf8');
 const due = '2026-04-01T00:00:00Z';
 const activate = `UPDATE public.pages SET campaign_delivery_owner='${worker}',
     campaign_delivery_lease_until=now()+interval '10 minutes',campaign_delivery_cooldown_until=NULL`;
@@ -48,6 +55,13 @@ try {
         RETURNS jsonb LANGUAGE sql AS $$ SELECT '{}'::jsonb $$;
         GRANT EXECUTE ON FUNCTION public.tokko_claim_campaign_slice(uuid,integer,timestamptz,boolean) TO service_role;`);
     await db.exec(sql('coordinator') + sql('compat') + sql('recipient-coordinator') + coordinator + mutateCoordinator);
+    await db.exec(`CREATE TABLE app_private.schema_migrations(version text PRIMARY KEY,description text);
+        CREATE TABLE horizontal.routing_migrations(version text PRIMARY KEY);
+        INSERT INTO app_private.schema_migrations VALUES ('20261230_004','fixture');
+        INSERT INTO horizontal.routing_migrations VALUES ('20261229_013');`);
+    await db.exec('BEGIN;'+migration+'ROLLBACK;');
+    assert.equal((await query("SELECT to_regclass('app_private.bulk_deliveries') AS t"))[0].t,null);
+    await db.exec('BEGIN;'+migration+'COMMIT;');
     const fixtures = [
         // Interleave owner, UUID and due order. Include both scheduling columns.
         [1, '2026-03-30'], [2, '2026-03-20'], [3, null, '2026-03-10'],
@@ -80,6 +94,8 @@ try {
         await db.exec('SET ROLE ' + role);
         await assert.rejects(claim(), /permission denied/);
         await assert.rejects(dispatch(worker,[id(1)]), /permission denied/);
+        await assert.rejects(once(worker,[id(1)],[key(1)]), /permission denied/);
+        await assert.rejects(releaseUnsent(worker,[id(1)],id(800)), /permission denied/);
         await db.exec('RESET ROLE');
     }
     await db.exec('SET ROLE service_role');
@@ -129,6 +145,17 @@ try {
     assert.equal(new Set(batch.map(r => r.claim_token)).size, 1);
     const token=batch[0].claim_token;
     const pair=[6,3].map(id);
+    await assert.rejects(query('SELECT * FROM app_private.bulk_deliveries'),/permission denied/);
+    assert.equal(await once(token,pair,[key(6)]),false);
+    assert.equal(await once(token,pair,[key(6),{}]),false);
+    assert.equal(await once(other,pair,[key(6),key(3)]),false);
+    const duplicate=e=>e.code==='TKDUP';
+    await assert.rejects(once(token,pair,[key(6),key(6)]),duplicate);
+    // The rejected group must have rolled back both holds.
+    assert.equal(await once(token,pair,[key(6),key(3)]),true);
+    await assert.rejects(once(token,pair,[key(6),key(3)]),duplicate);
+    assert.deepEqual(await releaseUnsent(token,pair,id(801)),[{n:0}]);
+    // Later parts recheck the same lease without starting a second delivery.
     assert.equal(await dispatch(token,pair),true);
     assert.equal(await dispatch(token,pair,other),false);
     assert.equal(await dispatch(other,pair),false);
@@ -183,15 +210,37 @@ try {
     await db.exec("RESET ROLE");
     assert.equal(await holds(),1);
     assert.deepEqual(await query('SELECT sent_count,status FROM public.campaigns'),[{sent_count:1,status:'draft'}]);
-    assert.deepEqual(await release(token,[id(6)]),[{n:1}]);
+    assert.deepEqual(await releaseUnsent(token,[id(6)],id(800)),[{n:1}]);
     assert.deepEqual(await release(token,[id(6)]),[{n:1}]);
     assert.equal(await holds(),0);
+    assert.deepEqual(await query('SELECT finalized_at IS NOT NULL AS settled FROM app_private.bulk_deliveries'),[{settled:true}]);
     assert.deepEqual(await claim(),[]);
     await db.exec("UPDATE public.campaigns SET status='sending'");
     const resumed=await claim();
     assert.deepEqual(resumed.map(c=>c.contact_id),[id(6)]);
     assert.notEqual(resumed[0].claim_token,token);
     await assert.rejects(release(token,[id(6)]),/Claim changed/);
+    const fresh=resumed[0].claim_token;
+    await assert.rejects(once(fresh,[id(6)],[{...key(3),message:key(7).message}]),duplicate);
+    assert.equal(await once(fresh,[id(6)],[key(6)]),true);
+    const next=id(222);
+    await db.exec(`INSERT INTO public.campaigns(id,page_id,status,is_loop) VALUES('${next}','${page}','sending',false);
+        INSERT INTO horizontal.campaign_recipients(campaign_id,contact_id,status,claim_token,claimed_at)
+        VALUES('${next}','${id(3)}','processing','${other}',now()),('${next}','${id(1)}','processing','${other}',now())`);
+    await assert.rejects(once(other,[id(3)],[key(3)],next),duplicate);
+    await assert.rejects(once(other,[id(1),id(3)],[key(1),key(3)],next),duplicate);
+    assert.equal(await holds(),1);
+    assert.equal(await once(other,[id(1)],[key(1)],next),true);
+    assert.deepEqual(await query('SELECT public.tokko_horizontal_release_unsent($1,$2,$3,$4) n',
+        [next,other,[id(1),id(3)],id(801)]),[{n:1}]);
+    assert.equal(await holds(),2);
+    await db.exec(`UPDATE horizontal.campaign_recipients SET status='processing',claim_token='${other}',claimed_at=now()
+        WHERE campaign_id='${next}' AND contact_id='${id(3)}'`);
+    await db.exec("UPDATE app_private.bulk_deliveries SET finalized_at=now()-interval '11 minutes' WHERE finalized_at IS NOT NULL");
+    // Time alone never releases an uncertain send, even on another campaign.
+    await assert.rejects(once(other,[id(3)],[key(6)],next),duplicate);
+    assert.equal(await once(other,[id(3)],[key(3)],next),true);
+    assert.equal(await holds(),3);
     console.log('PASS globally ordered claims, exact leases, Stops, dispatch holds, receipt replay, release, loops and peer rollback');
 } catch (error) {
     console.error(error.message, error.where, error.stack?.split('\n').filter(line => line.includes('test-claims')));
